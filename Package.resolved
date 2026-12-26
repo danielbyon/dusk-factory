@@ -1,5 +1,5 @@
 {
-  "originHash" : "d197cb4dcb0a0ed0d16ea457f3318dbf974b43864ccb5beec3507d2062261240",
+  "originHash" : "8a6072507316d7d8d4b0eebbf4b92bcca3660cb72fc5e4ed702495bad475a095",
   "pins" : [
     {
       "identity" : "combine-schedulers",
@@ -116,6 +116,15 @@
       "state" : {
         "revision" : "b23bb4493c439d3e05152bc167014235ba3d47fc",
         "version" : "2.1.2"
+      }
+    },
+    {
+      "identity" : "swift-log",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-log",
+      "state" : {
+        "revision" : "a8e21d20ba39cdcbd148faf0ea78c7c28206449c",
+        "version" : "1.18.0"
       }
     },
     {

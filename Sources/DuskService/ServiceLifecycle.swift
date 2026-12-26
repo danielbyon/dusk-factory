@@ -42,8 +42,16 @@ public enum ServiceMain {
             } operation: {
                 try await Controller(facts: facts)
             }
-            try await controller.reconcile()
-            try await OwnerConnection(reference: reference, controller: controller).serve()
+            @Dependency(\.makeOperationalLog) var makeLog
+            let log = makeLog()
+            do {
+                try await controller.reconcile()
+                log.record(.completed)
+            } catch {
+                log.record(.failed)
+                throw error
+            }
+            try await OwnerConnection(reference: reference, controller: controller, log: log).serve()
         default:
             throw DuskError.invalidInput
         }

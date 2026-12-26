@@ -8,6 +8,7 @@ import Foundation
 struct OwnerConnection: Sendable {
     let reference: PortfolioReference
     let controller: Controller
+    let log: OperationalLog
 
     func serve() async throws {
         let secret = OwnerChannel.randomBytes()
@@ -56,7 +57,9 @@ struct OwnerConnection: Sendable {
                 source.resume()
             }
             incoming.resume()
+            log.record(.listening)
         }
         for source in signals { source.cancel() }
+        log.record(.drained)
     }
 }

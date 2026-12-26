@@ -223,17 +223,20 @@ Two clients can start with the same snapshot and read GitHub in a different orde
 
 Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. Before writing, the service verifies the handle and file identity again, checks that the receipt sequence reaches the current revision and decodes each historical request and disposition. Incompatible history stops startup, including a paused start. There is no background scheduler or automatic worker dispatch.
 
+To check whether a service reached its listener, filter Console on the Mac by subsystem `dusk.service` and category `lifecycle`. Startup reconciliation can finish with work still on hold. A listening event means the local socket is ready. A drained event means the listener closed and the last client finished. macOS controls log retention. Use `status` and `receipt` for durable decisions.
+
 ### 5.1. Where to change the service
 
 1. **Commands.** Swift ArgumentParser validates the client arguments in `Sources/dusk/CLI.swift`. The leading `service` command replaces the process with the sibling `dusk-service` executable. Keep its arguments in `ServiceMain` so the foreground PID and signal handling survive the handoff.
 2. **Effects.** After opening the portfolio, `ServiceMain` binds it to one TCA store with Dependencies. The same scope supplies the repository client, date and UUID generators for startup, requests and retries. `RequestEffects` captures the clients before dispatching blocking work. A test supplies its own portfolio and observations. The writer reads wall time again inside the transaction before it spends a grant.
 3. **Timeouts.** Each Git or GitHub CLI invocation has 20 seconds of awake time. Reading output and waiting for exit share that budget. The production `SuspendingClock` and Dispatch uptime both exclude system sleep. Neither clock decides when a grant expires. Tests advance a Clocks `TestClock` and separately check real pipes, termination and child exit.
+4. **Operational logging.** Each service start gets a swift-log logger through Dependencies. `ServiceLifecycle` records reconciliation and `OwnerConnection` records listening and shutdown. `LifecycleHandler` sends only fixed messages and matching `phase` and `outcome` values to macOS unified logging. Keep logger metadata empty. Leave requests, errors, identifiers and issue text out of the log.
 
 ### 5.2. Package choices
 
 Swift Testing and TCA's `TestStore` check decisions and publication order. The tests use CustomDump to compare records and SnapshotTesting with GRDBSnapshotTesting to compare database contents. For CLI output, assert the received fields, request IDs and file bytes directly. Timestamps and generated IDs would make full output snapshots brittle.
 
-Keep Foundation `Process` for Git and GitHub CLI. A move to Swift Subprocess would need to simplify the code while preserving executable checks, the restricted environment, output bounds and confirmed exit. The service already returns limited diagnostics and durable receipts. There's no current need for a second log through swift-log or for other Point-Free packages.
+Keep Foundation `Process` for Git and GitHub CLI. A move to Swift Subprocess would need to simplify the code while preserving executable checks, the restricted environment, output bounds and confirmed exit. Add other Point-Free packages only when a concrete use justifies them.
 
 Swift 6 diagnostics stay enabled. Opt-in strict memory checking flags the Darwin file, socket, process and buffer calls. Review those lifetimes before enforcing it. Authorization depends on validated values and durable grant uses across processes. A noncopyable value could protect a local handle but could not enforce that database rule. Startup remains explicit. A launchd job and a SwiftUI client sit outside this workflow.
 
@@ -248,7 +251,9 @@ xcrun swift build -c release --force-resolved-versions
 xcrun swift test -c release --force-resolved-versions
 ```
 
-The Swift Testing suites exercise file-backed portfolios, a real local Git checkout and a controlled substitute for GitHub CLI. `--filter ReviewJourney` runs the normal three-process sequence. `--filter ServiceFaults` runs independent fault scenarios. `--filter CLICompatibility` checks the authenticated commands and local help. `--filter Frameworks` checks isolated dependencies and timeouts. The tests use the executables beside the test bundle, including when you pass `--scratch-path`. Disposable evidence stays under `.build/runs` by default. Set `DUSK_TEST_RUN` to a short alphanumeric directory name to keep a run separate. To exercise the settings boundary, each process that needs a private settings repository creates a unique 0700 directory under `/private/tmp/dusk-settings-…`. Each fixture records its own path in `settings-location`. No test needs a real account, credentials or a live PR.
+The Swift Testing suites exercise file-backed portfolios, a real local Git checkout and a controlled substitute for GitHub CLI. `--filter ReviewJourney` runs the normal three-process sequence. `--filter ServiceFaults` runs independent fault scenarios. `--filter CLICompatibility` checks the authenticated commands and local help. `--filter Frameworks` checks isolated dependencies and timeouts. `--filter OperationalLogging` checks the event allowlist, logger copies and lifecycle ordering. It runs the service in child processes so signal handling stays isolated.
+
+The tests use the executables beside the test bundle, including when you pass `--scratch-path`. Disposable evidence stays under `.build/runs` by default. Set `DUSK_TEST_RUN` to a short alphanumeric directory name to keep a run separate. To exercise the settings boundary, each process that needs a private settings repository creates a unique 0700 directory under `/private/tmp/dusk-settings-…`. Each fixture records its own path in `settings-location`. No test needs a real account, credentials or a live PR.
 
 The suites count observed linked-issue changes and record assessments. They cannot measure edits between reads, actual amendments, unnecessary reassessments, extra agent turns or work against obsolete terms. Live GitHub resolution, worker execution, power-loss recovery and Windows behavior require separate qualification.
 
