@@ -90,7 +90,9 @@ struct RequestEffects: Sendable {
             // The call may have lost its return after a successful commit. Do not repeat the
             // write on an unknown outcome, even if the current view looks unchanged.
             if let reply = try? portfolio.lookup(proposal.input.instruction) {
-                return .recorded(reply, try portfolio.load())
+                // The receipt establishes the decision independently of the current view.
+                guard let facts = try? portfolio.load() else { return .recovered(reply) }
+                return .recorded(reply, facts)
             }
             throw DuskError.uncertain
         }
@@ -151,6 +153,9 @@ struct Engine {
                             await send(.submitted(job, retries: retries - 1))
                         case .stale:
                             throw DuskError.stale
+                        case .recovered(let receipt):
+                            await send(.finished(job.id, nil))
+                            job.reply(receipt)
                         case .recorded(let receipt, let facts):
                             await send(.finished(job.id, facts))
                             job.reply(receipt)
@@ -204,7 +209,11 @@ final class Controller {
             let input = try Wire.encode(Refresh(selection: selection.id))
             let request = OwnerRequest(command: .refresh, input: input, requestID: uuid())
             let reply = await submit(request, caller: OwnerID.reconciler)
-            guard reply.revision != nil else { throw DuskError.storage }
+            // Recovery of a durable receipt alone cannot establish that the
+            // controller has the facts it needs to finish startup.
+            guard let revision = reply.revision, store.committed.revision >= revision else {
+                throw DuskError.storage
+            }
         }
     }
 }

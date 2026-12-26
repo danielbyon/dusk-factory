@@ -149,6 +149,33 @@ struct Check: Codable, Equatable, Sendable {
         let item: String
         let id: String
         let head: String?
+        var merge: String?
+
+        // Keep the immutable merge across a pending recheck. The public
+        // representation already carries it in a successful check's evidence.
+        static let storing = CodingUserInfoKey(rawValue: "dusk.storingDelivery")!
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(item, forKey: .item)
+            try c.encode(id, forKey: .id)
+            try c.encodeIfPresent(head, forKey: .head)
+            if encoder.userInfo[Self.storing] as? Bool == true {
+                try c.encodeIfPresent(merge, forKey: .merge)
+            }
+        }
+
+        static func evidence(item: String, head: String, merge: String) -> String {
+            "\(item) at \(head) merged as \(merge)"
+        }
+
+        func conflicts(with other: Self) -> Bool {
+            guard item == other.item else { return false }
+            if id != other.id { return true }
+            if let head, let next = other.head, head != next { return true }
+            if let merge, let next = other.merge, merge != next { return true }
+            return false
+        }
     }
 }
 
@@ -159,6 +186,21 @@ struct ReviewObservation: Codable, Equatable, Sendable {
     var prerequisites: [Check]
 
     var ready: Bool { prerequisites.allSatisfy(\.verified) }
+
+    /// Earlier selections stored the merge only in Dusk's own verified record.
+    /// Accept that exact format for a typed delivery. Never interpret user terms.
+    mutating func restoreVerifiedMerges() throws {
+        for index in prerequisites.indices {
+            let check = prerequisites[index]
+            guard check.verified, check.outcome == .mergedDelivery,
+                  let delivery = check.delivery, delivery.merge == nil, let head = delivery.head else { continue }
+            let merge = check.evidence.split(separator: " ").last.map(String.init) ?? ""
+            guard merge.isObjectID,
+                  check.evidence == Check.Delivery.evidence(item: delivery.item, head: head, merge: merge)
+            else { throw DuskError.incompatible }
+            prerequisites[index].delivery?.merge = merge
+        }
+    }
 }
 
 struct Selection: Codable, Equatable, Sendable {

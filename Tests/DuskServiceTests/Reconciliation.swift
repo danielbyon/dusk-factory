@@ -140,7 +140,7 @@ extension IssueChanges {
             let current = try fixture.records
             try #require(current.authorityRevision > delayed.input.current.authorityRevision)
             switch try fixture.environment.persist(delayed) {
-            case .recorded(let receipt, _):
+            case .recorded(let receipt, _), .recovered(let receipt):
                 reply = receipt
             case .stale:
                 // The engine retries the original instruction with its old preconditions.
@@ -220,7 +220,7 @@ extension IssueChanges {
             _ = try fixture.delegate([Candidate(item: "example/review#9", requirements: [])])
             let current = try fixture.records
             switch try fixture.environment.persist(delayed) {
-            case .recorded(let receipt, _): refusal = receipt
+            case .recorded(let receipt, _), .recovered(let receipt): refusal = receipt
             case .stale: refusal = try fixture.submit(command, id: instruction.request)
             }
             #expect(refusal.kind == .refused && refusal.message == DuskError.stale.rawValue)

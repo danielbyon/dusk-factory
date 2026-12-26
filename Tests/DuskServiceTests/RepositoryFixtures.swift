@@ -44,7 +44,7 @@ struct RepositoryFixture: Sendable {
          "HOME": folder.path, "GIT_TERMINAL_PROMPT": "0"]
     }
 
-    init(format: String = "sha256", tracked: Bool = false) throws {
+    init(format: String = "sha256", tracked: Bool = false, gitlink: Bool = false) throws {
         let directory = try Fixture(suffix: "-source").root
         folder = directory
         checkout = directory.appendingPathComponent("review")
@@ -66,7 +66,14 @@ struct RepositoryFixture: Sendable {
         _ = try run(["init", "-q", "--initial-branch=main", settingsFile.deletingLastPathComponent().path])
         _ = try run(["init", "-q", "--initial-branch=topic", "--object-format=" + format, "review"])
         _ = try run(["-C", "review", "remote", "add", "origin", "https://github.com/example/review.git"])
-        if tracked {
+        if gitlink {
+            // A parent can be clean even though the nested checkout is empty.
+            let target = String(repeating: "a", count: format == "sha1" ? 40 : 64)
+            try FileManager.default.createDirectory(at: checkout.appendingPathComponent("vendor"),
+                                                    withIntermediateDirectories: false)
+            _ = try run(["-C", "review", "update-index", "--add", "--cacheinfo", "160000,\(target),vendor"])
+            tree = try run(["-C", "review", "write-tree"])
+        } else if tracked {
             try Data("Tracked bytes".utf8).write(to: checkout.appendingPathComponent("tracked.txt"))
             _ = try run(["-C", "review", "update-index", "--add", "--", "tracked.txt"])
             tree = try run(["-C", "review", "write-tree"])
@@ -182,6 +189,7 @@ struct RepositoryFixture: Sendable {
           repos/example/review/git/commits/*|repos/fork/review/git/commits/*)
             file=commit
             if test -f "$HOME/merge-${1##*/}"; then file="merge-${1##*/}"; fi ;;
+          repos/example/review/pulls/6) file=pull6 ;;
           repos/example/review/pulls/7) file=pull7 ;;
           repos/example/review/pulls/8|repos/example/dependency/pulls/8) file=pull8 ;;
           repos/example/review/pulls/9) file=pull9 ;;
@@ -204,10 +212,13 @@ struct RepositoryFixture: Sendable {
               *) exit 83 ;;
             esac
             for arg in "$@"; do
-              case "$arg" in number=7) file="$prefix"7 ;; number=8) file="$prefix"8 ;; number=9) file="$prefix"9 ;; number=17) file="$prefix"17 ;; esac
+              case "$arg" in number=6) file="$prefix"6 ;; number=7) file="$prefix"7 ;; number=8) file="$prefix"8 ;; number=9) file="$prefix"9 ;; number=17) file="$prefix"17 ;; esac
             done ;;
           *) printf 'unexpected\n' >> "$HOME/reads"; exit 84 ;;
         esac
+        if test "$file" = pull8 && test -f "$HOME/second-pull8" && /usr/bin/grep -qx pull8 "$HOME/reads"; then
+          file=second-pull8
+        fi
         printf '%s\n' "$file" >> "$HOME/reads"
         exec /bin/cat "$HOME/$file"
         """#

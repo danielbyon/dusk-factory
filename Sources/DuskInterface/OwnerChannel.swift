@@ -20,15 +20,45 @@ package enum OwnerChannel {
         if lstat(reference.socket, &info) == 0 {
             try FileIdentity.check(reference.socket, type: S_IFSOCK)
         }
-        if lstat(reference.capability, &info) == 0 {
-            try FileIdentity.check(reference.capability)
-            guard info.st_size == challengeLength else { throw DuskError.unsafePath }
-        }
+        _ = try capabilityIdentity(reference.capability)
     }
 
     package static func randomBytes() -> Data {
         var generator = SystemRandomNumberGenerator()
         return Data((0..<challengeLength).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    }
+
+    private static func capabilityIdentity(_ path: String) throws -> FileIdentity? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            guard errno == ENOENT else { throw DuskError.unsafePath }
+            return nil
+        }
+        let identity = try FileIdentity.check(path)
+        guard FileIdentity(info) == identity, info.st_size == challengeLength else { throw DuskError.unsafePath }
+        return identity
+    }
+
+    /// Until rename succeeds, the listener has either its previous complete
+    /// capability or no published file. Never repair an invalid file in place.
+    static func publishCapability(_ reference: PortfolioReference, write: (FileHandle) throws -> Void) throws {
+        let directory = try FileIdentity.directory(reference.directory)
+        let destination = reference.capability
+        let previous = try capabilityIdentity(destination)
+        let temporary = destination + "." + UUID().uuidString
+        let fd = try FileIdentity.openPrivate(temporary, flags: O_WRONLY | O_CREAT | O_EXCL)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let identity = try FileIdentity.check(fd, matches: FileIdentity.check(temporary))
+        defer {
+            if (try? FileIdentity.check(temporary)) == identity { _ = unlink(temporary) }
+        }
+        try write(file)
+        try file.close()
+        guard try FileIdentity.directory(reference.directory) == directory,
+              try capabilityIdentity(temporary) == identity,
+              try capabilityIdentity(destination) == previous,
+              renamex_np(temporary, destination, previous == nil ? UInt32(RENAME_EXCL) : 0) == 0
+        else { throw DuskError.unsafePath }
     }
 
     package static func listen(_ reference: PortfolioReference, secret: Data) throws -> Int32 {
@@ -43,14 +73,7 @@ package enum OwnerChannel {
             try address(reference.socket) { Darwin.bind(socket, $0, $1) }
             guard chmod(reference.socket, 0o600) == 0 else { throw DuskError.unsafePath }
             try FileIdentity.check(reference.socket, type: S_IFSOCK)
-            if lstat(reference.capability, &info) == 0 {
-                try FileIdentity.check(reference.capability)
-                guard info.st_size == challengeLength else { throw DuskError.unsafePath }
-            }
-            let keyFD = try FileIdentity.openPrivate(reference.capability, flags: O_WRONLY | O_CREAT)
-            let keyFile = FileHandle(fileDescriptor: keyFD, closeOnDealloc: true)
-            defer { try? keyFile.close() }
-            try keyFile.write(contentsOf: secret)
+            try publishCapability(reference) { try $0.write(contentsOf: secret) }
             guard fcntl(socket, F_SETFL, O_NONBLOCK) == 0, Darwin.listen(socket, 16) == 0 else {
                 throw DuskError.unavailable
             }

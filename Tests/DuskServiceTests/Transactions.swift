@@ -216,3 +216,69 @@ import Testing
         await store.finish()
     }
 }
+
+extension Transactions {
+    @Test @MainActor func recoveredReceiptSurvivesAnUnavailableProjection() async throws {
+        let fixture = try AdmissionFixture()
+        try fixture.register()
+        try fixture.select()
+        let input = try fixture.prepare(.pause)
+        let request = OwnerRequest(command: .pause, input: Data(), requestID: input.instruction.request)
+        let original = try fixture.submit(.pause, id: input.instruction.request)
+        let committed = try fixture.records
+        let body = try await fixture.portfolio.database.write { db in
+            let body = try Data.fetchOne(db, sql: "SELECT body FROM settings WHERE revision=1")
+            let saved = try #require(body)
+            try db.execute(sql: "UPDATE settings SET body=X'00' WHERE revision=1")
+            return saved
+        }
+        let job = Job(id: UUID(), caller: OwnerID.current, request: request) { reply in
+            #expect(reply == original)
+        }
+        let store = TestStore(initialState: Engine.State(committed: input.current, pending: [job.id])) {
+            Engine()
+        } withDependencies: {
+            fixture.install(in: &$0)
+        }
+        await store.send(.observed(job, input, retries: 2))
+        await store.receive(\.finished) { $0.pending.remove(job.id) }
+        await store.finish()
+        #expect(store.state.committed == input.current)
+        let status = OwnerRequest(command: .status, input: Data())
+        #expect(throws: (any Error).self) {
+            try fixture.portfolio.inspect(status, caller: OwnerID.current, time: 100)
+        }
+        let receipt = try OwnerRequest(command: .receipt, input: Wire.encode(input.instruction.request))
+        #expect(try fixture.portfolio.inspect(receipt, caller: OwnerID.current, time: 100) == original)
+        let other = try Instruction(caller: OwnerID.current, request: UUID(), change: .pause)
+        let missing = Prepared(instruction: other, current: input.current, findings: Findings(), time: 100,
+                               newID: UUID(), operation: UUID())
+        #expect(throws: DuskError.uncertain) { try fixture.environment.persist(missing.decide()) }
+
+        try await fixture.portfolio.database.write { db in
+            try db.execute(sql: "UPDATE settings SET body=? WHERE revision=1", arguments: [body])
+        }
+        let controller = try withDependencies(fixture.install) { try Controller(facts: fixture.records) }
+        #expect(await controller.submit(request, caller: OwnerID.current) == original)
+        #expect(try fixture.records == committed)
+        try await controller.reconcile()
+        #expect(try fixture.records.revision == committed.revision + 1)
+        #expect(try fixture.records.paused)
+
+        // Two controllers here represent successive startup attempts. The
+        // second sees the reconciler's receipt, but still has the old facts.
+        let id = UUID()
+        func startup(_ facts: Records) throws -> Controller {
+            try withDependencies {
+                fixture.install(in: &$0)
+                $0.uuid = .constant(id)
+            } operation: { try Controller(facts: facts) }
+        }
+        let prior = try fixture.records
+        try await startup(prior).reconcile()
+        let latest = try fixture.records
+        await #expect(throws: DuskError.storage) { try await startup(prior).reconcile() }
+        try await startup(latest).reconcile()
+        #expect(try fixture.records == latest)
+    }
+}

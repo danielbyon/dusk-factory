@@ -203,12 +203,12 @@ struct ObservationTools: Sendable {
               try read("rev-parse", "--is-inside-work-tree") == "true",
               try read("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none").isEmpty
         else { throw DuskError.identity }
-        // Porcelain status omits changes to entries marked assume-unchanged or skip-worktree.
-        // With -v, only an uppercase H denotes an ordinary tracked entry. Never clear flags
-        // or refresh the user's index to make an incomplete checkout appear trustworthy.
-        let entries = try read("ls-files", "--cached", "-v", "-z")
+        // Status can omit changes to marked entries and to unpopulated submodules.
+        // Require ordinary tracked files or symlinks. A gitlink describes another
+        // repository whose contents this checkout check cannot establish.
+        let entries = try read("ls-files", "--cached", "-v", "--stage", "-z")
         guard entries.isEmpty || (entries.last == "\0" && entries.split(separator: "\0").allSatisfy {
-            $0.hasPrefix("H ")
+            $0.hasPrefix("H 100644 ") || $0.hasPrefix("H 100755 ") || $0.hasPrefix("H 120000 ")
         }) else { throw DuskError.identity }
         let gitDirectory = try read("rev-parse", "--absolute-git-dir")
         let common = try read("rev-parse", "--path-format=absolute", "--git-common-dir")

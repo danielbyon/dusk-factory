@@ -47,7 +47,9 @@ struct Records: Equatable, Sendable {
             appliedSettings = try JSONDecoder().decode(Settings.self, from: body)
         }
         projects = try rows("SELECT body FROM projects ORDER BY id")
-        selections = try rows("SELECT body FROM selections ORDER BY rowid")
+        var choices: [Selection] = try rows("SELECT body FROM selections ORDER BY rowid")
+        for index in choices.indices { try choices[index].observation.restoreVerifiedMerges() }
+        selections = choices
         tasks = try rows("SELECT body FROM tasks ORDER BY rowid")
         obligations = try rows("SELECT body FROM obligations ORDER BY task, kind")
         grants = try rows("SELECT body FROM grants ORDER BY rowid")
@@ -88,22 +90,73 @@ struct Evidence: Codable, Sendable {
     /// Keep the order of completed checks in the decision evidence. A successful
     /// repeat is useful to overlapping requests even when the selection is unchanged.
     struct Confirmation: Codable, Sendable {
-        let reverse: UInt64?
-        let pull: UInt64?
-        let link: UInt64?
-        let issue: UInt64?
-        let checkout: UInt64?
-        var proofs: [String: UInt64] = [:]
+        struct Proof: Codable, Sendable {
+            let issueID: String
+            let delivery: Check.Delivery
+            var issue: UInt64
+            var pull: UInt64
+            var link: UInt64
+        }
+
+        var repository: UInt64?
+        var branch: UInt64?
+        var reverse: UInt64?
+        var pull: UInt64?
+        var link: UInt64?
+        var issue: UInt64?
+        var checkout: UInt64?
+        var fingerprint: UInt64?
+        var assessment: UInt64?
+        var deliveries: [String: Proof]?
+
+        init() {}
 
         init(_ read: Observed) {
+            repository = read.progress.repositoryReadOrder
+            branch = read.progress.branchReadOrder
             reverse = read.progress.reverseReadOrder
             pull = read.progress.pullReadOrder
             link = read.progress.linkReadOrder
             issue = read.progress.issueReadOrder
             checkout = read.progress.checkoutReadOrder
+            var proofs: [String: Proof] = [:]
             for check in read.value.prerequisites where check.verified {
-                proofs[check.requirement] = check.proofReadOrder
+                guard let detail = read.progress.dependencies[check.requirement],
+                      let delivery = check.delivery, let pull = detail.pullReadOrder,
+                      let link = detail.linkReadOrder else { continue }
+                proofs[check.requirement] = Proof(issueID: detail.issueID, delivery: delivery,
+                                                  issue: detail.readOrder, pull: pull, link: link)
             }
+            if !proofs.isEmpty { deliveries = proofs }
+        }
+
+        // Commits can arrive out of read order. An explicit PR lookup says
+        // nothing about the reverse lookup used by an earlier issue alias.
+        mutating func include(_ next: Self) {
+            func latest(_ a: UInt64?, _ b: UInt64?) -> UInt64? {
+                if let a, let b { return max(a, b) }
+                return a ?? b
+            }
+            repository = latest(repository, next.repository)
+            branch = latest(branch, next.branch)
+            reverse = latest(reverse, next.reverse)
+            pull = latest(pull, next.pull)
+            link = latest(link, next.link)
+            issue = latest(issue, next.issue)
+            checkout = latest(checkout, next.checkout)
+            fingerprint = latest(fingerprint, next.fingerprint)
+            assessment = latest(assessment, next.assessment)
+            guard let proofs = next.deliveries else { return }
+            var combined = deliveries ?? [:]
+            combined.merge(proofs) { prior, current in
+                guard prior.issueID == current.issueID, prior.delivery == current.delivery else { return current }
+                var proof = current
+                proof.issue = max(prior.issue, current.issue)
+                proof.pull = max(prior.pull, current.pull)
+                proof.link = max(prior.link, current.link)
+                return proof
+            }
+            deliveries = combined
         }
     }
 
@@ -116,7 +169,9 @@ struct Evidence: Codable, Sendable {
         var latest: [UUID: Confirmation] = [:]
         while let row = try rows.next() {
             let samples = try JSONDecoder().decode(Samples.self, from: row)
-            if let reads = samples.confirmations { latest.merge(reads) { _, newer in newer } }
+            for (id, read) in samples.confirmations ?? [:] {
+                latest[id, default: Confirmation()].include(read)
+            }
         }
         return latest
     }
@@ -168,6 +223,7 @@ struct Proposal: Sendable {
 
 enum Commit: Sendable {
     case recorded(Reply, Records)
+    case recovered(Reply)
     case stale
 }
 
@@ -236,11 +292,14 @@ extension Portfolio {
                 let permission = proposal.permission ?? facts.grants.first { $0.id == use.grant }
                 guard let permission, permission.id == use.grant else { return .stale }
                 if !permission.covers(permission.scope, project: permission.project, at: now(), in: facts) {
-                    guard case .select = instruction.change, !proposal.rechecked.isEmpty else { return .stale }
-                    // The new selection lost its permission. Commit just the refusal and
-                    // the observations that already apply to independently selected work.
-                    proposal = Proposal(input: proposed.input, message: "", refusal: .authority,
-                                        rechecked: proposed.rechecked)
+                    // Expiry cancels the permission, but cannot erase an edit
+                    // observed on an existing task before the writer ran.
+                    if let refusal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority) {
+                        proposal = refusal
+                    } else {
+                        guard case .select = instruction.change, !proposal.rechecked.isEmpty else { return .stale }
+                        proposal = Proposal(input: proposal.input, message: "", refusal: .authority)
+                    }
                 } else if case .selection = permission.scope {
                     guard let selection = proposal.selection, selection.grant == permission.id,
                           !facts.restricted(selection.candidate, observed: selection.observation,
@@ -248,7 +307,8 @@ extension Portfolio {
                 }
             } else if let permission = proposal.permission, permission.revokedAt == nil,
                       permission.validUntil <= now() {
-                proposal = Proposal(input: proposed.input, message: "", refusal: .authority)
+                proposal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority)
+                    ?? Proposal(input: proposal.input, message: "", refusal: .authority)
             }
             let next = facts.revision + 1
             let reply = proposal.receipt(next)
@@ -278,12 +338,15 @@ extension Portfolio {
                     """, arguments: [project.id, project.repository.id, try Wire.encode(project)])
             }
         }
+        let storage = JSONEncoder()
+        storage.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        storage.userInfo[Check.Delivery.storing] = true
         for selection in change.rechecked.map(\.selection) + [change.selection].compactMap({ $0 }) {
             let id = selection.id.uuidString
             try db.execute(sql: """
                 INSERT INTO selections VALUES (?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET body=excluded.body
-                """, arguments: [id, selection.project, selection.target.pullID, try Wire.encode(selection)])
+                """, arguments: [id, selection.project, selection.target.pullID, try storage.encode(selection)])
             if !change.input.current.selections.contains(where: { $0.id == selection.id }) {
                 for alias in selection.target.aliases {
                     try db.execute(sql: "INSERT INTO aliases VALUES (?, ?, ?)",
@@ -321,6 +384,6 @@ extension Portfolio {
                            arguments: [revision, assessment.record.task.uuidString, try Wire.encode(assessment)])
         }
         try db.execute(sql: "INSERT INTO evidence VALUES (?, ?)",
-                       arguments: [revision, try Wire.encode(change.evidence)])
+                       arguments: [revision, try storage.encode(change.evidence)])
     }
 }

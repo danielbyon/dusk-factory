@@ -1,5 +1,5 @@
 import Darwin
-import DuskInterface
+@testable import DuskInterface
 @testable import DuskService
 import Foundation
 import Testing
@@ -49,13 +49,16 @@ private final class CommandPeer {
 @Suite struct CLICompatibility {
     @Test func commandsSendExactAuthenticatedInputs() throws {
         let peer = try CommandPeer()
-        let file = peer.fixture.root.appendingPathComponent("--help file.json").path
+        let file = peer.fixture.root.appendingPathComponent("--help \"draft\".json").path
         let document = Data(" {\n  \"value\": 0.500, \"text\": \"é\" \n}\n".utf8)
         try document.write(to: URL(fileURLWithPath: file), options: .withoutOverwriting)
         let history = peer.fixture.reference.history
-        let registration = Data("{\"history\":\"\(history)\",\"revision\":-2,\"path\":\"\(file)\",\"settings\":".utf8)
-            + document + Data("}".utf8)
-        let record = Data("{\"path\":\"\(file)\",\"record\":".utf8) + document + Data("}".utf8)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let path = try encoder.encode(file)
+        let registration = Data("{\"history\":\"\(history)\",\"revision\":-2,\"path\":".utf8)
+            + path + Data(",\"settings\":".utf8) + document + Data("}".utf8)
+        let record = Data("{\"path\":".utf8) + path + Data(",\"record\":".utf8) + document + Data("}".utf8)
         let id = UUID()
         let argument = [id.uuidString.lowercased()]
         let encoded = try Wire.encode(id)
@@ -170,5 +173,60 @@ private final class CommandPeer {
         let paused = try peer.launch(["service", "start"] + location + ["--paused"], rejectDiagnostic: true).wait()
         #expect(paused.status == 1 && paused.stdout.isEmpty && paused.stderr.isEmpty)
         #expect(try Portfolio(disk.reference).load() == initial)
+    }
+}
+
+extension CLICompatibility {
+    @Test func incompletePublicationLeavesTheLastValidLaunchIntact() throws {
+        let disk = try Fixture()
+        let reference = disk.reference
+        try #require(mkdir(disk.root.path, 0o700) == 0)
+
+        func shortWrite() throws {
+            let socket = try OwnerChannel.listen(reference, secret: Data(count: 1))
+            close(socket)
+        }
+        func interrupt(previous: FileIdentity?) throws {
+            try OwnerChannel.publishCapability(reference) { file in
+                try file.write(contentsOf: Data(count: 1))
+                var info = stat()
+                try #require(fstat(file.fileDescriptor, &info) == 0 && info.st_size == 1)
+                if let previous {
+                    #expect(FileIdentity(info) != previous)
+                    #expect(try FileIdentity.check(reference.capability) == previous)
+                } else {
+                    #expect(lstat(reference.capability, &info) != 0 && errno == ENOENT)
+                }
+                throw DuskError.storage
+            }
+        }
+        func launch() throws -> FileIdentity {
+            try OwnerChannel.validate(reference)
+            let socket = try OwnerChannel.listen(reference, secret: OwnerChannel.randomBytes())
+            defer { close(socket) }
+            try OwnerChannel.validate(reference)
+            return try FileIdentity.check(reference.capability)
+        }
+
+        #expect(throws: DuskError.storage) { try interrupt(previous: nil) }
+        #expect(throws: DuskError.unsafePath) { try shortWrite() }
+        var info = stat()
+        try #require(lstat(reference.capability, &info) != 0 && errno == ENOENT)
+        let first = try launch()
+        #expect(throws: DuskError.storage) { try interrupt(previous: first) }
+        #expect(throws: DuskError.unsafePath) { try shortWrite() }
+        #expect(try FileIdentity.check(reference.capability) == first)
+        #expect(try launch() != first)
+        let invalid = try Fixture()
+        try #require(mkdir(invalid.root.path, 0o700) == 0)
+        let path = invalid.reference.capability
+        let fd = try FileIdentity.openPrivate(path, flags: O_WRONLY | O_CREAT | O_EXCL)
+        close(fd)
+        let existing = try FileIdentity.check(path)
+        #expect(throws: DuskError.unsafePath) { try OwnerChannel.validate(invalid.reference) }
+        #expect(throws: DuskError.unsafePath) {
+            try OwnerChannel.publishCapability(invalid.reference) { _ in Issue.record("Existing file was invalid.") }
+        }
+        #expect(try FileIdentity.check(path) == existing)
     }
 }

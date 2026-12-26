@@ -173,7 +173,7 @@ private extension Proposal {
         guard target.repository == project.repository.id, target.base.repository == target.repository,
               target.checkout == project.checkout, target.head.commit == project.checkout.commit,
               target.head.tree == project.checkout.tree, target.issueID == value.issue?.id,
-              value.prerequisites.count <= Requirement.limit,
+              value.prerequisites.count <= Requirement.limit, !value.hasConflictingDeliveries,
               target.number > 0, target.pullID.isMeaningful else { throw DuskError.identity }
     }
 
@@ -201,6 +201,7 @@ private extension Proposal {
                                    issueReadOrder: input.findings.observed.first?.progress.issueReadOrder)
             })
         task = accepted
+        confirmations[choice.id, default: .init()].assessment = accepted.baseline?.issueReadOrder
         use = GrantUse(grant: permit.id, operation: accepted.id, at: input.time)
         obligations = [Obligation(
             task: accepted.id, kind: .review, trigger: "Accepted read-only review", scope: choice.target,
@@ -244,8 +245,7 @@ private extension Check {
         }
         guard let reference else { return }
         if let current = delivery {
-            guard current.item == reference.item, current.id == reference.id,
-                  current.head == nil || reference.head == nil || current.head == reference.head
+            guard current.item == reference.item, !current.conflicts(with: reference)
             else { throw DuskError.identity }
             if current.head != nil { return }
         }
@@ -274,15 +274,15 @@ private extension Selection {
         }
     }
 
-    /// Discovery can learn an object's identity before it loses the race to
-    /// commit. Only bind what the current selection already asks to verify.
-    mutating func retainIdentities(from observed: ReviewObservation) {
+    /// A stale read can establish the identity of an existing dependency or
+    /// a delivery explicitly nominated for it. It cannot prove the result.
+    mutating func retainIdentities(from observed: ReviewObservation, supplied: [Requirement]) {
         for index in observation.prerequisites.indices where !observation.prerequisites[index].verified {
             let key = observation.prerequisites[index].requirement
             guard let check = observed.prerequisites.first(where: { $0.requirement == key }),
                   check.verified, let issue = check.issueID else { continue }
             var nomination: Check.Delivery?
-            if let delivery = check.delivery, candidate.requirements.contains(where: {
+            if let delivery = check.delivery, (candidate.requirements + supplied).contains(where: {
                 guard let item = $0.delivery else { return false }
                 return (try? GitHubItem($0.issue).key) == key && (try? GitHubItem(item).key) == delivery.item
             }) {
@@ -325,6 +325,11 @@ private extension Selection {
 }
 
 private extension ReviewObservation {
+    var hasConflictingDeliveries: Bool {
+        let deliveries = prerequisites.compactMap(\.delivery)
+        return deliveries.contains { delivery in deliveries.contains(where: delivery.conflicts) }
+    }
+
     /// The listing, issue details and delivery must still describe the same objects.
     /// If a delivery becomes temporarily unverifiable, keep its reference for the next read.
     mutating func reconcilePrerequisites(with previous: Self) throws {
@@ -345,8 +350,10 @@ extension Proposal {
     /// A retry can fail its authority precondition before reading GitHub again.
     /// Refuse the stale decision and keep only attributable changes and holds.
     /// Never transfer permission, proof or an assessment from the old proposal.
-    func refusingStaleDecision(in current: Records, confirmations: [UUID: Evidence.Confirmation]) -> Proposal? {
-        var refusal = Proposal(input: input, message: "", refusal: .stale)
+    func refusingStaleDecision(
+        in current: Records, confirmations: [UUID: Evidence.Confirmation], reason: DuskError = .stale
+    ) -> Proposal? {
+        var refusal = Proposal(input: input, message: "", refusal: reason)
         var sawChange = false
         var reads = rechecked
         if let selection { reads.append(Reconciled(selection: selection, task: task)) }
@@ -357,31 +364,38 @@ extension Proposal {
                   live.target == observed.target else { continue }
             var state = Reconciled(selection: live)
             let selectionID = prior.id
-            let earlier = facts.tasks.first { $0.selection == selectionID }
             var active = current.tasks.first { $0.selection == selectionID }
-            // A snapshot can precede an assessment while its issue read follows it.
-            // Compare monotonic order only for evidence committed since this snapshot.
-            let currentOrder = active?.baseline?.issueReadOrder
-            let intervening = currentOrder != earlier?.baseline?.issueReadOrder ? currentOrder : nil
+            let newer = confirmations[selectionID]
             var evidence = input.findings.observed.map(\.progress)
             if let partial = input.findings.interruptedIssues[selectionID] { evidence.append(partial) }
             var superseded = false
             for sample in input.findings.issueReads where sample.matches(live) {
                 let issue = sample.issue
                 let order = sample.order
-                superseded = intervening.map { $0 > order } ?? false
+                superseded = newer?.assessment.map { $0 > order } ?? false
                 if issue != prior.observation.issue || issue != live.observation.issue { sawChange = true }
                 guard !superseded, issue != state.selection.observation.issue, var task = active else { continue }
-                state.selection.observation.issue = issue
+                // A later read tells us which fingerprint to display. Only
+                // a later assessment can settle the intervening edit.
+                if newer?.fingerprint.map({ $0 > order }) != true {
+                    state.selection.observation.issue = issue
+                    refusal.confirmations[selectionID, default: .init()].fingerprint = order
+                }
                 recordEdit(&task, order: order)
                 active = task
                 state.task = task
                 state.reassessment = assessmentObligation(task, selection: state.selection)
             }
-            state.selection.retainIdentities(from: observed.observation)
+            // A valid refresh can introduce a nomination without amending the
+            // accepted terms. Bind only its object, never its head or proof.
+            var supplied: [Requirement] = []
+            if case .refresh(let request) = input.instruction.change,
+               request.selection == selectionID, request.revision == prior.revision {
+                supplied = request.requirements ?? []
+            }
+            state.selection.retainIdentities(from: observed.observation, supplied: supplied)
             if state.selection != live { sawChange = true }
 
-            let newer = confirmations[selectionID]
             let proofs = live.observation.prerequisites.filter(\.verified)
             var checked: Set<String> = []
             for proof in proofs {
@@ -389,10 +403,12 @@ extension Proposal {
                 for sample in evidence where sample.samePull(as: live) {
                     guard let detail = sample.dependencies[key] else { continue }
                     checked.insert(key)
-                    guard detail.contradicts(proof) else { continue }
+                    switch detail.conflict(with: proof, since: newer?.deliveries?[key]) {
+                    case .none: continue
+                    case .superseded: superseded = true
+                    case .unresolved: state.selection.gap = state.selection.gap ?? .observation
+                    }
                     sawChange = true
-                    if let order = newer?.proofs[key], order > detail.readOrder { continue }
-                    state.selection.gap = state.selection.gap ?? .observation
                 }
             }
             let pending = observed.observation.prerequisites.filter {
@@ -520,7 +536,7 @@ private extension Proposal {
         // An empty listing cannot disprove a known dependency that did not fit.
         if prior.gap == .prerequisiteLimit { choice.gap = .prerequisiteLimit }
         if choice.gap == nil, let result {
-            confirmations[choice.id] = Evidence.Confirmation(result)
+            confirmations[choice.id, default: .init()].include(Evidence.Confirmation(result))
         } else {
             confirmations[choice.id] = nil
         }
@@ -548,13 +564,14 @@ private extension Proposal {
 
     /// Count the reads in discovery order. A listing and its detail can show
     /// different edits even when the final fingerprint matches the snapshot.
-    func recordIssueReads(in state: inout Reconciled, from original: Selection) {
+    mutating func recordIssueReads(in state: inout Reconciled, from original: Selection) {
         var previous = original.observation.issue
         var changed = false
         for read in input.findings.issueReads where read.matches(original) {
             // A native blocker belongs to its issue. Other terms on a PR that
             // also referenced this issue stay with that PR.
             if !read.blockers.isEmpty { state.selection.retainListedBlockers(read.blockers) }
+            confirmations[original.id, default: .init()].fingerprint = read.order
             guard read.issue != previous else { continue }
             previous = read.issue
             changed = true
@@ -614,6 +631,7 @@ private extension Proposal {
         active.revision += 1
         task = active
         assessment = checked
+        confirmations[choice.id, default: .init()].assessment = baseline.issueReadOrder
         obligations = [assessmentObligation(active, selection: choice)]
         message = baseline.materialHold ? "Material change held for reconciliation." : "Assessment recorded."
         reference = active.id.uuidString
