@@ -49,11 +49,13 @@ struct GitHubItem: Hashable, Sendable {
                 throw DuskError.invalidInput
             }
         }
-        guard candidate.requirements.count <= 32 else { throw DuskError.invalidInput }
+        guard candidate.requirements.count <= Requirement.limit else { throw DuskError.invalidInput }
         var seen: Set<String> = []
         for requirement in candidate.requirements {
             let item = try Self(requirement.issue)
-            guard item.kind != .pull, requirement.result.isMeaningful, seen.insert(item.key).inserted,
+            let validResult = requirement.outcome == nil
+                ? requirement.result?.isMeaningful == true : requirement.result == nil
+            guard item.kind != .pull, validResult, seen.insert(item.key).inserted,
                   (requirement.delivery == nil) == (requirement.head == nil)
             else { throw DuskError.invalidInput }
             if let delivery = requirement.delivery {
@@ -319,9 +321,9 @@ private struct GitHub {
                 let prefix = "https://api.github.com/repos/"
                 guard blocker.repositoryURL.hasPrefix(prefix) else { throw DuskError.identity }
                 let key = "\(blocker.repositoryURL.dropFirst(prefix.count))#\(blocker.fingerprint.number)"
-                guard requirements.count < 64 else { throw DuskError.observation }
                 if known.insert(key).inserted {
-                    requirements.append(Requirement(issue: key, result: "Verify the blocking issue's delivery"))
+                    guard requirements.count < Requirement.limit else { throw DuskError.observation }
+                    requirements.append(Requirement(issue: key, outcome: .mergedDelivery))
                 }
             }
         }
@@ -370,9 +372,16 @@ private struct GitHub {
 
     func check(_ required: Requirement, projects: [Project], account: String) throws -> Check {
         let item = try GitHubItem(required.issue)
+        guard required.outcome == .mergedDelivery, required.result == nil else {
+            guard let result = required.result else { throw DuskError.invalidInput }
+            return Check(requirement: item.key, result: result, verified: false,
+                         evidence: "Independent result unverified. A merge cannot establish this result.",
+                         next: "Keep this selection pending until independent evidence can be verified.")
+        }
+        let result = "Linked merged delivery"
         func pending(_ reason: String) -> Check {
-            Check(requirement: item.key, result: required.result, verified: false, evidence: reason,
-                  next: "Refresh with the linked merged PR and its verified head.")
+            Check(requirement: item.key, result: result, verified: false, evidence: reason,
+                  next: "Refresh with the linked merged PR and its verified head.", outcome: .mergedDelivery)
         }
         guard let project = projects.first(where: { $0.repository.name == item.repository }),
               project.account == account else { return pending("Missing verified project mapping.") }
@@ -395,7 +404,8 @@ private struct GitHub {
                   $0.id == issue.fingerprint.id && $0.number == item.number && $0.repository.nameWithOwner == item.repository
               })
         else { return pending("The expected linked delivery is unverified.") }
-        return Check(requirement: item.key, result: required.result, verified: true,
-                     evidence: "\(link.key) at \(expected) merged as \(merge)", next: "Recheck on refresh.")
+        return Check(requirement: item.key, result: result, verified: true,
+                     evidence: "\(link.key) at \(expected) merged as \(merge)", next: "Recheck on refresh.",
+                     outcome: .mergedDelivery)
     }
 }

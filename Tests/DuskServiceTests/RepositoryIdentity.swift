@@ -164,6 +164,110 @@ import Testing
         #expect(try fixture.read("reads") == reads)
     }
 
+    @Test(arguments: ["--assume-unchanged", "--skip-worktree", "dirty", "sparse"])
+    func hiddenOrIncompleteWorktreesFailBothReads(_ mode: String) throws {
+        let fixture = try RepositoryFixture(tracked: true)
+        let tools = try fixture.tools
+        func git(_ arguments: String...) throws -> String {
+            let output = try tools.run(tools.git, ["-C", fixture.checkout.path] + arguments)
+            return String(decoding: output, as: UTF8.self).trimmingCharacters(in: .newlines)
+        }
+        try #require(git("ls-files", "-v") == "H tracked.txt")
+        let project = try fixture.register()
+        try #require(fixture.observe(project).ready)
+        if mode == "sparse" {
+            _ = try git("config", "core.sparseCheckout", "true")
+        } else {
+            if mode != "dirty" { _ = try git("update-index", mode, "--", "tracked.txt") }
+            try Data("Different bytes".utf8).write(to: fixture.checkout.appendingPathComponent("tracked.txt"))
+            let expected = try git("rev-parse", "HEAD:tracked.txt")
+            try #require(git("hash-object", "--no-filters", "tracked.txt") != expected)
+        }
+        let status = try git("status", "--porcelain=v1", "--untracked-files=all")
+        try #require(status.isEmpty == (mode != "dirty"))
+        if mode.hasPrefix("--") {
+            let expected = mode == "--assume-unchanged" ? "h tracked.txt" : "S tracked.txt"
+            try #require(git("ls-files", "-v") == expected)
+        }
+        let paths = [".git/index", ".git/config", "tracked.txt"].map { fixture.checkout.appendingPathComponent($0) }
+        let before = try paths.map { try Data(contentsOf: $0) }
+        #expect(throws: DuskError.identity) { try fixture.register() }
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        let after = try paths.map { try Data(contentsOf: $0) }
+        #expect(after == before)
+    }
+
+    @Test func matchingTreeCannotSubstituteForMatchingCommit() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        let other = String(repeating: "4", count: fixture.head.count)
+        try #require(fixture.head != other)
+        try fixture.updatePull(headOverride: other)
+        try fixture.updateLinks(headOverride: other)
+        try fixture.write("merge-" + other, #"{"sha":"\#(other)","tree":{"sha":"\#(fixture.tree)"}}"#)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        #expect(try fixture.read("reads").contains("merge-" + other))
+    }
+
+    @Test func explicitDeliveryCanAcquireProofWithoutANativeBlocker() throws {
+        let source = try RepositoryFixture()
+        var fixture = try AdmissionFixture()
+        fixture.repository = try RepositoryClient.using(source.tools)
+        let registration = Registration(history: fixture.fixture.reference.history, revision: 0,
+                                        path: source.settingsFile.path, settings: source.settings)
+        try #require(fixture.submit(.register(registration)).kind == .committed)
+        try source.updateIssue(number: 22)
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try source.updateLinks(number: 8)
+        var candidate = source.candidate
+        candidate.requirements = [Requirement(issue: "example/review#22", outcome: .mergedDelivery)]
+        try fixture.select(candidate)
+        let pending = try fixture.selection
+        #expect(!pending.ready)
+        #expect(pending.observation.prerequisites.first?.evidence.contains("open") == true)
+
+        try source.updateIssue(number: 22, state: "closed")
+        try fixture.refresh()
+        let closed = try fixture.selection
+        #expect(!closed.ready && closed.revision > pending.revision)
+        let proof = Requirement(issue: "https://github.com/example/review/issues/22", outcome: .mergedDelivery,
+                                delivery: "example/review#8", head: source.head)
+        let unrelated = Requirement(issue: "example/review#23", outcome: .mergedDelivery,
+                                    delivery: proof.delivery, head: proof.head)
+        let changed = Refresh(selection: closed.id, revision: closed.revision, requirements: [unrelated])
+        #expect(try fixture.submit(.refresh(changed)).message == DuskError.stale.rawValue)
+        #expect(try fixture.selection == closed)
+        let correction = Refresh(selection: closed.id, revision: closed.revision, requirements: [proof])
+        #expect(try fixture.submit(.refresh(correction)).kind == .committed)
+        let ready = try fixture.selection
+        #expect(ready.id == pending.id && ready.ready)
+        #expect(ready.candidate.requirements.first?.issue == "example/review#22")
+        #expect(ready.candidate.requirements.first?.delivery == proof.delivery)
+        #expect(try fixture.submit(.refresh(Refresh(selection: ready.id, revision: ready.revision,
+                                                    requirements: [proof]))).kind == .refused)
+        #expect(try fixture.records.uses.isEmpty)
+    }
+
+    @Test func explicitAndNativeRequirementsShareOneBound() throws {
+        let source = try RepositoryFixture()
+        let project = try source.register()
+        try source.updateIssue(number: 22, state: "closed")
+        try source.write("blockers", "[[\(source.read("issue22"))]]")
+        var candidate = source.candidate
+        candidate.requirements = (100..<131).map {
+            Requirement(issue: "example/review#\($0)", result: "Independent evidence")
+        }
+        let accepted = try source.observe(project, candidate: candidate)
+        #expect(accepted.prerequisites.count == 32)
+        candidate.requirements.append(Requirement(issue: "example/review#132", result: "Another check"))
+        #expect(throws: DuskError.observation) { try source.observe(project, candidate: candidate) }
+        candidate.requirements.removeLast()
+        candidate.requirements.append(Requirement(issue: "example/review#22", outcome: .mergedDelivery))
+        #expect(try source.observe(project, candidate: candidate).prerequisites == accepted.prerequisites)
+        candidate.requirements.append(Requirement(issue: "example/review#132", result: "Another check"))
+        #expect(throws: DuskError.invalidInput) { try source.observe(project, candidate: candidate) }
+    }
+
     @Test func nativePrerequisiteRequiresDeliveryAndEvidence() throws {
         let fixture = try RepositoryFixture()
         let project = try fixture.register()
@@ -175,13 +279,36 @@ import Testing
         #expect(closed.prerequisites.first?.evidence.contains("Closure alone") == true)
         try fixture.updatePull(merged: true, state: "closed", number: 8)
         try fixture.updateLinks(number: 8)
-        var proof = Requirement(issue: "example/review#22", result: "Merged fix",
+        var proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
                                 delivery: "example/review#8", head: fixture.head)
         var candidate = fixture.candidate
         candidate.requirements = [proof]
         let verified = try fixture.observe(project, candidate: candidate)
         #expect(verified.ready)
         #expect(verified.prerequisites.first?.evidence.contains(fixture.head) == true)
+        var conflicting = proof
+        conflicting.result = "Independent report"
+        candidate.requirements = [conflicting]
+        #expect(throws: DuskError.invalidInput) { try fixture.observe(project, candidate: candidate) }
+        var textOnly = proof
+        textOnly.outcome = nil
+        textOnly.result = verified.prerequisites.first?.result
+        candidate.requirements = [textOnly]
+        #expect(try !fixture.observe(project, candidate: candidate).ready)
+        candidate.requirements = [proof]
+        let links = try fixture.read("links8")
+        for mismatch in [
+            links.replacingOccurrences(of: "I22", with: "I23"),
+            links.replacingOccurrences(of: #""number":22"#, with: #""number":23"#),
+            links.replacingOccurrences(of: "example/review", with: "other/review"),
+        ] {
+            try #require(links != mismatch)
+            try fixture.write("links8", mismatch)
+            #expect(try !fixture.observe(project, candidate: candidate).ready)
+        }
+        try fixture.updateLinks(number: 8, incomplete: true)
+        #expect(throws: DuskError.observation) { try fixture.observe(project, candidate: candidate) }
+        try fixture.updateLinks(number: 8)
         proof.head = String(repeating: "a", count: 64)
         candidate.requirements = [proof]
         #expect(try !fixture.observe(project, candidate: candidate).ready)

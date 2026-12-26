@@ -12,6 +12,7 @@ struct RepositoryClient: Sendable {
 struct Observed: Sendable {
     let candidate: Candidate
     let value: ReviewObservation
+    var selection: UUID?
 }
 
 struct Findings: Sendable {
@@ -19,7 +20,9 @@ struct Findings: Sendable {
     var observed: [Observed] = []
     var gap: DuskError?
     var rejection: DuskError?
-    var assessmentDigest: String?
+    var failedCandidate: Candidate?
+    var gaps: [UUID: DuskError] = [:]
+    var assessment: AttributedAssessment?
 }
 
 struct Prepared: Sendable {
@@ -32,7 +35,9 @@ struct Prepared: Sendable {
 }
 
 extension RepositoryClient {
-    func discover(_ instruction: Instruction, in facts: Records, at time: Int64) -> Findings {
+    func discover(
+        _ instruction: Instruction, in facts: Records, portfolio: PortfolioReference, at time: Int64
+    ) -> Findings {
         var result = Findings()
         var observing = false
         do {
@@ -49,15 +54,27 @@ extension RepositoryClient {
                 case (let single?, nil):
                     candidates = [single]
                 case (nil, let id?):
-                    let permission = try facts.selectionPermission(id, project: project.id, at: time)
+                    // Resolve the named constraints before considering equivalent grants.
+                    let permission = try facts.permission(id, project: project.id, at: time)
                     guard case .selection(let scope) = permission.scope else { throw DuskError.authority }
                     candidates = scope.candidatesForDiscovery(in: facts)
                 default: throw DuskError.invalidInput
                 }
                 observing = true
                 for candidate in candidates {
-                    let observed = try observe(project, candidate, facts.projects)
+                    result.failedCandidate = candidate
+                    // Also carry known blockers through a direct or delegated alias read.
+                    // The original candidate still identifies the requested grant and choice.
+                    var input = candidate
+                    if let known = facts.selections.first(where: {
+                        $0.project == project.id && !$0.observation.numbers.isDisjoint(with: candidate.numbers)
+                            && $0.candidate.requirements == candidate.requirements
+                    }) {
+                        input.requirements = try known.candidateForObservation().requirements
+                    }
+                    let observed = try observe(project, input, facts.projects)
                     result.observed.append(Observed(candidate: candidate, value: observed))
+                    result.failedCandidate = nil
                 }
             case .refresh(let refresh):
                 var selection = try facts.selection(refresh.selection)
@@ -65,15 +82,8 @@ extension RepositoryClient {
                     guard refresh.revision == selection.revision,
                           !facts.tasks.contains(where: { $0.selection == selection.id }),
                           !additional.isEmpty else { throw DuskError.stale }
-                    for proof in additional {
-                        if let i = selection.candidate.requirements.firstIndex(where: { $0.issue == proof.issue }) {
-                            let prior = selection.candidate.requirements[i]
-                            guard prior.result == proof.result, prior.delivery == nil else { throw DuskError.stale }
-                            selection.candidate.requirements[i] = proof
-                        } else {
-                            selection.candidate.requirements.append(proof)
-                        }
-                    }
+                    let repository = try facts.project(selection.project).repository.name
+                    try selection.replacePendingProofs(additional, repository: repository)
                 }
                 pending = selection
             case .authorizeAdmission(let permit):
@@ -84,24 +94,26 @@ extension RepositoryClient {
                 pending = try facts.selection(facts.task(permit.scope.task).selection)
             case .recordAssessment(let relay):
                 let active = try facts.task(relay.record.task)
-                guard relay.record.author == active.agreement.responsible else { throw DuskError.unauthorized }
+                result.assessment = try CheckedTurn.verify(
+                    relay, binding: active.agreement.responsible, portfolio: portfolio,
+                    caller: instruction.caller, at: time)
                 pending = try facts.selection(active.selection)
-                let file = URL(fileURLWithPath: relay.path)
-                try FileIdentity.directory(file.deletingLastPathComponent().path)
-                try FileIdentity.check(relay.path)
-                let artifact = try FileIdentity.document(relay.path)
-                guard try Wire.decode(Assessment.self, from: artifact) == relay.record else {
-                    throw DuskError.unauthorized
+            case .resume:
+                // Keep the pause in force until each selection has either fresh evidence
+                // or an explicit hold. A failed read must not release an old intent.
+                for choice in facts.selections {
+                    do {
+                        result.observed.append(try read(choice, in: facts))
+                    } catch {
+                        result.gaps[choice.id] = error as? DuskError ?? .observation
+                    }
                 }
-                result.assessmentDigest = SHA256.hash(data: artifact).map { String(format: "%02x", $0) }.joined()
-            case .authorizeSelection, .pause, .resume, .revoke:
+            case .authorizeSelection, .pause, .revoke:
                 break
             }
             if let selection = pending {
-                let project = try facts.project(selection.project)
                 observing = true
-                let value = try observe(project, selection.candidate, facts.projects)
-                result.observed.append(Observed(candidate: selection.candidate, value: value))
+                result.observed.append(try read(selection, in: facts))
             }
         } catch {
             // An invalid instruction or an unattributable relay says nothing about GitHub.
@@ -110,6 +122,97 @@ extension RepositoryClient {
             else { result.rejection = error as? DuskError ?? .invalidInput }
         }
         return result
+    }
+
+    private func read(_ selection: Selection, in facts: Records) throws -> Observed {
+        let project = try facts.project(selection.project)
+        let value = try observe(project, selection.candidateForObservation(), facts.projects)
+        return Observed(candidate: selection.candidate, value: value, selection: selection.id)
+    }
+}
+
+/// The Owner checks the original turn in its authoritative session and retains this
+/// separate source record in the private portfolio. The submitted draft cannot name a
+/// source file. A source key identifies the turn, independently of the draft's contents.
+struct CheckedTurn: Codable, Sendable {
+    let history: UUID
+    let source: RoleBinding
+    let reference: String
+    let checkedAt: Int64
+    let original: Data
+
+    static func verify(
+        _ relay: AssessmentRelay, binding: RoleBinding, portfolio: PortfolioReference,
+        caller: String, at time: Int64
+    ) throws -> AttributedAssessment {
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let record = relay.record
+        guard caller == OwnerID.current, record.author == binding, record.assessmentReference.isMeaningful
+        else { throw DuskError.unauthorized }
+        let file = URL(fileURLWithPath: relay.path)
+        try FileIdentity.directory(file.deletingLastPathComponent().path)
+        let draft = try FileIdentity.check(relay.path)
+        let artifact = try FileIdentity.document(relay.path)
+        let decoded = try Wire.decode(Assessment.self, from: artifact)
+        guard try Wire.encode(decoded) == Wire.encode(record) else { throw DuskError.unauthorized }
+
+        try FileIdentity.directory(portfolio.directory)
+        let key = digest(Data(record.assessmentReference.utf8))
+        let path = portfolio.directory + "/verified-" + key + ".json"
+        guard let identity = try? FileIdentity.check(path), identity != draft,
+              let bytes = try? FileIdentity.document(path),
+              let turn = try? Wire.decode(Self.self, from: bytes),
+              turn.history == portfolio.history, turn.original == artifact,
+              turn.reference.utf8.elementsEqual(record.assessmentReference.utf8),
+              try Wire.encode(turn.source) == Wire.encode(binding),
+              try Wire.encode(turn.source) == Wire.encode(record.author),
+              turn.checkedAt >= record.assessedAt, turn.checkedAt <= time
+        else { throw DuskError.held }
+        return AttributedAssessment(
+            submittedBy: caller, sourceDigest: digest(artifact), record: record,
+            verification: .init(checkedAt: turn.checkedAt, digest: digest(bytes)))
+    }
+}
+
+private extension Selection {
+    /// A blocker already observed stays in scope even if a later dependency listing drops it.
+    /// Keep the original selection and delegated use separate from this observation input.
+    func candidateForObservation() throws -> Candidate {
+        var input = candidate
+        var known = try Set(input.requirements.map { try GitHubItem($0.issue).key })
+        for check in observation.prerequisites where check.outcome == .mergedDelivery && !check.verified {
+            if known.insert(check.requirement).inserted {
+                input.requirements.append(Requirement(issue: check.requirement, outcome: .mergedDelivery))
+            }
+        }
+        return input
+    }
+
+    mutating func replacePendingProofs(_ proofs: [Requirement], repository: String) throws {
+        var supplied = candidate
+        supplied.requirements = proofs
+        try GitHubItem.validate(supplied, repository: repository)
+        for proof in proofs {
+            let key = try GitHubItem(proof.issue).key
+            guard proof.outcome == .mergedDelivery, let delivery = proof.delivery, let head = proof.head,
+                  observation.prerequisites.contains(where: {
+                    $0.requirement == key && $0.outcome == .mergedDelivery && !$0.verified
+                  }) else { throw DuskError.stale }
+            if let index = try candidate.requirements.firstIndex(where: { try GitHubItem($0.issue).key == key }) {
+                let prior = candidate.requirements[index]
+                guard prior.outcome == proof.outcome, prior.result == nil else { throw DuskError.stale }
+                if let existing = prior.delivery {
+                    guard try GitHubItem(existing).key == GitHubItem(delivery).key else { throw DuskError.stale }
+                }
+                candidate.requirements[index].delivery = prior.delivery ?? delivery
+                candidate.requirements[index].head = head
+            } else {
+                candidate.requirements.append(proof)
+            }
+        }
+        try GitHubItem.validate(candidate, repository: repository)
     }
 }
 

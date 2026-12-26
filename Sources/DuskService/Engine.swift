@@ -32,7 +32,7 @@ struct EngineEnvironment: Sendable {
         // Check historical disposition before any observation or evaluation of current authority.
         if let original = try portfolio.lookup(instruction) { return .reply(original) }
         let current = try portfolio.load()
-        let findings = repository.discover(instruction, in: current, at: now())
+        let findings = repository.discover(instruction, in: current, portfolio: portfolio.reference, at: now())
         return .observed(Prepared(
             instruction: instruction, current: current, findings: findings, time: now(),
             newID: uuid(), operation: uuid()))

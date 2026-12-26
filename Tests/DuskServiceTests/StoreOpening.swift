@@ -16,7 +16,11 @@ struct Fixture {
     init(suffix: String = "") throws {
         let package = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let base = package.appendingPathComponent(".build/runs")
+        let run = ProcessInfo.processInfo.environment["DUSK_TEST_RUN"] ?? "runs"
+        guard !run.isEmpty, run.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            throw DuskError.unsafePath
+        }
+        let base = package.appendingPathComponent(".build").appendingPathComponent(run)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         root = base.appendingPathComponent(String(UUID().uuidString.prefix(10)) + suffix)
         reference = PortfolioReference(directory: root.path, history: UUID())
@@ -36,6 +40,7 @@ struct Fixture {
         let receipt: Reply
         do {
             let first = try fixture.create()
+            print("Test product directory", Fixture.executable("dusk").deletingLastPathComponent().path)
             print("Linked SQLite", String(cString: sqlite3_libversion()))
             #expect(try first.receipt(fixture.initialization)?.reference == fixture.reference.history.uuidString)
             #expect(throws: DuskError.busy) { try Portfolio(fixture.reference) }

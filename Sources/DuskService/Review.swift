@@ -61,11 +61,15 @@ struct Project: Codable, Equatable, Sendable {
     let routing: Routing
 }
 
-/// A prerequisite names a required outcome. When supplied, the delivery must be a linked,
-/// merged PR with this exact head. Closing the issue or guessing from its title never suffices.
+/// A linked merge proves one typed outcome. A free-form result describes a separate
+/// obligation and stays visible even when somebody supplies a PR alongside it.
 struct Requirement: Codable, Equatable, Sendable {
+    static let limit = 32
+    enum Outcome: String, Codable, Sendable { case mergedDelivery }
+
     let issue: String
-    let result: String
+    var outcome: Outcome?
+    var result: String?
     var delivery: String?
     var head: String?
 }
@@ -127,6 +131,7 @@ struct Check: Codable, Equatable, Sendable {
     let verified: Bool
     let evidence: String
     let next: String
+    var outcome: Requirement.Outcome?
 }
 
 struct ReviewObservation: Codable, Equatable, Sendable {
@@ -188,6 +193,11 @@ struct AssessmentBaseline: Codable, Equatable, Sendable {
     var lastChangeAt: Int64?
     var changes: Int = 0
     var materialHold: Bool = false
+    // Two observed edits can restore the previous digest, even in the same second.
+    // Only a checked assessment covers those observations.
+    var assessedChanges: Int?
+
+    var pendingChanges: Bool { changes != (assessedChanges ?? 0) }
 }
 
 struct ReviewTask: Codable, Equatable, Sendable {
@@ -205,7 +215,8 @@ struct ReviewTask: Codable, Equatable, Sendable {
     var baseline: AssessmentBaseline?
 
     func needsAssessment(_ selection: Selection) -> Bool {
-        baseline?.issue != selection.observation.issue || baseline?.materialHold == true
+        baseline?.issue != selection.observation.issue || baseline?.pendingChanges == true
+            || baseline?.materialHold == true
     }
 }
 
@@ -244,7 +255,13 @@ struct AssessmentRelay: Codable, Sendable {
 }
 
 struct AttributedAssessment: Codable, Equatable, Sendable {
+    struct Verification: Codable, Equatable, Sendable {
+        let checkedAt: Int64
+        let digest: String
+    }
+
     let submittedBy: String
     let sourceDigest: String
     let record: Assessment
+    var verification: Verification?
 }

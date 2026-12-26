@@ -37,7 +37,7 @@ struct Admission: Codable, Sendable {
 
 struct Refresh: Codable, Sendable {
     let selection: UUID
-    // Only the authenticated Owner can add missing delivery evidence to a pending selection.
+    // Only the authenticated Owner can supply or correct evidence for an existing pending delivery.
     var revision: Int?
     var requirements: [Requirement]?
 }

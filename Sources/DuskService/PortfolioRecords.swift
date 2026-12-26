@@ -78,8 +78,16 @@ struct Evidence: Codable, Sendable {
     let sourceRevision: Int
     let observations: [ReviewObservation]
     let gap: DuskError?
+    let rechecked: [UUID]
+    let holds: [String: DuskError]
     let selection: UUID?
     let task: UUID?
+}
+
+struct Reconciled: Sendable {
+    var selection: Selection
+    var task: ReviewTask?
+    var reassessment: Obligation?
 }
 
 struct Proposal: Sendable {
@@ -89,6 +97,7 @@ struct Proposal: Sendable {
     var reference: String?
     var settings: Settings?
     var projects: [Project] = []
+    var rechecked: [Reconciled] = []
     var selection: Selection?
     var task: ReviewTask?
     var obligations: [Obligation] = []
@@ -101,7 +110,11 @@ struct Proposal: Sendable {
     var evidence: Evidence {
         Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
-            observations: input.findings.observed.map(\.value), gap: input.findings.gap,
+            observations: input.findings.observed.map(\.value), gap: selection?.gap ?? input.findings.gap,
+            rechecked: rechecked.map(\.selection.id),
+            holds: rechecked.reduce(into: [:]) { holds, change in
+                holds[change.selection.id.uuidString] = change.selection.gap
+            },
             selection: selection?.id ?? task?.selection, task: task?.id)
     }
 
@@ -147,7 +160,20 @@ extension Portfolio {
             ) {
                 return .recorded(reply, try Records(db))
             }
-            let facts = proposed.input.current
+            // Restrictions have no external observation or expansion precondition. Evaluate
+            // them on the writer's snapshot, after replay, so unrelated receipts cannot
+            // exhaust retries and a delayed revocation cannot undo a newer restriction.
+            guard proposed.input.current.history == reference.history,
+                  proposed.input.current.owner == OwnerID.current else { throw DuskError.wrongHistory }
+            var proposal = proposed
+            switch instruction.change {
+            case .pause, .revoke:
+                proposal = try Prepared(
+                    instruction: instruction, current: Records(db), findings: Findings(), time: now(),
+                    newID: proposed.input.newID, operation: proposed.input.operation).decide()
+            default: break
+            }
+            let facts = proposal.input.current
             guard facts.history == reference.history, facts.owner == OwnerID.current,
                   let revision = try Int.fetchOne(db, sql: """
                       SELECT revision FROM portfolio WHERE singleton=1 AND history=?
@@ -155,18 +181,21 @@ extension Portfolio {
                       """, arguments: [facts.history.uuidString, facts.owner, facts.settingsRevision,
                                        facts.authorityRevision, facts.paused]),
                   revision == facts.revision else { return .stale }
-            var proposal = proposed
-            if let use = proposed.use {
-                let permission = proposed.permission ?? facts.grants.first { $0.id == use.grant }
-                guard let permission, permission.id == use.grant,
-                      permission.covers(permission.scope, project: permission.project, at: now(), in: facts)
-                else { return .stale }
-                if case .selection = permission.scope {
-                    guard let selection = proposed.selection, selection.grant == permission.id,
+            if let use = proposal.use {
+                let permission = proposal.permission ?? facts.grants.first { $0.id == use.grant }
+                guard let permission, permission.id == use.grant else { return .stale }
+                if !permission.covers(permission.scope, project: permission.project, at: now(), in: facts) {
+                    guard case .select = instruction.change, !proposal.rechecked.isEmpty else { return .stale }
+                    // The new selection lost its permission. Commit just the refusal and
+                    // the observations that already apply to independently selected work.
+                    proposal = Proposal(input: proposed.input, message: "", refusal: .authority,
+                                        rechecked: proposed.rechecked)
+                } else if case .selection = permission.scope {
+                    guard let selection = proposal.selection, selection.grant == permission.id,
                           !facts.restricted(selection.candidate, observed: selection.observation,
                                             project: selection.project) else { throw DuskError.authority }
                 }
-            } else if let permission = proposed.permission, permission.revokedAt == nil,
+            } else if let permission = proposal.permission, permission.revokedAt == nil,
                       permission.validUntil <= now() {
                 proposal = Proposal(input: proposed.input, message: "", refusal: .authority)
             }
@@ -198,7 +227,7 @@ extension Portfolio {
                     """, arguments: [project.id, project.repository.id, try Wire.encode(project)])
             }
         }
-        if let selection = change.selection {
+        for selection in change.rechecked.map(\.selection) + [change.selection].compactMap({ $0 }) {
             let id = selection.id.uuidString
             try db.execute(sql: """
                 INSERT INTO selections VALUES (?, ?, ?, ?)
@@ -211,12 +240,12 @@ extension Portfolio {
                 }
             }
         }
-        if let task = change.task {
+        for task in change.rechecked.compactMap(\.task) + [change.task].compactMap({ $0 }) {
             try db.execute(sql: """
                 INSERT INTO tasks VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body
                 """, arguments: [task.id.uuidString, task.selection.uuidString, try Wire.encode(task)])
         }
-        for obligation in change.obligations {
+        for obligation in change.obligations + change.rechecked.compactMap(\.reassessment) {
             try db.execute(sql: """
                 INSERT INTO obligations VALUES (?, ?, ?)
                 ON CONFLICT(task, kind) DO UPDATE SET body=excluded.body

@@ -44,6 +44,12 @@ final class ControlledProcess {
             try input.write(to: url)
             child.standardInput = try FileHandle(forReadingFrom: url)
         }
+        if let expected = ProcessInfo.processInfo.environment["DUSK_TEST_BUILD"],
+           ["dusk", "dusk-service"].contains(binary.lastPathComponent) {
+            let intended = URL(fileURLWithPath: expected).appendingPathComponent(binary.lastPathComponent)
+            guard binary.resolvingSymlinksInPath().path == intended.resolvingSymlinksInPath().path
+            else { throw DuskError.unsafePath }
+        }
         child.executableURL = binary
         child.currentDirectoryURL = directory
         child.arguments = arguments

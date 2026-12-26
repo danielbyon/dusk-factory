@@ -81,8 +81,9 @@ package enum OwnerChannel {
 
         package func response() throws -> Reply {
             do {
-                let frame = try receiveFrame(fd, limit: responseLimit)
-                return try Wire.decode(Reply.self, from: verify(frame, prefix: prefix, key: secret))
+                return try readResponse(prefix: prefix, key: secret, readsOnly: readsOnly) {
+                    try receiveFrame(fd, limit: responseLimit)
+                }
             } catch {
                 throw readsOnly ? DuskError.unavailable : DuskError.uncertain
             }
@@ -133,7 +134,7 @@ package enum OwnerChannel {
         }
 
         package func respond(_ reply: Reply, on socket: Int32) throws {
-            try sendFrame(socket, sign(Wire.encode(reply), prefix: prefix, key: secret))
+            try writeResponse(reply, prefix: prefix, key: secret) { try sendFrame(socket, $0) }
         }
     }
 
@@ -155,6 +156,59 @@ package enum OwnerChannel {
         return AuthenticatedRequest(envelope.request, secret: secret, prefix: nonce + challenge)
     }
 
+    /// A small response has the original single-frame representation. Only an inspection
+    /// may span frames. Encode the immutable snapshot once, then authenticate each fragment,
+    /// its continuation marker and the preceding tag under this connection's challenge.
+    /// A dropped, repeated or reordered fragment can never yield a partial inspection.
+    private enum Fragment: UInt8 { case more = 0, last = 1 }
+    private static let tagLength = 32
+
+    static func writeResponse(
+        _ reply: Reply, prefix: Data, key: Data, send: (Data) throws -> Void
+    ) throws {
+        let bytes = try Wire.encode(reply)
+        if bytes.count <= responseLimit - tagLength {
+            try send(sign(bytes, prefix: prefix, key: key))
+            return
+        }
+        guard reply.kind == .inspection else { throw DuskError.invalidInput }
+        let capacity = responseLimit - tagLength - 1
+        var context = prefix
+        for start in stride(from: 0, to: bytes.count, by: capacity) {
+            let end = min(bytes.count, start + capacity)
+            let marker: Fragment = end < bytes.count ? .more : .last
+            let part = Data([marker.rawValue]) + bytes[start..<end]
+            let frame = sign(part, prefix: context, key: key)
+            try send(frame)
+            context = prefix + frame.prefix(tagLength)
+        }
+    }
+
+    static func readResponse(
+        prefix: Data, key: Data, readsOnly: Bool, receive: () throws -> Data
+    ) throws -> Reply {
+        var context = prefix
+        var bytes = Data()
+        while true {
+            let frame = try receive()
+            let part = try verify(frame, prefix: context, key: key)
+            // A standalone JSON object never starts with a binary continuation marker.
+            if bytes.isEmpty && part.first != Fragment.more.rawValue {
+                return try Wire.decode(Reply.self, from: part)
+            }
+            guard readsOnly, part.count > 1, let first = part.first,
+                  let marker = Fragment(rawValue: first),
+                  marker == .last || frame.count == responseLimit else { throw DuskError.invalidInput }
+            bytes.append(part.dropFirst())
+            if marker == .last {
+                let reply = try Wire.decode(Reply.self, from: bytes)
+                guard reply.kind == .inspection else { throw DuskError.invalidInput }
+                return reply
+            }
+            context = prefix + frame.prefix(tagLength)
+        }
+    }
+
     private struct Envelope: Codable {
         let version: Int
         let request: OwnerRequest
@@ -166,8 +220,8 @@ package enum OwnerChannel {
     }
 
     private static func verify(_ frame: Data, prefix: Data, key: Data) throws -> Data {
-        let mac = frame.prefix(32)
-        let payload = Data(frame.dropFirst(32))
+        let mac = frame.prefix(tagLength)
+        let payload = Data(frame.dropFirst(tagLength))
         guard HMAC<SHA256>.isValidAuthenticationCode(
             mac, authenticating: prefix + payload, using: SymmetricKey(data: key)
         ) else { throw DuskError.unauthorized }

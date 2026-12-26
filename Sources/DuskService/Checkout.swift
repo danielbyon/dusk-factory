@@ -151,6 +151,7 @@ struct ObservationTools: Sendable {
         guard !keys.contains(where: {
             $0.hasPrefix("filter.") || $0.hasPrefix("include.") || $0.hasPrefix("includeif.")
                 || $0 == "extensions.worktreeconfig" || $0 == "core.worktree"
+                || $0 == "core.sparsecheckout" || $0 == "core.sparsecheckoutcone" || $0 == "index.sparse"
         }) else { throw DuskError.identity }
         let origin = try read("config", "--local", "--get-all", "remote.origin.url")
         let origins = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -160,6 +161,13 @@ struct ObservationTools: Sendable {
               try read("rev-parse", "--is-inside-work-tree") == "true",
               try read("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none").isEmpty
         else { throw DuskError.identity }
+        // Porcelain status omits changes to entries marked assume-unchanged or skip-worktree.
+        // With -v, only an uppercase H denotes an ordinary tracked entry. Never clear flags
+        // or refresh the user's index to make an incomplete checkout appear trustworthy.
+        let entries = try read("ls-files", "--cached", "-v", "-z")
+        guard entries.isEmpty || (entries.last == "\0" && entries.split(separator: "\0").allSatisfy {
+            $0.hasPrefix("H ")
+        }) else { throw DuskError.identity }
         let gitDirectory = try read("rev-parse", "--absolute-git-dir")
         let common = try read("rev-parse", "--path-format=absolute", "--git-common-dir")
         let ids = try read("rev-parse", "HEAD^{commit}", "HEAD^{tree}").split(separator: "\n").map(String.init)

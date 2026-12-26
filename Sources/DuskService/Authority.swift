@@ -17,14 +17,14 @@ struct SelectionScope: Codable, Equatable, Sendable {
         }
     }
 
-    func equivalent(to other: Self) -> Bool {
+    func equivalent(to other: Self, observed: [Observed] = []) -> Bool {
         guard project == other.project, excludedNumbers == other.excludedNumbers,
               candidates.count == other.candidates.count else { return false }
         // The explicit order and priority fields determine ranking, not JSON array order.
         var unmatched = other.candidates
         for candidate in candidates {
             guard let index = unmatched.firstIndex(where: {
-                $0.numbers == candidate.numbers && $0.priority == candidate.priority
+                candidate.matchesDesignation(of: $0, observed: observed) && $0.priority == candidate.priority
                     && $0.order == candidate.order && $0.requirements == candidate.requirements
             }) else { return false }
             unmatched.remove(at: index)
@@ -111,6 +111,25 @@ struct Intent: Codable, Equatable, Sendable {
 }
 
 extension Candidate {
+    /// The requested candidate is always resolved first. A bare alternative inherits that
+    /// constraint, but a typed alternative must match the kind observed for a bare request.
+    func matchesDesignation(of requested: Candidate, observed: [Observed]) -> Bool {
+        guard let proposed = try? GitHubItem(item), let named = try? GitHubItem(requested.item),
+              proposed.key == named.key else { return false }
+        switch (pullRequest, requested.pullRequest) {
+        case (let lhs?, let rhs?):
+            // Validation fixes the two positions as issue, then pull request.
+            guard let left = try? GitHubItem(lhs), let right = try? GitHubItem(rhs) else { return false }
+            return left.key == right.key
+        case (nil, nil):
+            guard let kind = proposed.kind else { return true }
+            if let explicit = named.kind { return explicit == kind }
+            guard let value = observed.first(where: { $0.candidate == requested })?.value else { return false }
+            return kind == .pull ? value.target.number == named.number : value.issue?.number == named.number
+        default: return false
+        }
+    }
+
     var numbers: Set<Int> {
         Set([item, pullRequest].compactMap { value in
             guard let value else { return nil }
@@ -165,13 +184,15 @@ extension Records {
 
     /// Single-use instructions name a specific decision. Equivalent reusable delegations at
     /// the same project scope use the stable grant ID. Neither can replace a stale request.
-    func selectionPermission(_ requested: UUID, project: String, at time: Int64) throws -> Grant {
+    func selectionPermission(
+        _ requested: UUID, project: String, at time: Int64, observed: [Observed] = []
+    ) throws -> Grant {
         let named = try permission(requested, project: project, at: time)
         guard case .selection(let scope) = named.scope else { throw DuskError.authority }
         if named.useLimit == 1 { return named }
         let matches = grants.filter { other in
             guard other.useLimit > 1, case .selection(let alternative) = other.scope,
-                  alternative.equivalent(to: scope) else { return false }
+                  alternative.equivalent(to: scope, observed: observed) else { return false }
             return other.covers(other.scope, project: project, at: time, in: self)
         }
         return matches.min { $0.id.uuidString < $1.id.uuidString } ?? named

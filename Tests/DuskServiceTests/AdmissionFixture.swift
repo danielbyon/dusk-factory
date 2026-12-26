@@ -75,7 +75,7 @@ struct AdmissionFixture: Sendable {
         let current = try records
         return Prepared(
             instruction: instruction, current: current,
-            findings: repository.discover(instruction, in: current, at: time),
+            findings: repository.discover(instruction, in: current, portfolio: portfolio.reference, at: time),
             time: time, newID: newID, operation: UUID())
     }
 

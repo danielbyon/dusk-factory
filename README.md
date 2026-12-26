@@ -64,7 +64,9 @@ An entry may specify `account` and `primaryBranch`. By default Dusk records the 
 3. Portfolio Orchestrator
 4. Portfolio defaults
 
-Use a clean checkout. Dusk verifies its root, Git directories, origin, branch or detached state, commit and tree. It rejects checkout filters and configuration includes. It also checks the GitHub repository ID, PR ID, base and head repositories, refs, commits and trees. A missing observation, conflicting link or changed default blocks reliance on that mapping. Dusk never silently follows a new head.
+Use a complete, clean checkout. A clean `git status` can hide tracked changes. Dusk refuses sparse checkout settings, checkout filters, configuration includes and index entries marked `assume-unchanged` or `skip-worktree`. It leaves the checkout and index alone. Choose a complete checkout if you rely on any of those features.
+
+Dusk compares the root, Git directories, origin, branch or detached state, commit and tree with the registered mapping. It verifies the GitHub repository ID, PR ID and both sides of the PR. The local commit must match the head even when another commit has the same tree. A missing observation, conflicting link or changed default holds the affected work.
 
 ## 3. Select and admit a review
 
@@ -95,7 +97,22 @@ INPUTS="$HOME/Private"
 
 Use a GitHub issue or PR URL, or `owner/repository#number`. If the selected issue could refer to several PRs, add `pullRequest` to the candidate and identify the intended PR explicitly. Dusk verifies the implementation link. Only a direct Owner choice can select a merged PR for review at its verified head. The merge commit is separate evidence. A closed, unmerged PR or a later change in review state requires reconciliation.
 
-A pending selection appears in `payload.pending`. It does not count as a managed task. Dusk checks GitHub issue blockers and explicit `requirements`. A requirement names an `issue` and its required `result`. Supply `delivery` and `head` together to identify the linked merged PR and its exact head commit. Closure alone cannot prove that result. To supply missing evidence before admission, use `refresh` with `selection`, its current `revision` and the additional `requirements`. A routine refresh needs only `selection`.
+A pending selection appears in `payload.pending` and does not count as a managed task. Dusk retains up to 32 distinct prerequisites across GitHub blockers and explicit `requirements`. A blocker still needs proof if it disappears from the listing or you select the same PR through another link.
+
+For a delivery, name the issue and set `outcome` to `mergedDelivery`. Supply `delivery` and `head` together when you know the PR and its exact head commit. Dusk checks that the issue closed and the linked PR merged into the primary branch.
+
+```json
+{
+  "issue": "example/review#22",
+  "outcome": "mergedDelivery",
+  "delivery": "example/review#8",
+  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+```
+
+For independent work, use a free-form `result` instead of `outcome`. For example, `{"issue":"example/review#22","result":"Signed platform qualification report"}` stays pending. Dusk cannot verify that report from a merge. It treats older free-form results the same way.
+
+A routine `refresh` takes only `selection`. To add missing delivery evidence or correct the head of the same PR before admission, include the selection’s current `revision` and an array of `requirements` like the delivery above. You cannot substitute a different result, issue or previously named PR. Check the new revision and obtain fresh admission permission. The original selection and its grant use stay in the history.
 
 ### 3.1. Permission documents
 
@@ -130,7 +147,7 @@ Each authorization command accepts its own document. Include `expected`, `scope`
 }
 ```
 
-1. **Optional delegated selection.** Use `authorize-selection` with a scope containing `project`, an array of `candidates` and an array of `exclusions` (issue or PR references). Supply one to 32 candidates. The use limit cannot exceed their count. Give `select` the resulting grant UUID in `grant` instead of `candidate`. Dusk filters out ineligible items, then prefers lower explicit `order`, higher `priority`, older PR creation time and stable ID. Equivalent reusable project grants use stable grant ID order. Direct selection spends no delegated permission.
+1. **Optional delegated selection.** Use `authorize-selection` with a scope containing `project`, an array of `candidates` and an array of `exclusions` (issue or PR references). Supply one to 32 candidates. The use limit cannot exceed their count. Give `select` the resulting grant UUID in `grant` instead of `candidate`. Dusk filters out ineligible items, then prefers lower explicit `order`, higher `priority`, older PR creation time and stable ID. Dusk resolves the named target before choosing the lowest stable ID among equivalent reusable grants. An issue URL and a PR URL impose different constraints. A bare number can match a verified alias. Direct selection spends no delegated permission.
 2. **Admission.** Take `selection`, `revision` and `head` from the pending selection’s ID, revision and target head commit. Use `authorize-admission` with the reviewed agreement. Its receipt’s `reference` is the grant UUID. Then use `admit` with a fresh `expected`, the same `selection` and `revision`, and that UUID in `grant`. If a prerequisite changed, refresh and inspect the existing selection. Reassess the agreement against the new revision. A failed admission does not refund or repeat selection.
 3. **Optional assignment.** Only after separate authorization, use `authorize-assignment`. Its scope contains `task`, the task’s `revision`, `head`, `recipient` equal to the accepted `responsible` binding, `responsibility` set to `readOnlyReview` and the exact accepted `evidence` array. The receipt references the operation. The intent stays unsent. Any future dispatcher must recheck live authority and evidence before sending.
 
@@ -146,11 +163,28 @@ Set `TASK_ID` from the successful admission receipt’s `reference`. For any doc
 
 ### 3.2. Inspect changes and restrictions
 
-`status`, `task show`, `authority` and `receipt` read committed data without polling GitHub. Inspect the cutoff, settings, grant use, holds, obligations and next checks. `authority` accepts an optional task UUID. A recorded use remains in history after expiry or revocation.
+`status`, `task show`, `authority` and `receipt` read committed data without polling GitHub. Inspect the cutoff, settings, grant use, holds, obligations and next checks. `authority` accepts an optional task UUID. A recorded use remains in history after expiry or revocation. Large inspections travel in authenticated frames of at most 8 MiB. Every frame belongs to the same committed snapshot. The CLI verifies the sequence before displaying any part of it. Memory use grows with the complete view.
 
-1. `refresh` observes one selection again. Startup checks outstanding selections even if no assignment exists. An issue title or body edit leaves the agreement intact and can block reliance on the latest issue. Dusk keeps SHA-256 fingerprints of length-delimited UTF-8 fields. A null body differs from an empty one. It does not keep comparison copies or diffs.
-2. `record-assessment` relays an existing Orchestrator assessment through the authenticated Owner connection. Use the original private file (0600 in a 0700 directory). Include `task`, `revision`, `agreementRevision`, the observed `issue` object with `id`, `number` and `digest`, the existing responsible binding as `author`, `assessmentReference`, `assessedAt` in Unix seconds, `finding`, a concise `rationale` and `affected` obligation kinds. Use `noImpact` or `material`. Include `review` for a material change. Keep issue text and diffs out of the file. The service checks the document against the binding and fresh observation, then records its digest and the submitting account. The Owner is responsible for checking the original evidence’s provenance. A material change holds the work. A current no-impact decision can restore an unchanged gate without consuming another use.
-3. `pause` takes no input file. It suspends delegated spending and admission. An explicit selection is still possible. `resume` takes the current `expected` object itself as the document. `revoke` takes a document containing `grant`. Revocation restricts the affected scope even if another grant overlaps. Resuming does not lift that restriction.
+1. `refresh` observes one selection again. Startup checks outstanding selections even if no assignment exists. Dusk also records changes seen during a duplicate or refused selection, or when another candidate wins. Each observed title or body change needs reassessment, even when a later edit restores the previous text. The accepted agreement stays intact. Dusk keeps SHA-256 fingerprints of length-delimited UTF-8 fields. A null body differs from an empty one. It keeps no comparison copies or diffs.
+2. `record-assessment` relays an existing Orchestrator assessment through the authenticated Owner connection. Check the original turn as described below. A material change holds the work. A current no-impact decision can restore the same unsent intent without spending the permission again.
+3. `pause` takes no input file. It suspends delegated spending and admission. An explicit selection is still possible. `revoke` takes a document containing `grant`. A pause or revocation uses the facts in the current transaction, even if unrelated decisions have committed since the request began. Neither command depends on a successful inspection.
+4. `resume` takes the current `expected` object. It rechecks each selection. If a read fails, that selection stays on hold until a fresh observation succeeds. Resuming never lifts a revocation.
+
+### 3.3. Relay a checked assessment
+
+1. Open the authoritative assignment and original turn. Check the session and role against the task’s accepted `responsible` binding. Keep the original assessment as a private UTF-8 JSON file with mode 0600 in a 0700 directory. Preserve the exact bytes, including any final newline. Leave issue text and diffs out of the assessment.
+2. The assessment contains `task`, `revision`, `agreementRevision`, the observed `issue` object with `id`, `number` and `digest`, the responsible binding as `author`, a unique `assessmentReference`, `assessedAt` in Unix seconds, `finding`, a concise `rationale` and the `affected` obligation kinds. Use `noImpact` or `material`. Include `review` for a material change.
+3. As Owner, retain a separate private source record from the checked turn in the portfolio directory. Name it `verified-<key>.json`, where `key` is the lowercase SHA-256 of the exact UTF-8 turn reference without JSON quotes or an added newline. Use mode 0600 and keep the record within 256 KiB. Use the source’s session, assignment and exact original bytes. Generating a record from an unverified draft would defeat this check.
+
+| Source record field | Value |
+| --- | --- |
+| `history` | Retained portfolio history UUID |
+| `source` | The verified `orchestrator` and `roleReference` object |
+| `reference` | Full turn reference matching `assessmentReference` |
+| `checkedAt` | Time of the source check in Unix seconds, at or after `assessedAt` |
+| `original` | Base64 of the exact assessment bytes from the original turn |
+
+Run `"$DUSK" record-assessment "$PORTFOLIO" "$HISTORY" "$INPUTS/assessment.json"`. Dusk compares both files with the accepted role, checks the time and history, then refreshes the issue. It records the submitting Owner, author, verification time and both file digests. The Owner is trusted to check the source session. Dusk cannot authenticate the external session itself. If the source is unavailable, leave the assessment pending.
 
 ## 4. Recover a decision
 
@@ -170,9 +204,9 @@ The CLI prints each mutation’s request UUID to standard error before submissio
 
 The CLI has no database connection. A private Unix socket checks the peer’s effective user and authenticates the connection using a per-launch capability. The Owner account, service environment, tools and filesystem are trusted. A process with full access to that account can impersonate the Owner.
 
-One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first, rechecks the revision and grant, and saves the facts, evidence, applicable uses, obligations and intent together. A stale callback cannot replace newer committed state.
+One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first. It rechecks the relevant state and grant, then saves the facts, evidence, uses, obligations and intent together. A stale callback cannot replace newer committed state.
 
-Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. The service checks the resulting handle and file identity again before writing. There is no background scheduler or automatic worker dispatch.
+Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. Before writing, the service verifies the handle and file identity again, checks that the receipt sequence reaches the current revision and decodes each historical request and disposition. Incompatible history stops startup, including a paused start. There is no background scheduler or automatic worker dispatch.
 
 ## 6. Verify locally
 
@@ -185,7 +219,7 @@ xcrun swift build -c release --force-resolved-versions
 xcrun swift test -c release --force-resolved-versions
 ```
 
-The Swift Testing suites exercise file-backed portfolios, a real local Git checkout and a controlled substitute for GitHub CLI. `--filter ReviewJourney` runs the normal three-process sequence. `--filter ServiceFaults` runs independent fault scenarios. Local tests leave disposable evidence under `.build/runs`. To exercise the settings boundary, each process that needs a private settings repository creates a unique 0700 directory under `/private/tmp/dusk-settings-…`. Each fixture records its own path in `settings-location`. No test needs a real account, credentials or a live PR.
+The Swift Testing suites exercise file-backed portfolios, a real local Git checkout and a controlled substitute for GitHub CLI. `--filter ReviewJourney` runs the normal three-process sequence. `--filter ServiceFaults` runs independent fault scenarios. The tests use the executables beside the test bundle, including when you pass `--scratch-path`. Disposable evidence stays under `.build/runs` by default. Set `DUSK_TEST_RUN` to a short alphanumeric directory name to keep a run separate. To exercise the settings boundary, each process that needs a private settings repository creates a unique 0700 directory under `/private/tmp/dusk-settings-…`. Each fixture records its own path in `settings-location`. No test needs a real account, credentials or a live PR.
 
 The suites count observed linked-issue changes and record assessments. They cannot measure edits between reads, actual amendments, unnecessary reassessments, extra agent turns or work against obsolete terms. Live GitHub resolution, worker execution, power-loss recovery and Windows behavior require separate qualification.
 

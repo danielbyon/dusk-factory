@@ -133,12 +133,51 @@ enum Receipts {
         if let normalized, try row.decode(Data.self, forColumn: "normalized") != normalized {
             throw DuskError.conflict
         }
+        return try disposition(row, id: id)
+    }
+
+    private static func disposition(_ row: Row, id: UUID) throws -> Reply {
         let data = try row.decode(Data.self, forColumn: "reply")
-        let reply = try JSONDecoder().decode(Reply.self, from: data)
-        guard reply.requestID == id, reply.revision == (try row.decode(Int.self, forColumn: "revision")) else {
-            throw DuskError.incompatible
-        }
+        let reply = try Wire.decode(Reply.self, from: data)
+        guard reply.requestID == id, reply.revision == (try row.decode(Int.self, forColumn: "revision")),
+              reply.kind == .committed || reply.kind == .refused, reply.payload == nil,
+              reply.message.isMeaningful else { throw DuskError.incompatible }
         return reply
+    }
+
+    /// Every mutation, including a refusal, advances the revision and stores one receipt.
+    /// Check the remaining sequence before paused start or reconciliation can append to it.
+    /// Historical permissions and external evidence must never be evaluated again here.
+    static func validateHistory(_ db: Database, reference: PortfolioReference, through revision: Int) throws {
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT receipts.*, evidence.revision IS NOT NULL AS hasDecision
+            FROM receipts LEFT JOIN evidence USING (revision) ORDER BY receipts.revision
+            """)
+        let paused = try Wire.encode(Launch.paused(reference))
+        var last = 0
+        while let row = try rows.next() {
+            let number = try row.decode(Int.self, forColumn: "revision")
+            guard number == last + 1 else { throw DuskError.incompatible }
+            last = number
+            if number == 1 { continue } // Schema.validate checks the original launch reference.
+            let key = try row.decode(String.self, forColumn: "request")
+            let caller = try row.decode(String.self, forColumn: "caller")
+            let bytes = try row.decode(Data.self, forColumn: "normalized")
+            guard let id = UUID(uuidString: key), id.uuidString == key else { throw DuskError.incompatible }
+            let receipt = try disposition(row, id: id)
+            // Launch receipts stand alone. Every ordinary decision has one evidence row.
+            let hasDecision = try row.decode(Bool.self, forColumn: "hasDecision")
+            if bytes == paused {
+                guard !hasDecision, caller == OwnerID.current, receipt.kind == .committed, receipt.reference == nil
+                else { throw DuskError.incompatible }
+            } else {
+                guard hasDecision else { throw DuskError.incompatible }
+                let command = try Wire.decode(Change.self, from: bytes)
+                let original = try Instruction(caller: caller, request: id, change: command)
+                guard original.normalized == bytes else { throw DuskError.incompatible }
+            }
+        }
+        guard last == revision else { throw DuskError.incompatible }
     }
 
     static func insert(_ db: Database, caller: String, normalized: Data, reply: Reply) throws {

@@ -43,7 +43,7 @@ struct RepositoryFixture: Sendable {
          "HOME": folder.path, "GIT_TERMINAL_PROMPT": "0"]
     }
 
-    init(format: String = "sha256") throws {
+    init(format: String = "sha256", tracked: Bool = false) throws {
         let directory = try Fixture(suffix: "-source").root
         folder = directory
         checkout = directory.appendingPathComponent("review")
@@ -65,7 +65,13 @@ struct RepositoryFixture: Sendable {
         _ = try run(["init", "-q", "--initial-branch=main", settingsFile.deletingLastPathComponent().path])
         _ = try run(["init", "-q", "--initial-branch=topic", "--object-format=" + format, "review"])
         _ = try run(["-C", "review", "remote", "add", "origin", "https://github.com/example/review.git"])
-        tree = try run(["-C", "review", "hash-object", "-t", "tree", "-w", "--stdin"], bytes: Data())
+        if tracked {
+            try Data("Tracked bytes".utf8).write(to: checkout.appendingPathComponent("tracked.txt"))
+            _ = try run(["-C", "review", "update-index", "--add", "--", "tracked.txt"])
+            tree = try run(["-C", "review", "write-tree"])
+        } else {
+            tree = try run(["-C", "review", "hash-object", "-t", "tree", "-w", "--stdin"], bytes: Data())
+        }
         let object = """
             tree \(tree)
             author Fixture <fixture@example.invalid> 1700000000 +0000
@@ -123,14 +129,15 @@ struct RepositoryFixture: Sendable {
         try write("pull\(number)", data)
     }
 
-    func updateLinks(number: Int = 7, count: Int = 1, incomplete: Bool = false, errors: Bool = false) throws {
+    func updateLinks(number: Int = 7, count: Int = 1, incomplete: Bool = false, errors: Bool = false,
+                     headOverride: String? = nil) throws {
         let issue = number == 7 ? 17 : 22
         let nodes = (0..<count).map { i in
             #"{"id":"I\#(issue + i)","number":\#(issue + i),"repository":{"nameWithOwner":"example/review"}}"#
         }.joined(separator: ",")
         try write("links\(number)", """
             {"data":{"repository":{"pullRequest":{"id":"PR\(number)","number":\(number),
-            "headRefOid":"\(head)","baseRefOid":"\(head)","closingIssuesReferences":{
+            "headRefOid":"\(headOverride ?? head)","baseRefOid":"\(head)","closingIssuesReferences":{
             "totalCount":\(count),"pageInfo":{"hasNextPage":\(incomplete)},"nodes":[\(nodes)]}}}}
             \(errors ? ",\"errors\":[{}]" : "")}
             """)
@@ -175,7 +182,12 @@ struct RepositoryFixture: Sendable {
           repos/example/review/issues/17) file=issue17 ;;
           repos/example/review/issues/22) file=issue22 ;;
           --paginate)
-            test "$2" = --slurp && test "$3" = 'repos/example/review/issues/17/dependencies/blocked_by?per_page=100' || exit 82
+            test "$2" = --slurp || exit 82
+            case "$3" in
+              'repos/example/review/issues/17/dependencies/blocked_by?per_page=100'|\
+              'repos/example/review/issues/22/dependencies/blocked_by?per_page=100') ;;
+              *) exit 82 ;;
+            esac
             file=blockers ;;
           graphql)
             case "$3" in

@@ -202,10 +202,33 @@ import Testing
         #expect(retained.managedCount == 0 && retained.pending.first?.selection.id == chosen)
         try fixture.source.updatePull(merged: true, state: "closed", number: 8)
         try fixture.source.updateLinks(number: 8)
-        let outcome = Requirement(issue: "example/review#22", result: "Verify the blocking issue's delivery",
+        let outcome = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
                                   delivery: "example/review#8", head: fixture.source.head)
+        var incorrect = outcome
+        incorrect.head = String(repeating: "a", count: fixture.source.head.count)
         try fixture.change("refresh", Refresh(selection: chosen, revision: unresolved.selection.revision,
+                                              requirements: [incorrect]))
+        let awaitingProof = try #require(fixture.inspect().pending.first?.selection)
+        #expect(!awaitingProof.ready && awaitingProof.revision > unresolved.selection.revision)
+        let outdated = try admission(fixture.inspect())
+        #expect(try fourth.wait(stopping: true).status == 0)
+
+        let fifth = try fixture.start()
+        let stable = try fixture.inspect()
+        #expect(stable.pending.first?.selection == awaitingProof)
+        #expect(stable.uses == waiting.uses)
+        try fixture.change("refresh", Refresh(selection: chosen, revision: unresolved.selection.revision,
+                                              requirements: [outcome]), accepted: false)
+        var different = outcome
+        different.delivery = "example/review#9"
+        try fixture.change("refresh", Refresh(selection: chosen, revision: awaitingProof.revision,
+                                              requirements: [different]), accepted: false)
+        #expect(try fixture.inspect().pending.first?.selection == awaitingProof)
+        try fixture.change("refresh", Refresh(selection: chosen, revision: awaitingProof.revision,
                                               requirements: [outcome]))
+        let resolved = try #require(fixture.inspect().pending.first?.selection)
+        #expect(resolved.ready && resolved.revision > awaitingProof.revision)
+        #expect(try fixture.change("admit", outdated, accepted: false).message == DuskError.stale.rawValue)
         let stale = try fixture.change("admit", early, accepted: false)
         #expect(stale.message == DuskError.stale.rawValue)
         let eligible = try admission(fixture.inspect())
@@ -218,7 +241,95 @@ import Testing
         #expect(admitted.reviews.first?.authorized.evidence == "Missing assignment grant.")
         #expect(admitted.reviews.first?.intents.isEmpty == true)
         expectNoDifference(try fixture.receipt(id), saved)
-        #expect(try fourth.wait(stopping: true).status == 0)
+        #expect(try fifth.wait(stopping: true).status == 0)
+        try fixture.checkNoWorker()
+    }
+
+    @Test func aliasesCannotRemoveAPreviouslyObservedNativeBlocker() throws {
+        let fixture = try RunningFixture()
+        let source = fixture.source
+        let service = try fixture.start()
+        try fixture.send("project register", ["0", source.settingsFile.path])
+        try source.updateIssue(number: 22, state: "closed")
+        try source.write("blockers", "[[\(source.read("issue22"))]]")
+        let first = try Choice(expected: fixture.inspect().expected, project: "review", candidate: source.candidate)
+        try fixture.change("select", first)
+        let waiting = try #require(fixture.inspect().pending.first?.selection)
+        try #require(!waiting.ready && waiting.candidate.requirements.isEmpty)
+        try #require(waiting.observation.prerequisites.map(\.requirement) == ["example/review#22"])
+        try source.write("blockers", "[[]]")
+        let alias = Candidate(item: "https://github.com/example/review/issues/17", requirements: [])
+        for item in [source.candidate, alias] {
+            let again = try Choice(expected: fixture.inspect().expected, project: "review", candidate: item)
+            let receipt = try fixture.change("select", again)
+            #expect(receipt.reference == waiting.id.uuidString)
+            #expect(try fixture.inspect().pending.first?.selection == waiting)
+        }
+        let scope = SelectionScope(project: "review", candidates: [alias], exclusions: [])
+        let grant = try fixture.change("authorize-selection", Permission(
+            expected: fixture.inspect().expected, scope: scope,
+            validUntil: Int64(Date().timeIntervalSince1970) + 3600, useLimit: 1))
+        let id = try #require(grant.reference.flatMap(UUID.init(uuidString:)))
+        try fixture.change("select", Choice(expected: fixture.inspect().expected, project: "review", grant: id),
+                           accepted: false)
+        #expect(try fixture.inspect().pending.first?.selection == waiting)
+        #expect(try service.wait(stopping: true).status == 0)
+        let restarted = try fixture.start()
+        let view = try fixture.inspect()
+        #expect(view.pending.first?.selection == waiting)
+        #expect(view.managedCount == 0 && view.pending.count == 1 && view.uses.isEmpty)
+        #expect(try restarted.wait(stopping: true).status == 0)
+        try fixture.checkNoWorker()
+    }
+
+    @Test func independentOutcomeCannotBeReplacedByDeliveryEvidence() throws {
+        let fixture = try RunningFixture()
+        let service = try fixture.start()
+        let source = fixture.source
+        try fixture.send("project register", ["0", source.settingsFile.path])
+        try source.updateIssue(number: 22, state: "closed")
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try source.updateLinks(number: 8)
+        try source.write("blockers", "[[\(source.read("issue22"))]]")
+        var candidate = source.candidate
+        let report = Requirement(issue: "example/review#22", result: "Independent platform qualification report",
+                                 delivery: "example/review#8", head: source.head)
+        candidate.requirements = [report]
+        let select = try Choice(expected: fixture.inspect().expected, project: "review", candidate: candidate)
+        try fixture.change("select", select)
+        let initial = try fixture.inspect()
+        let waiting = try #require(initial.pending.first)
+        #expect(waiting.reason.contains("Independent result unverified"))
+        let selected = waiting.selection
+        #expect(!selected.ready)
+        #expect(selected.observation.prerequisites.first?.result == report.result)
+        let scope = AdmissionScope(selection: selected.id, revision: selected.revision, head: source.head,
+                                   agreement: AdmissionFixture.agreement)
+        let permission = Permission(expected: initial.expected, scope: scope,
+                                    validUntil: Int64(Date().timeIntervalSince1970) + 3600, useLimit: 1)
+        let permit = try fixture.change("authorize-admission", permission)
+        let grant = try #require(permit.reference.flatMap(UUID.init(uuidString:)))
+        let decision = try Admission(expected: fixture.inspect().expected, selection: selected.id,
+                                     revision: selected.revision, grant: grant)
+        #expect(try fixture.change("admit", decision, accepted: false).message == DuskError.held.rawValue)
+        #expect(try service.wait(stopping: true).status == 0)
+
+        try source.write("blockers", "[[]]")
+        let restarted = try fixture.start()
+        let delivery = Requirement(issue: "https://github.com/example/review/issues/22", outcome: .mergedDelivery,
+                                   delivery: report.delivery, head: report.head)
+        try fixture.change("refresh", Refresh(selection: selected.id, revision: selected.revision,
+                                              requirements: [delivery]), accepted: false)
+        candidate.requirements = [delivery]
+        try fixture.change("select", Choice(expected: fixture.inspect().expected, project: "review",
+                                             candidate: candidate), accepted: false)
+        try fixture.change("refresh", Refresh(selection: selected.id))
+        try fixture.change("admit", decision, accepted: false)
+        let held = try fixture.inspect()
+        #expect(held.pending.first?.selection.candidate.requirements == [report])
+        #expect(held.pending.first?.selection.ready == false)
+        #expect(held.managedCount == 0 && held.reviews.isEmpty && held.uses.isEmpty)
+        #expect(try restarted.wait(stopping: true).status == 0)
         try fixture.checkNoWorker()
     }
 
@@ -247,7 +358,7 @@ import Testing
                 task: state.task.id, revision: state.task.revision,
                 agreementRevision: state.task.agreementRevision,
                 issue: #require(state.selection.observation.issue),
-                author: role, assessmentReference: "review/turn-1",
+                author: role, assessmentReference: "session-77/review/\(state.task.revision)",
                 assessedAt: Int64(Date().timeIntervalSince1970), finding: .noImpact,
                 rationale: "No change to the missing-input criterion.", affected: [.review])
         }
@@ -255,11 +366,19 @@ import Testing
         try fixture.change("record-assessment", assessment(active, unbound), accepted: false)
         try fixture.source.updateIssue(title: "ChangedTitleProbe", body: "ChangedBodyProbe")
         let role = review.task.agreement.responsible
-        try fixture.change("record-assessment", assessment(active, role), accepted: false)
+        let obsolete = try assessment(active, role)
+        let unsupported = try fixture.change("record-assessment", obsolete, accepted: false)
+        #expect(unsupported.message == DuskError.held.rawValue)
+        #expect(try fixture.inspect().reviews.first?.task == active.task)
+        try fixture.reference.retainTurn(obsolete)
+        let stale = try fixture.change("record-assessment", obsolete, accepted: false)
+        #expect(stale.message == DuskError.stale.rawValue)
         let updated = try #require(fixture.inspect().reviews.first)
         #expect(updated.task.baseline?.changes == 2)
         #expect(updated.assessments.isEmpty)
-        try fixture.change("record-assessment", assessment(updated, role))
+        let current = try assessment(updated, role)
+        let proof = try fixture.reference.retainTurn(current)
+        let recorded = try fixture.change("record-assessment", current)
         let after = try fixture.inspect()
         #expect(after.reviews.first?.authorized.verified == true)
         expectNoDifference(after.reviews.first?.intents, review.intents)
@@ -273,6 +392,8 @@ import Testing
         #expect(qualified.assessments.first?.record.author == role)
         #expect(qualified.assessments.first?.submittedBy == OwnerID.current)
         #expect(qualified.assessments.first?.sourceDigest.count == 64)
+        #expect(qualified.assessments.first?.verification?.digest == proof)
+        #expect(try fixture.receipt(#require(recorded.requestID)) == recorded)
         expectNoDifference(qualified.intents, review.intents)
         #expect(try final.wait(stopping: true).status == 0)
         try fixture.checkNoWorker()

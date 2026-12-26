@@ -1,3 +1,4 @@
+import CryptoKit
 import CustomDump
 import DuskInterface
 @testable import DuskService
@@ -5,6 +6,30 @@ import Foundation
 import Testing
 
 @Suite struct IssueChanges {
+    @Test(arguments: ["session", "binding", "reference", "bytes", "history", "predated", "future"])
+    func checkedSourceMustMatchTheOriginalTurn(_ mismatch: String) throws {
+        var fixture = try AdmissionFixture()
+        try fixture.admit()
+        try fixture.submit(fixture.assignment())
+        fixture.time = 120
+        fixture.repository = AdmissionFixture.stub(title: "Changed")
+        try fixture.refresh()
+        let relay = try fixture.relay(.noImpact)
+        let role = AdmissionFixture.owner
+        let source = RoleBinding(orchestrator: mismatch == "session" ? "session-78" : role.orchestrator,
+                                 roleReference: mismatch == "binding" ? "assignment/78" : role.roleReference)
+        let bytes = try Wire.encode(relay.record) + (mismatch == "bytes" ? Data([10]) : Data())
+        let at: Int64 = mismatch == "predated" ? 119 : mismatch == "future" ? 121 : 120
+        try fixture.fixture.reference.retainTurn(
+            relay.record, source: source, reference: mismatch == "reference" ? "session-77/turn/121" : nil,
+            verifiedAt: at, historyID: mismatch == "history" ? UUID() : nil, bytes: bytes)
+        let task = try fixture.task
+        #expect(try fixture.submit(.recordAssessment(relay)).message == DuskError.held.rawValue)
+        #expect(try fixture.task == task)
+        #expect(try fixture.records.assessments.isEmpty)
+        #expect(try !fixture.gate().verified)
+    }
+
     @Test func independentFingerprintVectors() {
         // Independently derived from the two big-endian lengths and the raw UTF-8 bytes.
         let cases: [(String, String?, String)] = [
@@ -44,6 +69,7 @@ import Testing
             #expect(try fixture.task.revision == 2)
             #expect(try fixture.task.agreement == original.agreement)
             let obsolete = try fixture.relay(.noImpact)
+            try disk.reference.retainTurn(obsolete.record)
             fixture.repository = AdmissionFixture.stub(title: title, body: body)
             fixture.time = 120
             #expect(try fixture.submit(.recordAssessment(obsolete)).message == DuskError.stale.rawValue)
@@ -62,8 +88,10 @@ import Testing
             var predated = current
             predated.time = 119
             let earlier = try predated.relay(finding)
+            try disk.reference.retainTurn(earlier.record)
             #expect(try current.submit(.recordAssessment(earlier)).message == DuskError.stale.rawValue)
             let submitted = try current.relay(finding)
+            let verification = try disk.reference.retainTurn(submitted.record)
             let wrong = try current.relay(finding, author: RoleBinding(
                 orchestrator: "invented", roleReference: "assignment/77"))
             #expect(try current.submit(.recordAssessment(wrong)).kind == .refused)
@@ -74,6 +102,8 @@ import Testing
             #expect(try !current.gate().verified)
             #expect(try current.submit(.recordAssessment(submitted)).kind == .committed)
             #expect(try current.records.assessments.count == 1)
+            #expect(try current.records.assessments.first?.verification?.digest == verification)
+            #expect(try current.records.assessments.first?.verification?.checkedAt == 130)
             #expect(try current.task.baseline?.assessedAt == 130)
             #expect(try current.task.baseline?.revision == 2)
             #expect(try current.task.agreementRevision == 1)
@@ -109,11 +139,35 @@ extension AdmissionFixture {
         let evidence = try Assessment(
             task: active.id, revision: active.revision, agreementRevision: active.agreementRevision,
             issue: #require(selection.observation.issue), author: author,
-            assessmentReference: "turn/9", assessedAt: time, finding: finding,
+            assessmentReference: "session-77/turn/\(time)", assessedAt: time, finding: finding,
             rationale: "Scope examined against the accepted criteria.", affected: [.review])
         let path = fixture.root.appendingPathComponent(UUID().uuidString)
         try Wire.encode(evidence).write(to: path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         return AssessmentRelay(path: path.path, record: evidence)
+    }
+}
+
+extension PortfolioReference {
+    /// Stand in for the Owner's independent read of the source turn. The role comes from
+    /// the fixture assignment. Each source reference gets one private, write-once record.
+    @discardableResult
+    func retainTurn(
+        _ original: Assessment, source: RoleBinding = AdmissionFixture.owner,
+        reference: String? = nil, placement: String? = nil, verifiedAt: Int64? = nil,
+        historyID: UUID? = nil, bytes: Data? = nil
+    ) throws -> String {
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let turn = try CheckedTurn(
+            history: historyID ?? history, source: source, reference: reference ?? original.assessmentReference,
+            checkedAt: verifiedAt ?? original.assessedAt, original: bytes ?? Wire.encode(original))
+        let key = digest(Data((placement ?? original.assessmentReference).utf8))
+        let file = URL(fileURLWithPath: directory).appendingPathComponent("verified-" + key + ".json")
+        let data = try Wire.encode(turn)
+        try data.write(to: file, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        return digest(data)
     }
 }

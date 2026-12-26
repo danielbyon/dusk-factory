@@ -92,7 +92,16 @@ final class Portfolio: Sendable {
             if request == nil { try Schema.validate(db, reference: reference) }
         }
         // Decode the existing portfolio before even a paused launch can mutate it.
-        if request == nil { _ = try database.read(Records.init) }
+        if request == nil {
+            try database.read { db in
+                let records = try Records(db)
+                do {
+                    try Receipts.validateHistory(db, reference: reference, through: records.revision)
+                } catch is DuskError {
+                    throw DuskError.incompatible
+                }
+            }
+        }
         try Schema.migrator(reference: reference, initialization: request).migrate(database)
         try database.read { db in try Schema.validate(db, reference: reference) }
         self.reference = reference
