@@ -9,6 +9,20 @@ struct RepositoryClient: Sendable {
     let observe: @Sendable (Project, Candidate, [Project], inout ObservationProgress?) throws -> ReviewObservation
 }
 
+/// An issue can be read as a PR link, a native blocker or an explicit prerequisite.
+/// Match the registered repository and both issue identifiers before acting on its digest.
+struct IssueRead: Sendable {
+    let repository: Int64
+    let issue: IssueDigest
+    let order: UInt64
+    var blockers: [String: String] = [:]
+
+    func matches(_ selection: Selection) -> Bool {
+        repository == selection.target.repository && issue.id == selection.target.issueID
+            && issue.number == selection.observation.issue?.number
+    }
+}
+
 /// Keep authenticated facts that survive failure of a later read. A dependency
 /// identity can constrain a retry, but cannot establish a successful delivery.
 struct ObservationProgress: Codable, Sendable {
@@ -18,6 +32,7 @@ struct ObservationProgress: Codable, Sendable {
         var readOrder: UInt64 = DispatchTime.now().uptimeNanoseconds
         var delivery: Check.Delivery?
         var rejectedHead: String?
+        var merge: String?
 
         func contradicts(_ proof: Check) -> Bool {
             guard closed && issueID == proof.issueID else { return true }
@@ -28,12 +43,32 @@ struct ObservationProgress: Codable, Sendable {
     }
 
     let repository: Int64
-    let pullID: String
-    let number: Int
+    // A complete issue lookup can fail to identify a unique PR.
+    let pullID: String?
+    let number: Int?
     var issue: IssueDigest?
     var issueReadOrder: UInt64?
     var blockers: [String: String] = [:]
     var dependencies: [String: Dependency] = [:]
+
+    // Route dependency reads within this decision. Only a matching selection needs
+    // its fingerprint retained. Do not copy other issue digests into partial evidence.
+    var dependencyIssues: [IssueRead] = []
+    // A later dependency can fail after the PR or its closing links were
+    // already checked. Keep those facts until the writer resolves any overlap.
+    // The checkout supplies trees separately, after the dependency reads.
+    typealias Reference = (repository: Int64, name: String, branch: String, commit: String)
+    var pull: (base: Reference, head: Reference, state: Target.State)?
+    var linkResolved = false
+    var ineligibleIssue = false
+    var unresolvedIssue: (id: String, number: Int, order: UInt64)?
+    var reverseReadOrder: UInt64?
+    var pullReadOrder: UInt64?
+    var linkReadOrder: UInt64?
+    var checkoutReadOrder: UInt64?
+    enum CodingKeys: CodingKey {
+        case repository, pullID, number, issue, issueReadOrder, blockers, dependencies
+    }
 
     mutating func record(_ digest: IssueDigest) {
         issue = digest
@@ -46,10 +81,22 @@ struct ObservationProgress: Codable, Sendable {
         return repository == target.repository && pullID == target.pullID && number == target.number
     }
 
+    func matchesPull(_ target: Target) -> Bool {
+        func reference(_ side: PullSide) -> Reference {
+            (side.repository, side.name, side.branch, side.commit)
+        }
+        guard let pull else { return false }
+        return pullID == target.pullID && pull.state == target.state
+            && pull.base == reference(target.base) && pull.head == reference(target.head)
+    }
+
+    var linkedIssue: IssueRead? {
+        guard let issue, let issueReadOrder else { return nil }
+        return IssueRead(repository: repository, issue: issue, order: issueReadOrder, blockers: blockers)
+    }
+
     func sameIssue(as selection: Selection) -> Bool {
-        guard let issue else { return false }
-        return repository == selection.target.repository && issue.id == selection.target.issueID
-            && issue.number == selection.observation.issue?.number
+        linkedIssue?.matches(selection) == true
     }
 }
 
@@ -72,8 +119,13 @@ struct Observed: Sendable {
             guard let peer = rhs.prerequisites.first(where: { $0.requirement == check.requirement })
             else { return false }
             if let lhs = check.issueID, let rhs = peer.issueID, lhs != rhs { return true }
-            if let lhs = check.delivery, let rhs = peer.delivery, lhs.item == rhs.item, lhs.id != rhs.id {
-                return true
+            if let lhs = check.delivery, let rhs = peer.delivery, lhs.item == rhs.item {
+                if lhs.id != rhs.id { return true }
+                if check.verified && peer.verified {
+                    let key = check.requirement
+                    return lhs.head != rhs.head
+                        || progress.dependencies[key]?.merge != other.progress.dependencies[key]?.merge
+                }
             }
             return check.outcome == peer.outcome && check.result == peer.result && check.verified != peer.verified
         }
@@ -91,12 +143,65 @@ extension ReviewObservation {
 struct Findings: Sendable {
     var projects: [Project] = []
     var observed: [Observed] = []
+    var issueReads: [IssueRead] = []
     var gap: DuskError?
     var rejection: DuskError?
     var failedCandidate: Candidate?
     var gaps: [UUID: DuskError] = [:]
     var interruptedIssues: [UUID: ObservationProgress] = [:]
+    var unresolvedLinks: [UUID: UInt64] = [:]
     var assessment: AttributedAssessment?
+
+    enum TargetConflict { case none, superseded, unresolved }
+
+    /// Compare each failed fact with a successful read of that same fact. A
+    /// later blocker check says nothing about an earlier PR link or checkout.
+    func targetConflict(for selection: Selection, since newer: Evidence.Confirmation?) -> TargetConflict {
+        let target = selection.target
+        var found = false
+        if let failed = unresolvedLinks[selection.id] {
+            guard let order = newer?.reverse, order > failed else { return .unresolved }
+            found = true
+        }
+        if let read = interruptedIssues[selection.id],
+           read.repository == target.repository, read.number == target.number {
+            if let failed = read.pullReadOrder, !read.matchesPull(target) {
+                guard let order = newer?.pull, order > failed else { return .unresolved }
+                found = true
+            }
+            if let failed = read.linkReadOrder, !read.linkResolved || read.issue?.id != target.issueID {
+                guard let order = newer?.link, order > failed else { return .unresolved }
+                found = true
+            }
+            if read.ineligibleIssue, read.sameIssue(as: selection), let failed = read.issueReadOrder {
+                guard let order = newer?.issue, order > failed else { return .unresolved }
+                found = true
+            }
+            if let failure = read.checkoutReadOrder {
+                guard let order = newer?.checkout, order > failure else { return .unresolved }
+                found = true
+            }
+        }
+        for read in observed where read.selection == selection.id || read.progress.samePull(as: selection) {
+            let other = read.value.target
+            guard other != target else { continue }
+            found = true
+            if other.issueID != target.issueID {
+                guard let failed = read.progress.linkReadOrder, let order = newer?.link,
+                      order > failed else { return .unresolved }
+            }
+            if other.pullID != target.pullID || other.number != target.number || other.repository != target.repository
+                || other.head != target.head || other.base != target.base || other.state != target.state {
+                guard let failed = read.progress.pullReadOrder, let order = newer?.pull,
+                      order > failed else { return .unresolved }
+            }
+            if other.checkout != target.checkout {
+                guard let failed = read.progress.checkoutReadOrder, let order = newer?.checkout,
+                      order > failed else { return .unresolved }
+            }
+        }
+        return found ? .superseded : .none
+    }
 }
 
 struct Prepared: Sendable {
@@ -119,14 +224,34 @@ extension RepositoryClient {
             _ project: Project, inspecting input: Candidate, for candidate: Candidate, selection: UUID? = nil
         ) throws -> Observed {
             var progress: ObservationProgress?
+            defer {
+                if let progress {
+                    if let link = progress.linkedIssue { result.issueReads.append(link) }
+                    result.issueReads += progress.dependencyIssues
+                }
+            }
             do {
                 let value = try observe(project, input, facts.projects, &progress)
                 var factsRead = progress ?? ObservationProgress(
                     repository: value.target.repository, pullID: value.target.pullID, number: value.target.number)
                 if factsRead.issue == nil, let issue = value.issue { factsRead.record(issue) }
+                progress = factsRead
                 return Observed(candidate: candidate, value: value, selection: selection, progress: factsRead)
             } catch {
-                if let progress {
+                if let read = progress, let failed = read.unresolvedIssue {
+                    // Only a selection made through this issue alone depends on
+                    // finding one closing PR. A named pair needs no reverse lookup.
+                    for choice in facts.selections where choice.project == project.id
+                        && choice.target.repository == read.repository && choice.target.issueID == failed.id
+                        && choice.observation.issue?.number == failed.number && choice.candidate.pullRequest == nil
+                        && (try? GitHubItem(choice.candidate.item).number) == failed.number {
+                        result.unresolvedLinks[choice.id] = failed.order
+                    }
+                } else if let selection, let progress {
+                    // Keep each interrupted read in its own slot. Resume can observe
+                    // the same issue from two PRs, in either order.
+                    result.interruptedIssues[selection] = progress
+                } else if let progress {
                     for known in facts.selections where progress.sameIssue(as: known) || progress.samePull(as: known) {
                         result.interruptedIssues[known.id] = progress
                     }

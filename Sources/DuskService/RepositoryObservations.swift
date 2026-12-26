@@ -103,6 +103,8 @@ private struct GitHub {
             let repo: Identity
             let ref: String
             let sha: String
+
+            var reference: ObservationProgress.Reference { (repo.id, repo.full_name, ref, sha) }
         }
         let node_id: String
         let number: Int
@@ -220,11 +222,14 @@ private struct GitHub {
         var pullID: String?
         var issue: Int?
         var issueID: String?
+        var reverseReadOrder: UInt64?
     }
 
     /// Resolve a bare repository number without interpreting a failed PR lookup as an issue.
     /// A unique reverse link is only a candidate until the PR independently points back.
-    func resolve(_ item: GitHubItem) throws -> Resolved {
+    func resolve(
+        _ item: GitHubItem, repository: Repository, progress: inout ObservationProgress?
+    ) throws -> Resolved {
         if item.kind == .pull { return Resolved(number: item.number) }
         struct Result: Decodable {
             struct Response: Decodable {
@@ -264,11 +269,19 @@ private struct GitHub {
             return Resolved(number: item.number, pullID: object.id)
         }
         guard object.__typename == "Issue", let links = object.closedByPullRequestsReferences,
-              !links.pageInfo.hasNextPage, links.totalCount == 1, links.nodes.count == 1,
-              let linked = links.nodes.first, linked.id.isMeaningful,
+              !links.pageInfo.hasNextPage, links.totalCount == links.nodes.count else { throw DuskError.identity }
+        let order = DispatchTime.now().uptimeNanoseconds
+        guard links.nodes.count == 1 else {
+            var read = ObservationProgress(repository: repository.id, pullID: nil, number: nil)
+            read.unresolvedIssue = (object.id, object.number, order)
+            progress = read
+            throw DuskError.identity
+        }
+        guard let linked = links.nodes.first, linked.id.isMeaningful,
               linked.repository.nameWithOwner == item.repository, linked.number > 0
         else { throw DuskError.identity }
-        return Resolved(number: linked.number, pullID: linked.id, issue: item.number, issueID: object.id)
+        return Resolved(number: linked.number, pullID: linked.id, issue: item.number, issueID: object.id,
+                        reverseReadOrder: order)
     }
 
     func graph<T: Decodable>(_ queryText: String, repository: String, number: Int) throws -> T {
@@ -292,12 +305,16 @@ private struct GitHub {
         if let explicit = candidate.pullRequest {
             selected = try Resolved(number: GitHubItem(explicit, repository: repo.name).number, issue: item.number)
         } else {
-            selected = try resolve(item)
+            selected = try resolve(item, repository: repo, progress: &progress)
         }
         let pull: Pull = try query(["repos/\(repo.name)/pulls/\(selected.number)"])
         guard pull.number == selected.number, pull.node_id.isMeaningful,
-              selected.pullID == nil || selected.pullID == pull.node_id, pull.base.repo.id == repo.id,
-              pull.base.repo.full_name == repo.name,
+              pull.base.repo.id == repo.id, pull.base.repo.full_name == repo.name else { throw DuskError.identity }
+        var read = ObservationProgress(repository: repo.id, pullID: pull.node_id, number: pull.number)
+        read.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+        read.reverseReadOrder = selected.reverseReadOrder
+        defer { progress = read }
+        guard selected.pullID == nil || selected.pullID == pull.node_id,
               ISO8601DateFormatter().date(from: pull.created_at) != nil else { throw DuskError.identity }
         if pull.head.repo.full_name == repo.name {
             guard pull.head.repo.id == repo.id else { throw DuskError.identity }
@@ -316,7 +333,11 @@ private struct GitHub {
         default:
             throw DuskError.identity
         }
+        read.pull = (pull.base.reference, pull.head.reference, state)
         let links = try linkedIssues(pull)
+        // A complete list can disprove the requested link. Sample it before
+        // checking the designation, even when that check ends discovery.
+        read.linkReadOrder = DispatchTime.now().uptimeNanoseconds
         let linked: LinkResult.Link?
         if let issueNumber = selected.issue {
             let matches = links.filter { $0.number == issueNumber && $0.repository.nameWithOwner == repo.name }
@@ -326,8 +347,7 @@ private struct GitHub {
             guard links.count <= 1 else { throw DuskError.identity }
             linked = links.first
         }
-        var read = ObservationProgress(repository: repo.id, pullID: pull.node_id, number: pull.number)
-        defer { progress = read }
+        read.linkResolved = linked == nil
         var requirements = candidate.requirements
         if let linked {
             guard linked.repository.nameWithOwner == repo.name, linked.number > 0, linked.id.isMeaningful,
@@ -337,10 +357,15 @@ private struct GitHub {
             guard issue.fingerprint.id == linked.id, issue.fingerprint.number == linked.number,
                   issue.repositoryURL == "https://api.github.com/repos/" + repo.name else { throw DuskError.identity }
             read.record(issue.fingerprint)
-            guard issue.state == "open" || (pull.merged && issue.state == "closed") else { throw DuskError.identity }
+            read.linkResolved = true
+            guard issue.state == "open" || (pull.merged && issue.state == "closed") else {
+                read.ineligibleIssue = true
+                throw DuskError.identity
+            }
             let pages: [[Issue]] = try query(["--paginate", "--slurp", path + "/dependencies/blocked_by?per_page=100"])
             guard !pages.isEmpty else { throw DuskError.observation }
             var blockers: [String: String] = [:]
+            var listed: [IssueRead] = []
             var keysByID: [String: String] = [:]
             for blocker in pages.joined() {
                 let prefix = "https://api.github.com/repos/"
@@ -352,10 +377,17 @@ private struct GitHub {
                       keysByID[id] == nil || keysByID[id] == key else { throw DuskError.identity }
                 blockers[key] = id
                 keysByID[id] = key
+                if let mapping = projects.first(where: {
+                    $0.account == project.account && blocker.repositoryURL == prefix + $0.repository.name
+                }) {
+                    listed.append(IssueRead(repository: mapping.repository.id, issue: blocker.fingerprint,
+                                            order: DispatchTime.now().uptimeNanoseconds))
+                }
             }
             // The native listing belongs to the issue. An alias can run out of
             // space for its own terms without invalidating the listing.
             read.blockers = blockers
+            read.dependencyIssues = listed
             let known = try Set(requirements.map { try GitHubItem($0.issue).key })
             let added = blockers.keys.filter { !known.contains($0) }.sorted()
             guard requirements.count + added.count <= Requirement.limit else { throw DuskError.observation }
@@ -364,6 +396,9 @@ private struct GitHub {
         let checks = try requirements.map {
             try check($0, projects: projects, account: project.account, read: &read)
         }
+        // Sample success and failure before returning to the caller, which
+        // might wait for another writer before it submits this observation.
+        defer { read.checkoutReadOrder = DispatchTime.now().uptimeNanoseconds }
         let base = try side(pull.base)
         let head = try side(pull.head)
         let checkout = try tools.checkout(root: project.checkout.root, repository: repo.name)
@@ -439,6 +474,8 @@ private struct GitHub {
         issueID = issue.fingerprint.id
         let detail = ObservationProgress.Dependency(issueID: issue.fingerprint.id, closed: issue.state == "closed")
         read.dependencies[item.key] = detail
+        read.dependencyIssues.append(IssueRead(repository: project.repository.id, issue: issue.fingerprint,
+                                               order: detail.readOrder))
         guard issue.state == "closed" else { return pending("Blocking issue is open.") }
         guard let delivery = required.delivery, let expected = required.head else {
             return pending("Closure alone does not verify delivery.")
@@ -458,6 +495,7 @@ private struct GitHub {
         guard matches.count == 1, let closed = matches.first, closed.id == issueID,
               closed.number == item.number, closed.repository.nameWithOwner == item.repository
         else { return pending("The expected linked delivery is unverified.") }
+        read.dependencies[item.key]?.merge = merge
         return Check(requirement: item.key, result: "Linked merged delivery", verified: true,
                      evidence: "\(link.key) at \(expected) merged as \(merge)", next: "Recheck on refresh.",
                      outcome: .mergedDelivery, issueID: issueID,

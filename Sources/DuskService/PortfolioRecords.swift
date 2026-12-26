@@ -77,12 +77,49 @@ struct Evidence: Codable, Sendable {
     let observedAt: Int64
     let sourceRevision: Int
     let observations: [ReviewObservation]
+    var confirmations: [UUID: Confirmation]?
     var interruptedIssues: [UUID: ObservationProgress]?
     let gap: DuskError?
     let rechecked: [UUID]
     let holds: [String: DuskError]
     let selection: UUID?
     let task: UUID?
+
+    /// Keep the order of completed checks in the decision evidence. A successful
+    /// repeat is useful to overlapping requests even when the selection is unchanged.
+    struct Confirmation: Codable, Sendable {
+        let reverse: UInt64?
+        let pull: UInt64?
+        let link: UInt64?
+        let issue: UInt64?
+        let checkout: UInt64?
+        var proofs: [String: UInt64] = [:]
+
+        init(_ read: Observed) {
+            reverse = read.progress.reverseReadOrder
+            pull = read.progress.pullReadOrder
+            link = read.progress.linkReadOrder
+            issue = read.progress.issueReadOrder
+            checkout = read.progress.checkoutReadOrder
+            for check in read.value.prerequisites where check.verified {
+                proofs[check.requirement] = check.proofReadOrder
+            }
+        }
+    }
+
+    /// The only comparable samples are those committed by this writer while the
+    /// request was in flight. Never compare uptime against a previous service run.
+    static func confirmations(in db: Database, since revision: Int) throws -> [UUID: Confirmation] {
+        struct Samples: Decodable { let confirmations: [UUID: Confirmation]? }
+        let rows = try Data.fetchCursor(db, sql: "SELECT body FROM evidence WHERE revision > ? ORDER BY revision",
+                                        arguments: [revision])
+        var latest: [UUID: Confirmation] = [:]
+        while let row = try rows.next() {
+            let samples = try JSONDecoder().decode(Samples.self, from: row)
+            if let reads = samples.confirmations { latest.merge(reads) { _, newer in newer } }
+        }
+        return latest
+    }
 }
 
 struct Reconciled: Sendable {
@@ -107,11 +144,13 @@ struct Proposal: Sendable {
     var intent: Intent?
     var assessment: AttributedAssessment?
     var paused: Bool?
+    var confirmations: [UUID: Evidence.Confirmation] = [:]
 
     var evidence: Evidence {
         Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
             observations: input.findings.observed.map(\.value),
+            confirmations: confirmations.isEmpty ? nil : confirmations,
             interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
             gap: selection?.gap ?? input.findings.gap,
             rechecked: rechecked.map(\.selection.id),
@@ -187,7 +226,10 @@ extension Portfolio {
                 guard facts.history == reference.history, facts.owner == OwnerID.current else {
                     throw DuskError.wrongHistory
                 }
-                guard let refusal = proposed.refusingStaleDecision(in: facts) else { return .stale }
+                guard proposed.selection != nil || !proposed.rechecked.isEmpty else { return .stale }
+                let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision)
+                guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer)
+                else { return .stale }
                 proposal = refusal
             }
             if let use = proposal.use {
