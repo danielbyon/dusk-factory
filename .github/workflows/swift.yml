@@ -1,0 +1,95 @@
+name: Swift
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Swift (${{ matrix.configuration }})
+    runs-on: xcode-27
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [debug, release]
+    env:
+      CONFIGURATION: ${{ matrix.configuration }}
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Identify the candidate and select stable Xcode
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          printf 'PR head %s\nBase %s\n' "$PR_HEAD" "$BASE"
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sw_vers
+          uname -m
+          git --version
+          for app in /Applications/Xcode{_,-}27.2{,.0}.app; do
+            if [[ -d "$app/Contents/Developer" ]]; then
+              echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "Stable Xcode 27.2 is missing on this runner" >&2
+          exit 1
+
+      - name: Verify the toolchain and locked dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun swift --version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun swift package --force-resolved-versions show-dependencies --format json
+          xcrun swift build -c "$CONFIGURATION" --force-resolved-versions
+          git diff --exit-code -- Package.resolved
+
+      - name: Run the controlled suites
+        run: |
+          set -euo pipefail
+          flags=(-c "$CONFIGURATION" --force-resolved-versions --xunit-output .build/results.xml)
+          if [[ "$CONFIGURATION" = debug ]]; then
+            flags+=(--enable-code-coverage)
+          fi
+          xcrun swift test "${flags[@]}"
+          python3 - <<'PY'
+          import collections
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse(".build/results-swift-testing.xml")
+          cases = report.findall(".//testcase")
+          groups = collections.Counter(c.get("classname", "").split(".")[-1] for c in cases)
+          expected = {"StoreOpening", "IncompatiblePortfolio", "RepositoryIdentity", "Transactions",
+                      "Permissions", "IssueChanges", "ProtocolChecks", "ReviewJourney", "ServiceFaults",
+                      "CLICompatibility", "Frameworks", "OperationalLogging"}
+          print("Swift Testing cases by suite", dict(groups))
+          if expected.difference(groups):
+              raise SystemExit(f"Missing suites {sorted(expected.difference(groups))}")
+          for suite in report.findall(".//testsuite"):
+              if any(int(suite.get(key, "0")) for key in ("errors", "failures", "skipped")):
+                  raise SystemExit("A required suite failed or skipped tests")
+          if any(c.find(tag) is not None for c in cases for tag in ("skipped", "error", "failure")):
+              raise SystemExit("A required check failed or was skipped")
+          PY
+
+      - name: Report coverage for the service, CLI and shared code
+        if: matrix.configuration == 'debug'
+        run: |
+          set -euo pipefail
+          xcrun swift test --force-resolved-versions --show-codecov-path
+          xcrun llvm-cov report .build/debug/DuskServiceTests.xctest/Contents/MacOS/DuskServiceTests \
+            -object .build/debug/dusk-service -object .build/debug/dusk \
+            -instr-profile=.build/debug/codecov/default.profdata \
+            -ignore-filename-regex='/\.build/|/Tests/|^/Applications'

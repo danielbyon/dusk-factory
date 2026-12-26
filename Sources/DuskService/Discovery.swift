@@ -1,0 +1,456 @@
+import CryptoKit
+import DuskInterface
+import Foundation
+
+/// Only the observation effect calls Git and GitHub. The reducer receives values that are
+/// safe to retain as evidence, never raw issue responses or diagnostic output from tools.
+struct RepositoryClient: Sendable {
+    let register: @Sendable (Registration, [Checkout]) throws -> [Project]
+    let observe: @Sendable (Project, Candidate, [Project], inout ObservationProgress?) throws -> ReviewObservation
+}
+
+/// An issue can be read as a PR link, a native blocker or an explicit prerequisite.
+/// Match the registered repository and both issue identifiers before acting on its digest.
+struct IssueRead: Sendable {
+    let repository: Int64
+    let issue: IssueDigest
+    let order: UInt64
+    var blockers: [String: String] = [:]
+
+    func matches(_ selection: Selection) -> Bool {
+        repository == selection.target.repository && issue.id == selection.target.issueID
+            && issue.number == selection.observation.issue?.number
+    }
+}
+
+/// Keep authenticated facts that survive failure of a later read. A dependency
+/// identity can constrain a retry, but cannot establish a successful delivery.
+struct ObservationProgress: Codable, Sendable {
+    struct Dependency: Codable, Sendable {
+        let issueID: String
+        let closed: Bool
+        var readOrder: UInt64 = DispatchTime.now().uptimeNanoseconds
+        var delivery: Check.Delivery?
+        var rejectedHead: String?
+        var merge: String?
+
+        func contradicts(_ proof: Check) -> Bool {
+            guard closed && issueID == proof.issueID else { return true }
+            guard let nomination = delivery, let verified = proof.delivery,
+                  nomination.item == verified.item else { return false }
+            return nomination.id != verified.id || (rejectedHead != nil && rejectedHead == verified.head)
+        }
+    }
+
+    let repository: Int64
+    // A complete issue lookup can fail to identify a unique PR.
+    let pullID: String?
+    let number: Int?
+    var issue: IssueDigest?
+    var issueReadOrder: UInt64?
+    var blockers: [String: String] = [:]
+    var dependencies: [String: Dependency] = [:]
+
+    // Route dependency reads within this decision. Only a matching selection needs
+    // its fingerprint retained. Do not copy other issue digests into partial evidence.
+    var dependencyIssues: [IssueRead] = []
+    // A later dependency can fail after the PR or its closing links were
+    // already checked. Keep those facts until the writer resolves any overlap.
+    // The checkout supplies trees separately, after the dependency reads.
+    typealias Reference = (repository: Int64, name: String, branch: String, commit: String)
+    var pull: (base: Reference, head: Reference, state: Target.State)?
+    var linkResolved = false
+    var ineligibleIssue = false
+    var unresolvedIssue: (id: String, number: Int, order: UInt64)?
+    var reverseReadOrder: UInt64?
+    var pullReadOrder: UInt64?
+    var linkReadOrder: UInt64?
+    var checkoutReadOrder: UInt64?
+    enum CodingKeys: CodingKey {
+        case repository, pullID, number, issue, issueReadOrder, blockers, dependencies
+    }
+
+    mutating func record(_ digest: IssueDigest) {
+        issue = digest
+        // Sample at the authenticated read, before waiting for the rest of GitHub or Git.
+        issueReadOrder = DispatchTime.now().uptimeNanoseconds
+    }
+
+    func samePull(as selection: Selection) -> Bool {
+        let target = selection.target
+        return repository == target.repository && pullID == target.pullID && number == target.number
+    }
+
+    func matchesPull(_ target: Target) -> Bool {
+        func reference(_ side: PullSide) -> Reference {
+            (side.repository, side.name, side.branch, side.commit)
+        }
+        guard let pull else { return false }
+        return pullID == target.pullID && pull.state == target.state
+            && pull.base == reference(target.base) && pull.head == reference(target.head)
+    }
+
+    var linkedIssue: IssueRead? {
+        guard let issue, let issueReadOrder else { return nil }
+        return IssueRead(repository: repository, issue: issue, order: issueReadOrder, blockers: blockers)
+    }
+
+    func sameIssue(as selection: Selection) -> Bool {
+        linkedIssue?.matches(selection) == true
+    }
+}
+
+struct Observed: Sendable {
+    let candidate: Candidate
+    let value: ReviewObservation
+    let selection: UUID?
+    let progress: ObservationProgress
+
+    /// A delegated choice must agree with the other reads of that objective.
+    /// Independent terms apply only to the designation that requested them.
+    func contradicts(_ other: Self) -> Bool {
+        let rhs = other.value
+        guard value.overlaps(rhs) else { return false }
+        guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created,
+              progress.blockers == other.progress.blockers else { return true }
+        // Repository observation already normalized each issue key. Compare shared
+        // evidence by key, regardless of spelling or order in the two requests.
+        return value.prerequisites.contains { check in
+            guard let peer = rhs.prerequisites.first(where: { $0.requirement == check.requirement })
+            else { return false }
+            if let lhs = check.issueID, let rhs = peer.issueID, lhs != rhs { return true }
+            if let lhs = check.delivery, let rhs = peer.delivery, lhs.item == rhs.item {
+                if lhs.id != rhs.id { return true }
+                if check.verified && peer.verified {
+                    let key = check.requirement
+                    return lhs.head != rhs.head
+                        || progress.dependencies[key]?.merge != other.progress.dependencies[key]?.merge
+                }
+            }
+            return check.outcome == peer.outcome && check.result == peer.result && check.verified != peer.verified
+        }
+    }
+}
+
+extension ReviewObservation {
+    func overlaps(_ other: Self) -> Bool {
+        target.repository == other.target.repository
+            && (!numbers.isDisjoint(with: other.numbers)
+                || !Set(target.aliases).isDisjoint(with: other.target.aliases))
+    }
+}
+
+struct Findings: Sendable {
+    var projects: [Project] = []
+    var observed: [Observed] = []
+    var issueReads: [IssueRead] = []
+    var gap: DuskError?
+    var rejection: DuskError?
+    var failedCandidate: Candidate?
+    var gaps: [UUID: DuskError] = [:]
+    var interruptedIssues: [UUID: ObservationProgress] = [:]
+    var unresolvedLinks: [UUID: UInt64] = [:]
+    var assessment: AttributedAssessment?
+
+    enum TargetConflict { case none, superseded, unresolved }
+
+    /// Compare each failed fact with a successful read of that same fact. A
+    /// later blocker check says nothing about an earlier PR link or checkout.
+    func targetConflict(for selection: Selection, since newer: Evidence.Confirmation?) -> TargetConflict {
+        let target = selection.target
+        var found = false
+        if let failed = unresolvedLinks[selection.id] {
+            guard let order = newer?.reverse, order > failed else { return .unresolved }
+            found = true
+        }
+        if let read = interruptedIssues[selection.id],
+           read.repository == target.repository, read.number == target.number {
+            if let failed = read.pullReadOrder, !read.matchesPull(target) {
+                guard let order = newer?.pull, order > failed else { return .unresolved }
+                found = true
+            }
+            if let failed = read.linkReadOrder, !read.linkResolved || read.issue?.id != target.issueID {
+                guard let order = newer?.link, order > failed else { return .unresolved }
+                found = true
+            }
+            if read.ineligibleIssue, read.sameIssue(as: selection), let failed = read.issueReadOrder {
+                guard let order = newer?.issue, order > failed else { return .unresolved }
+                found = true
+            }
+            if let failure = read.checkoutReadOrder {
+                guard let order = newer?.checkout, order > failure else { return .unresolved }
+                found = true
+            }
+        }
+        for read in observed where read.selection == selection.id || read.progress.samePull(as: selection) {
+            let other = read.value.target
+            guard other != target else { continue }
+            found = true
+            if other.issueID != target.issueID {
+                guard let failed = read.progress.linkReadOrder, let order = newer?.link,
+                      order > failed else { return .unresolved }
+            }
+            if other.pullID != target.pullID || other.number != target.number || other.repository != target.repository
+                || other.head != target.head || other.base != target.base || other.state != target.state {
+                guard let failed = read.progress.pullReadOrder, let order = newer?.pull,
+                      order > failed else { return .unresolved }
+            }
+            if other.checkout != target.checkout {
+                guard let failed = read.progress.checkoutReadOrder, let order = newer?.checkout,
+                      order > failed else { return .unresolved }
+            }
+        }
+        return found ? .superseded : .none
+    }
+}
+
+struct Prepared: Sendable {
+    let instruction: Instruction
+    let current: Records
+    let findings: Findings
+    let time: Int64
+    let newID: UUID
+    let operation: UUID
+}
+
+extension RepositoryClient {
+    func discover(
+        _ instruction: Instruction, in facts: Records, portfolio: PortfolioReference, at time: Int64
+    ) -> Findings {
+        var result = Findings()
+        var observing = false
+
+        func fetch(
+            _ project: Project, inspecting input: Candidate, for candidate: Candidate, selection: UUID? = nil
+        ) throws -> Observed {
+            var progress: ObservationProgress?
+            defer {
+                if let progress {
+                    if let link = progress.linkedIssue { result.issueReads.append(link) }
+                    result.issueReads += progress.dependencyIssues
+                }
+            }
+            do {
+                let value = try observe(project, input, facts.projects, &progress)
+                var factsRead = progress ?? ObservationProgress(
+                    repository: value.target.repository, pullID: value.target.pullID, number: value.target.number)
+                if factsRead.issue == nil, let issue = value.issue { factsRead.record(issue) }
+                progress = factsRead
+                return Observed(candidate: candidate, value: value, selection: selection, progress: factsRead)
+            } catch {
+                if let read = progress, let failed = read.unresolvedIssue {
+                    // Only a selection made through this issue alone depends on
+                    // finding one closing PR. A named pair needs no reverse lookup.
+                    for choice in facts.selections where choice.project == project.id
+                        && choice.target.repository == read.repository && choice.target.issueID == failed.id
+                        && choice.observation.issue?.number == failed.number && choice.candidate.pullRequest == nil
+                        && (try? GitHubItem(choice.candidate.item).number) == failed.number {
+                        result.unresolvedLinks[choice.id] = failed.order
+                    }
+                } else if let selection, let progress {
+                    // Keep each interrupted read in its own slot. Resume can observe
+                    // the same issue from two PRs, in either order.
+                    result.interruptedIssues[selection] = progress
+                } else if let progress {
+                    for known in facts.selections where progress.sameIssue(as: known) || progress.samePull(as: known) {
+                        result.interruptedIssues[known.id] = progress
+                    }
+                }
+                throw error
+            }
+        }
+
+        func read(_ selection: Selection) throws -> Observed {
+            try fetch(facts.project(selection.project), inspecting: selection.candidateForObservation(),
+                      for: selection.candidate, selection: selection.id)
+        }
+
+        do {
+            try facts.validate(instruction.change)
+            var pending: Selection?
+            switch instruction.change {
+            case .register(let change):
+                observing = true
+                result.projects = try register(change, facts.projects.map(\.checkout))
+            case .select(let choice):
+                let project = try facts.project(choice.project)
+                let candidates: [Candidate]
+                switch (choice.candidate, choice.grant) {
+                case (let single?, nil):
+                    candidates = [single]
+                case (nil, let id?):
+                    // Resolve the named constraints before considering equivalent grants.
+                    let permission = try facts.permission(id, project: project.id, at: time)
+                    guard case .selection(let scope) = permission.scope else { throw DuskError.authority }
+                    candidates = scope.candidatesForDiscovery(in: facts)
+                default: throw DuskError.invalidInput
+                }
+                observing = true
+                for candidate in candidates {
+                    result.failedCandidate = candidate
+                    // Also carry known blockers through a direct or delegated alias read.
+                    // The original candidate still identifies the requested grant and choice.
+                    var input = candidate
+                    if let known = facts.selections.first(where: {
+                        $0.project == project.id && !$0.observation.numbers.isDisjoint(with: candidate.numbers)
+                            && $0.candidate.requirements == candidate.requirements
+                    }) {
+                        input.requirements = try known.candidateForObservation().requirements
+                    }
+                    let observed = try fetch(project, inspecting: input, for: candidate)
+                    result.observed.append(observed)
+                    result.failedCandidate = nil
+                }
+            case .refresh(let refresh):
+                var selection = try facts.selection(refresh.selection)
+                if let additional = refresh.requirements {
+                    guard refresh.revision == selection.revision, !additional.isEmpty else { throw DuskError.stale }
+                    let repository = try facts.project(selection.project).repository.name
+                    let accepted = facts.tasks.first { $0.selection == selection.id }?.prerequisites ?? []
+                    try selection.replacePendingProofs(additional, repository: repository, accepted: accepted)
+                }
+                pending = selection
+            case .authorizeAdmission(let permit):
+                pending = try facts.selection(permit.scope.selection)
+            case .admit(let admission):
+                pending = try facts.selection(admission.selection)
+            case .authorizeAssignment(let permit):
+                pending = try facts.selection(facts.task(permit.scope.task).selection)
+            case .recordAssessment(let relay):
+                let active = try facts.task(relay.record.task)
+                result.assessment = try CheckedTurn.verify(
+                    relay, binding: active.agreement.responsible, portfolio: portfolio,
+                    caller: instruction.caller, at: time)
+                pending = try facts.selection(active.selection)
+            case .resume:
+                // Keep the pause in force until each selection has either fresh evidence
+                // or an explicit hold. A failed read must not release an old intent.
+                for choice in facts.selections {
+                    do {
+                        let observed = try read(choice)
+                        result.observed.append(observed)
+                    } catch {
+                        result.gaps[choice.id] = error as? DuskError ?? .observation
+                    }
+                }
+            case .authorizeSelection, .pause, .revoke:
+                break
+            }
+            if let selection = pending {
+                observing = true
+                let observed = try read(selection)
+                result.observed.append(observed)
+            }
+        } catch {
+            // An invalid instruction or an unattributable relay says nothing about GitHub.
+            // Preserve any existing observation and hold when the caller supplied bad input.
+            if observing { result.gap = error as? DuskError ?? .observation }
+            else { result.rejection = error as? DuskError ?? .invalidInput }
+        }
+        return result
+    }
+}
+
+/// The Owner checks the original turn in its authoritative session and retains this
+/// separate source record in the private portfolio. The submitted draft cannot name a
+/// source file. A source key identifies the turn, independently of the draft's contents.
+struct CheckedTurn: Codable, Sendable {
+    let history: UUID
+    let source: RoleBinding
+    let reference: String
+    let checkedAt: Int64
+    let original: Data
+
+    static func verify(
+        _ relay: AssessmentRelay, binding: RoleBinding, portfolio: PortfolioReference,
+        caller: String, at time: Int64
+    ) throws -> AttributedAssessment {
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let record = relay.record
+        guard caller == OwnerID.current, record.author == binding, record.assessmentReference.isMeaningful
+        else { throw DuskError.unauthorized }
+        let file = URL(fileURLWithPath: relay.path)
+        try FileIdentity.directory(file.deletingLastPathComponent().path)
+        let draft = try FileIdentity.check(relay.path)
+        let artifact = try FileIdentity.document(relay.path)
+        let decoded = try Wire.decode(Assessment.self, from: artifact)
+        guard try Wire.encode(decoded) == Wire.encode(record) else { throw DuskError.unauthorized }
+
+        try FileIdentity.directory(portfolio.directory)
+        let key = digest(Data(record.assessmentReference.utf8))
+        let path = portfolio.directory + "/verified-" + key + ".json"
+        guard let identity = try? FileIdentity.check(path), identity != draft,
+              let bytes = try? FileIdentity.document(path),
+              let turn = try? Wire.decode(Self.self, from: bytes),
+              turn.history == portfolio.history, turn.original == artifact,
+              turn.reference.utf8.elementsEqual(record.assessmentReference.utf8),
+              try Wire.encode(turn.source) == Wire.encode(binding),
+              try Wire.encode(turn.source) == Wire.encode(record.author),
+              turn.checkedAt >= record.assessedAt, turn.checkedAt <= time
+        else { throw DuskError.held }
+        return AttributedAssessment(
+            submittedBy: caller, sourceDigest: digest(artifact), record: record,
+            verification: .init(checkedAt: turn.checkedAt, digest: digest(bytes)))
+    }
+}
+
+private extension Selection {
+    /// A blocker already observed stays in scope even if a later dependency listing drops it.
+    /// Keep the original selection and delegated use separate from this observation input.
+    func candidateForObservation() throws -> Candidate {
+        var input = candidate
+        var known = try Set(input.requirements.map { try GitHubItem($0.issue).key })
+        for check in observation.prerequisites where check.outcome == .mergedDelivery {
+            if known.insert(check.requirement).inserted {
+                input.requirements.append(Requirement(issue: check.requirement, outcome: .mergedDelivery,
+                                                      delivery: check.delivery?.head == nil ? nil : check.delivery?.item,
+                                                      head: check.delivery?.head))
+            }
+        }
+        return input
+    }
+
+    mutating func replacePendingProofs(_ proofs: [Requirement], repository: String, accepted: [Check]) throws {
+        var supplied = candidate
+        supplied.requirements = proofs
+        try GitHubItem.validate(supplied, repository: repository)
+        for proof in proofs {
+            let key = try GitHubItem(proof.issue).key
+            guard proof.outcome == .mergedDelivery, let delivery = proof.delivery, let head = proof.head,
+                  !accepted.contains(where: { $0.requirement == key }),
+                  let pending = observation.prerequisites.first(where: { $0.requirement == key }),
+                  pending.outcome == .mergedDelivery, !pending.verified else { throw DuskError.stale }
+            if let prior = pending.delivery {
+                guard try GitHubItem(delivery).key == prior.item, prior.head == nil || head == prior.head
+                else { throw DuskError.stale }
+            }
+            if let index = try candidate.requirements.firstIndex(where: { try GitHubItem($0.issue).key == key }) {
+                let prior = candidate.requirements[index]
+                guard prior.outcome == proof.outcome, prior.result == nil else { throw DuskError.stale }
+                if let existing = prior.delivery {
+                    guard try GitHubItem(existing).key == GitHubItem(delivery).key else { throw DuskError.stale }
+                }
+                candidate.requirements[index].delivery = prior.delivery ?? delivery
+                candidate.requirements[index].head = head
+            } else {
+                candidate.requirements.append(proof)
+            }
+        }
+        try GitHubItem.validate(candidate, repository: repository)
+    }
+}
+
+extension Records {
+    func validate(_ change: Change) throws {
+        if let submitted = change.expected {
+            guard submitted.history == history else { throw DuskError.wrongHistory }
+            guard submitted == expected else { throw DuskError.stale }
+        }
+        if case .register(let registration) = change {
+            guard registration.history == history else { throw DuskError.wrongHistory }
+            guard registration.revision == settingsRevision else { throw DuskError.stale }
+        }
+    }
+}

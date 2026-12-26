@@ -1,0 +1,326 @@
+import DuskInterface
+import Foundation
+import GRDB
+
+/// A consistent read of the current facts. The service reconstructs it from individual rows
+/// and never writes a serialized reducer, pending callback or session handle to SQLite.
+struct Records: Equatable, Sendable {
+    let history: UUID
+    let owner: String
+    let revision: Int
+    let settingsRevision: Int
+    let authorityRevision: Int
+    let paused: Bool
+    let appliedSettings: Settings?
+    let projects: [Project]
+    let selections: [Selection]
+    let tasks: [ReviewTask]
+    let obligations: [Obligation]
+    let grants: [Grant]
+    let uses: [GrantUse]
+    let intents: [Intent]
+    let assessments: [AttributedAssessment]
+
+    var expected: Preconditions {
+        Preconditions(history: history, settings: settingsRevision, authority: authorityRevision)
+    }
+
+    init(_ db: Database) throws {
+        guard let row = try Row.fetchOne(db, sql: "SELECT * FROM portfolio WHERE singleton = 1"),
+              let id = UUID(uuidString: try row.decode(String.self, forColumn: "history"))
+        else { throw DuskError.incompatible }
+        history = id
+        owner = try row.decode(String.self, forColumn: "owner")
+        revision = try row.decode(Int.self, forColumn: "revision")
+        settingsRevision = try row.decode(Int.self, forColumn: "settingsRevision")
+        authorityRevision = try row.decode(Int.self, forColumn: "authorityRevision")
+        paused = try row.decode(Bool.self, forColumn: "paused")
+
+        func rows<T: Decodable>(_ sql: String) throws -> [T] {
+            try Data.fetchAll(db, sql: sql).map { try JSONDecoder().decode(T.self, from: $0) }
+        }
+        if settingsRevision == 0 {
+            appliedSettings = nil
+        } else {
+            guard let body = try Data.fetchOne(db, sql: "SELECT body FROM settings WHERE revision=?",
+                                               arguments: [settingsRevision]) else { throw DuskError.incompatible }
+            appliedSettings = try JSONDecoder().decode(Settings.self, from: body)
+        }
+        projects = try rows("SELECT body FROM projects ORDER BY id")
+        selections = try rows("SELECT body FROM selections ORDER BY rowid")
+        tasks = try rows("SELECT body FROM tasks ORDER BY rowid")
+        obligations = try rows("SELECT body FROM obligations ORDER BY task, kind")
+        grants = try rows("SELECT body FROM grants ORDER BY rowid")
+        uses = try rows("SELECT body FROM grantUses ORDER BY rowid")
+        intents = try rows("SELECT body FROM outbox ORDER BY rowid")
+        assessments = try rows("SELECT body FROM assessments ORDER BY revision")
+    }
+
+    func selection(_ id: UUID) throws -> Selection {
+        guard let value = selections.first(where: { $0.id == id }) else { throw DuskError.notFound }
+        return value
+    }
+
+    func task(_ id: UUID) throws -> ReviewTask {
+        guard let value = tasks.first(where: { $0.id == id }) else { throw DuskError.notFound }
+        return value
+    }
+
+    func project(_ id: String) throws -> Project {
+        guard let value = projects.first(where: { $0.id == id }) else { throw DuskError.notFound }
+        return value
+    }
+}
+
+/// The receipt revision links evidence to the exact decision and its normalized preconditions.
+struct Evidence: Codable, Sendable {
+    let observedAt: Int64
+    let sourceRevision: Int
+    let observations: [ReviewObservation]
+    var confirmations: [UUID: Confirmation]?
+    var interruptedIssues: [UUID: ObservationProgress]?
+    let gap: DuskError?
+    let rechecked: [UUID]
+    let holds: [String: DuskError]
+    let selection: UUID?
+    let task: UUID?
+
+    /// Keep the order of completed checks in the decision evidence. A successful
+    /// repeat is useful to overlapping requests even when the selection is unchanged.
+    struct Confirmation: Codable, Sendable {
+        let reverse: UInt64?
+        let pull: UInt64?
+        let link: UInt64?
+        let issue: UInt64?
+        let checkout: UInt64?
+        var proofs: [String: UInt64] = [:]
+
+        init(_ read: Observed) {
+            reverse = read.progress.reverseReadOrder
+            pull = read.progress.pullReadOrder
+            link = read.progress.linkReadOrder
+            issue = read.progress.issueReadOrder
+            checkout = read.progress.checkoutReadOrder
+            for check in read.value.prerequisites where check.verified {
+                proofs[check.requirement] = check.proofReadOrder
+            }
+        }
+    }
+
+    /// The only comparable samples are those committed by this writer while the
+    /// request was in flight. Never compare uptime against a previous service run.
+    static func confirmations(in db: Database, since revision: Int) throws -> [UUID: Confirmation] {
+        struct Samples: Decodable { let confirmations: [UUID: Confirmation]? }
+        let rows = try Data.fetchCursor(db, sql: "SELECT body FROM evidence WHERE revision > ? ORDER BY revision",
+                                        arguments: [revision])
+        var latest: [UUID: Confirmation] = [:]
+        while let row = try rows.next() {
+            let samples = try JSONDecoder().decode(Samples.self, from: row)
+            if let reads = samples.confirmations { latest.merge(reads) { _, newer in newer } }
+        }
+        return latest
+    }
+}
+
+struct Reconciled: Sendable {
+    var selection: Selection
+    var task: ReviewTask?
+    var reassessment: Obligation?
+}
+
+struct Proposal: Sendable {
+    let input: Prepared
+    var message: String
+    var refusal: DuskError?
+    var reference: String?
+    var settings: Settings?
+    var projects: [Project] = []
+    var rechecked: [Reconciled] = []
+    var selection: Selection?
+    var task: ReviewTask?
+    var obligations: [Obligation] = []
+    var permission: Grant?
+    var use: GrantUse?
+    var intent: Intent?
+    var assessment: AttributedAssessment?
+    var paused: Bool?
+    var confirmations: [UUID: Evidence.Confirmation] = [:]
+
+    var evidence: Evidence {
+        Evidence(
+            observedAt: input.time, sourceRevision: input.current.revision,
+            observations: input.findings.observed.map(\.value),
+            confirmations: confirmations.isEmpty ? nil : confirmations,
+            interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
+            gap: selection?.gap ?? input.findings.gap,
+            rechecked: rechecked.map(\.selection.id),
+            holds: rechecked.reduce(into: [:]) { holds, change in
+                holds[change.selection.id.uuidString] = change.selection.gap
+            },
+            selection: selection?.id ?? task?.selection, task: task?.id)
+    }
+
+    func receipt(_ revision: Int) -> Reply {
+        Reply(refusal == nil ? .committed : .refused, refusal?.rawValue ?? message,
+              requestID: input.instruction.request, reference: reference, revision: revision)
+    }
+}
+
+enum Commit: Sendable {
+    case recorded(Reply, Records)
+    case stale
+}
+
+extension Portfolio {
+    func load() throws -> Records {
+        try database.read { db in
+            try verifyOwnership(db)
+            return try Records(db)
+        }
+    }
+
+    func lookup(_ instruction: Instruction) throws -> Reply? {
+        try database.read { db in
+            try verifyOwnership(db)
+            return try Receipts.find(
+                db, caller: instruction.caller, id: instruction.request, normalized: instruction.normalized)
+        }
+    }
+
+    /// The service is the sole writer. Every mutation advances the revision, including a
+    /// recorded refusal. Compare it inside the transaction and reevaluate time-sensitive grants.
+    /// A stale internal observation never rewrites an Owner-supplied precondition.
+    func commit(
+        _ proposed: Proposal, now: @Sendable () -> Int64,
+        beforeCommit: () throws -> Void = {}
+    ) throws -> Commit {
+        let instruction = proposed.input.instruction
+        return try database.write { db in
+            try verifyOwnership(db)
+            if let reply = try Receipts.find(
+                db, caller: instruction.caller, id: instruction.request, normalized: instruction.normalized
+            ) {
+                return .recorded(reply, try Records(db))
+            }
+            // Restrictions have no external observation or expansion precondition. Evaluate
+            // them on the writer's snapshot, after replay, so unrelated receipts cannot
+            // exhaust retries and a delayed revocation cannot undo a newer restriction.
+            guard proposed.input.current.history == reference.history,
+                  proposed.input.current.owner == OwnerID.current else { throw DuskError.wrongHistory }
+            var proposal = proposed
+            switch instruction.change {
+            case .pause, .revoke:
+                proposal = try Prepared(
+                    instruction: instruction, current: Records(db), findings: Findings(), time: now(),
+                    newID: proposed.input.newID, operation: proposed.input.operation).decide()
+            default: break
+            }
+            var facts = proposal.input.current
+            let revision = try Int.fetchOne(db, sql: """
+                SELECT revision FROM portfolio WHERE singleton=1 AND history=?
+                  AND owner=? AND settingsRevision=? AND authorityRevision=? AND paused=?
+                """, arguments: [facts.history.uuidString, facts.owner, facts.settingsRevision,
+                                 facts.authorityRevision, facts.paused])
+            if revision != facts.revision {
+                facts = try Records(db)
+                guard facts.history == reference.history, facts.owner == OwnerID.current else {
+                    throw DuskError.wrongHistory
+                }
+                guard proposed.selection != nil || !proposed.rechecked.isEmpty else { return .stale }
+                let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision)
+                guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer)
+                else { return .stale }
+                proposal = refusal
+            }
+            if let use = proposal.use {
+                let permission = proposal.permission ?? facts.grants.first { $0.id == use.grant }
+                guard let permission, permission.id == use.grant else { return .stale }
+                if !permission.covers(permission.scope, project: permission.project, at: now(), in: facts) {
+                    guard case .select = instruction.change, !proposal.rechecked.isEmpty else { return .stale }
+                    // The new selection lost its permission. Commit just the refusal and
+                    // the observations that already apply to independently selected work.
+                    proposal = Proposal(input: proposed.input, message: "", refusal: .authority,
+                                        rechecked: proposed.rechecked)
+                } else if case .selection = permission.scope {
+                    guard let selection = proposal.selection, selection.grant == permission.id,
+                          !facts.restricted(selection.candidate, observed: selection.observation,
+                                            project: selection.project) else { throw DuskError.authority }
+                }
+            } else if let permission = proposal.permission, permission.revokedAt == nil,
+                      permission.validUntil <= now() {
+                proposal = Proposal(input: proposed.input, message: "", refusal: .authority)
+            }
+            let next = facts.revision + 1
+            let reply = proposal.receipt(next)
+            let updatedAuthority = proposal.permission != nil || proposal.use != nil || proposal.paused != nil
+            try db.execute(sql: """
+                UPDATE portfolio SET revision=?, settingsRevision=?, authorityRevision=?, paused=?
+                WHERE singleton=1
+                """, arguments: [
+                    next, facts.settingsRevision + (proposal.settings == nil ? 0 : 1),
+                    facts.authorityRevision + (updatedAuthority ? 1 : 0), proposal.paused ?? facts.paused,
+                ])
+            try Receipts.insert(db, caller: instruction.caller, normalized: instruction.normalized, reply: reply)
+            try Self.persist(proposal, revision: next, in: db)
+            try beforeCommit()
+            return .recorded(reply, try Records(db))
+        }
+    }
+
+    private static func persist(_ change: Proposal, revision: Int, in db: Database) throws {
+        if let settings = change.settings {
+            try db.execute(sql: "INSERT INTO settings VALUES (?, ?)",
+                           arguments: [change.input.current.settingsRevision + 1, try Wire.encode(settings)])
+            for project in change.projects {
+                try db.execute(sql: """
+                    INSERT INTO projects VALUES (?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET body=excluded.body
+                    """, arguments: [project.id, project.repository.id, try Wire.encode(project)])
+            }
+        }
+        for selection in change.rechecked.map(\.selection) + [change.selection].compactMap({ $0 }) {
+            let id = selection.id.uuidString
+            try db.execute(sql: """
+                INSERT INTO selections VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body
+                """, arguments: [id, selection.project, selection.target.pullID, try Wire.encode(selection)])
+            if !change.input.current.selections.contains(where: { $0.id == selection.id }) {
+                for alias in selection.target.aliases {
+                    try db.execute(sql: "INSERT INTO aliases VALUES (?, ?, ?)",
+                                   arguments: [selection.project, alias, id])
+                }
+            }
+        }
+        for task in change.rechecked.compactMap(\.task) + [change.task].compactMap({ $0 }) {
+            try db.execute(sql: """
+                INSERT INTO tasks VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body
+                """, arguments: [task.id.uuidString, task.selection.uuidString, try Wire.encode(task)])
+        }
+        for obligation in change.obligations + change.rechecked.compactMap(\.reassessment) {
+            try db.execute(sql: """
+                INSERT INTO obligations VALUES (?, ?, ?)
+                ON CONFLICT(task, kind) DO UPDATE SET body=excluded.body
+                """, arguments: [obligation.task.uuidString, obligation.kind.rawValue, try Wire.encode(obligation)])
+        }
+        if let grant = change.permission {
+            try db.execute(sql: """
+                INSERT INTO grants VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body
+                """, arguments: [grant.id.uuidString, grant.project, try Wire.encode(grant)])
+        }
+        if let use = change.use {
+            try db.execute(sql: "INSERT INTO grantUses VALUES (?, ?, ?)",
+                           arguments: [use.grant.uuidString, use.operation.uuidString, try Wire.encode(use)])
+        }
+        if let intent = change.intent {
+            try db.execute(sql: "INSERT INTO outbox VALUES (?, ?, ?, ?)",
+                           arguments: [intent.operation.uuidString, intent.scope.task.uuidString,
+                                       intent.permission.uuidString, try Wire.encode(intent)])
+        }
+        if let assessment = change.assessment {
+            try db.execute(sql: "INSERT INTO assessments VALUES (?, ?, ?)",
+                           arguments: [revision, assessment.record.task.uuidString, try Wire.encode(assessment)])
+        }
+        try db.execute(sql: "INSERT INTO evidence VALUES (?, ?)",
+                       arguments: [revision, try Wire.encode(change.evidence)])
+    }
+}
