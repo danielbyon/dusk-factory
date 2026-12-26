@@ -99,9 +99,9 @@ struct RepositoryFixture: Sendable {
         try updateIssue()
         try updateLinks()
         try write("blockers", "[[]]")
-        try write("item7", #"{"data":{"repository":{"issueOrPullRequest":{"__typename":"PullRequest","number":7}}}}"#)
+        try write("item7", #"{"data":{"repository":{"issueOrPullRequest":{"__typename":"PullRequest","id":"PR7","number":7}}}}"#)
         try write("item17", """
-            {"data":{"repository":{"issueOrPullRequest":{"__typename":"Issue","number":17,
+            {"data":{"repository":{"issueOrPullRequest":{"__typename":"Issue","id":"I17","number":17,
             "closedByPullRequestsReferences":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[
             {"id":"PR7","number":7,"repository":{"nameWithOwner":"example/review"}}]}}}}}
             """)
@@ -161,7 +161,8 @@ struct RepositoryFixture: Sendable {
     }
 
     func observe(_ project: Project, candidate: Candidate? = nil) throws -> ReviewObservation {
-        try RepositoryClient.using(tools).observe(project, candidate ?? self.candidate, [project])
+        var linked: LinkedIssue?
+        return try RepositoryClient.using(tools).observe(project, candidate ?? self.candidate, [project], &linked)
     }
 
     private static let gh = #"""

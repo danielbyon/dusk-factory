@@ -268,6 +268,100 @@ import Testing
         #expect(throws: DuskError.invalidInput) { try source.observe(project, candidate: candidate) }
     }
 
+    @Test func reverseLinkMustIdentifyTheSamePullRequest() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        let alias = Candidate(item: "https://github.com/example/review/issues/17", requirements: [])
+        try #require(fixture.observe(project, candidate: alias).target.pullID == "PR7")
+        let original = try fixture.read("item17")
+        let different = original.replacingOccurrences(of: "PR7", with: "PR-other")
+        try #require(original != different)
+        try fixture.write("item17", different)
+        #expect(throws: DuskError.identity) { try fixture.observe(project, candidate: alias) }
+        try fixture.write("item17", original.replacingOccurrences(of: "I17", with: "I-other"))
+        #expect(throws: DuskError.identity) { try fixture.observe(project, candidate: alias) }
+        try fixture.write("item7", fixture.read("item7").replacingOccurrences(of: "PR7", with: "PR-other"))
+        #expect(throws: DuskError.identity) { try fixture.observe(project, candidate: AdmissionFixture.item) }
+    }
+
+    @Test func nativeBlockerMustMatchTheIssueBehindTheProof() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        try fixture.updateIssue(number: 22, state: "closed")
+        try fixture.updatePull(merged: true, state: "closed", number: 8)
+        try fixture.updateLinks(number: 8)
+        let issue = try fixture.read("issue22")
+        let different = issue.replacingOccurrences(of: "I22", with: "I-other")
+        try #require(issue != different)
+        var explicit = fixture.candidate
+        explicit.requirements = [Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                                             delivery: "example/review#8", head: fixture.head)]
+        try fixture.write("blockers", "[[\(issue)]]")
+        try #require(fixture.observe(project, candidate: explicit).ready)
+        let pull = try fixture.read("pull8")
+        let wrongBase = pull.replacingOccurrences(of: #""ref":"main""#, with: #""ref":"other""#)
+        try #require(pull != wrongBase)
+        try fixture.write("pull8", wrongBase)
+        #expect(try !fixture.observe(project, candidate: explicit).ready)
+        try fixture.write("pull8", pull)
+        let original = try fixture.read("links8")
+        let missing = original.replacingOccurrences(of: "PR8", with: "PR-other")
+        try #require(original != missing)
+        try fixture.write("links8", missing)
+        #expect(throws: DuskError.observation) { try fixture.observe(project, candidate: explicit) }
+        try fixture.write("links8", original)
+        for listing in ["[[\(different)]]", "[[\(issue)],[\(different)]]"] {
+            try fixture.write("blockers", listing)
+            #expect(throws: DuskError.identity) { try fixture.observe(project) }
+            #expect(throws: DuskError.identity) { try fixture.observe(project, candidate: explicit) }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func interruptedListingBindsAnExistingRequirement(_ delayed: Bool) throws {
+        let source = try RepositoryFixture()
+        var fixture = try AdmissionFixture()
+        fixture.repository = try .using(source.tools)
+        let registration = Registration(history: fixture.fixture.reference.history, revision: 0,
+                                        path: source.settingsFile.path, settings: source.settings)
+        try #require(fixture.submit(.register(registration)).kind == .committed)
+        // The explicit dependency has no verified project mapping. Only the listing
+        // identifies its issue, even if another repository uses the same number.
+        let key = "example/dependency#22"
+        var candidate = source.candidate
+        candidate.requirements = [Requirement(issue: key, outcome: .mergedDelivery)]
+        try fixture.select(candidate)
+        let initial = try fixture.selection
+        try #require(initial.observation.prerequisites.first?.issueID == nil && !initial.ready)
+        try source.updateIssue(number: 22)
+        let local = try source.read("issue22")
+        let linked = local.replacingOccurrences(of: "example/review", with: "example/dependency")
+            .replacingOccurrences(of: "I22", with: "I-dependency")
+        try source.write("blockers", "[[\(linked),\(local)]]")
+        try source.write("issue22", "")
+        let request = Change.refresh(Refresh(selection: initial.id))
+        let read = try fixture.prepare(request).decide()
+        try #require(read.input.findings.gap == .observation)
+        try #require(read.input.findings.interruptedIssues[initial.id]?.blockers[key] == "I-dependency")
+        if delayed { _ = try fixture.delegate([source.candidate]) }
+        guard case .recorded(let receipt, _) = try fixture.environment.persist(read) else {
+            Issue.record("Lost the incomplete observation.")
+            return
+        }
+        #expect(receipt.kind == .refused)
+        try source.write("issue22", local)
+        try source.write("blockers", "[[]]")
+        try fixture.refresh()
+        let retained = try fixture.selection
+        #expect(!retained.ready && retained.observation.prerequisites.count == 2)
+        #expect(retained.observation.prerequisites.first { $0.requirement == key }?.issueID == "I-dependency")
+        let replaced = linked.replacingOccurrences(of: "I-dependency", with: "I-different")
+        try source.write("blockers", "[[\(replaced)]]")
+        #expect(try fixture.submit(request).message == DuskError.identity.rawValue)
+        #expect(try fixture.selection.observation == retained.observation)
+        #expect(try fixture.records.uses.isEmpty)
+    }
+
     @Test func nativePrerequisiteRequiresDeliveryAndEvidence() throws {
         let fixture = try RepositoryFixture()
         let project = try fixture.register()

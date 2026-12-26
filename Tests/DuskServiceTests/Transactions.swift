@@ -168,7 +168,7 @@ import Testing
         restarted.time = 800
         restarted.repository = RepositoryClient(
             register: { _, _ in throw DuskError.observation },
-            observe: { _, _, _ in
+            observe: { _, _, _, _ in
                 Issue.record("An identical replay must not consult GitHub")
                 throw DuskError.observation
             })

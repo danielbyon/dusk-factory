@@ -66,7 +66,7 @@ import Testing
         try fixture.admit()
         let initial = try fixture.records
         fixture.repository = RepositoryClient(
-            register: { _, _ in throw DuskError.invalidInput }, observe: { _, _, _ in throw DuskError.observation })
+            register: { _, _ in throw DuskError.invalidInput }, observe: { _, _, _, _ in throw DuskError.observation })
         let input = Registration(history: initial.history, revision: initial.settingsRevision,
                                  path: "/unavailable", settings: AdmissionFixture.settings)
         #expect(try fixture.submit(.register(input)).kind == .refused)

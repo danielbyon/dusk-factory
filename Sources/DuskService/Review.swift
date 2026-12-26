@@ -132,13 +132,29 @@ struct Check: Codable, Equatable, Sendable {
     let evidence: String
     let next: String
     var outcome: Requirement.Outcome?
+    var issueID: String?
+    var delivery: Delivery?
+
+    static func pendingDelivery(_ key: String, issueID: String?, reason: String) -> Self {
+        Check(requirement: key, result: "Linked merged delivery", verified: false, evidence: reason,
+              next: "Refresh with the linked merged PR and its verified head.",
+              outcome: .mergedDelivery, issueID: issueID)
+    }
+
+    /// Keep the verified reference separate from the accepted selection. Later reads
+    /// must check the same PR, including when the blocker is no longer listed.
+    struct Delivery: Codable, Equatable, Sendable {
+        let item: String
+        let id: String
+        let head: String
+    }
 }
 
 struct ReviewObservation: Codable, Equatable, Sendable {
     let target: Target
     let created: String
-    let issue: IssueDigest?
-    let prerequisites: [Check]
+    var issue: IssueDigest?
+    var prerequisites: [Check]
 
     var ready: Bool { prerequisites.allSatisfy(\.verified) }
 }

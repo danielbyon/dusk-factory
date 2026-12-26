@@ -6,13 +6,35 @@ import Foundation
 /// safe to retain as evidence, never raw issue responses or diagnostic output from tools.
 struct RepositoryClient: Sendable {
     let register: @Sendable (Registration, [Checkout]) throws -> [Project]
-    let observe: @Sendable (Project, Candidate, [Project]) throws -> ReviewObservation
+    let observe: @Sendable (Project, Candidate, [Project], inout LinkedIssue?) throws -> ReviewObservation
+}
+
+/// A linked issue can be authenticated before the rest of the review is observable.
+struct LinkedIssue: Codable, Sendable {
+    let repository: Int64
+    let pullID: String
+    let number: Int
+    let issue: IssueDigest
+    var blockers: [String: String] = [:]
+
+    func matches(_ selection: Selection) -> Bool {
+        let target = selection.target
+        return repository == target.repository && pullID == target.pullID && number == target.number
+            && issue.id == target.issueID && issue.number == selection.observation.issue?.number
+    }
 }
 
 struct Observed: Sendable {
     let candidate: Candidate
     let value: ReviewObservation
-    var selection: UUID?
+    let selection: UUID?
+    let nativeBlockers: [String: String]
+
+    var linkedIssue: LinkedIssue? {
+        guard let issue = value.issue else { return nil }
+        return LinkedIssue(repository: value.target.repository, pullID: value.target.pullID,
+                           number: value.target.number, issue: issue, blockers: nativeBlockers)
+    }
 }
 
 struct Findings: Sendable {
@@ -22,6 +44,7 @@ struct Findings: Sendable {
     var rejection: DuskError?
     var failedCandidate: Candidate?
     var gaps: [UUID: DuskError] = [:]
+    var interruptedIssues: [UUID: LinkedIssue] = [:]
     var assessment: AttributedAssessment?
 }
 
@@ -40,6 +63,28 @@ extension RepositoryClient {
     ) -> Findings {
         var result = Findings()
         var observing = false
+
+        func fetch(
+            _ project: Project, inspecting input: Candidate, for candidate: Candidate, selection: UUID? = nil
+        ) throws -> Observed {
+            var linked: LinkedIssue?
+            do {
+                let value = try observe(project, input, facts.projects, &linked)
+                return Observed(candidate: candidate, value: value, selection: selection,
+                                nativeBlockers: linked?.blockers ?? [:])
+            } catch {
+                if let linked, let known = facts.selections.first(where: linked.matches) {
+                    result.interruptedIssues[known.id] = linked
+                }
+                throw error
+            }
+        }
+
+        func read(_ selection: Selection) throws -> Observed {
+            try fetch(facts.project(selection.project), inspecting: selection.candidateForObservation(),
+                      for: selection.candidate, selection: selection.id)
+        }
+
         do {
             try facts.validate(instruction.change)
             var pending: Selection?
@@ -72,18 +117,17 @@ extension RepositoryClient {
                     }) {
                         input.requirements = try known.candidateForObservation().requirements
                     }
-                    let observed = try observe(project, input, facts.projects)
-                    result.observed.append(Observed(candidate: candidate, value: observed))
+                    let observed = try fetch(project, inspecting: input, for: candidate)
+                    result.observed.append(observed)
                     result.failedCandidate = nil
                 }
             case .refresh(let refresh):
                 var selection = try facts.selection(refresh.selection)
                 if let additional = refresh.requirements {
-                    guard refresh.revision == selection.revision,
-                          !facts.tasks.contains(where: { $0.selection == selection.id }),
-                          !additional.isEmpty else { throw DuskError.stale }
+                    guard refresh.revision == selection.revision, !additional.isEmpty else { throw DuskError.stale }
                     let repository = try facts.project(selection.project).repository.name
-                    try selection.replacePendingProofs(additional, repository: repository)
+                    let accepted = facts.tasks.first { $0.selection == selection.id }?.prerequisites ?? []
+                    try selection.replacePendingProofs(additional, repository: repository, accepted: accepted)
                 }
                 pending = selection
             case .authorizeAdmission(let permit):
@@ -103,7 +147,8 @@ extension RepositoryClient {
                 // or an explicit hold. A failed read must not release an old intent.
                 for choice in facts.selections {
                     do {
-                        result.observed.append(try read(choice, in: facts))
+                        let observed = try read(choice)
+                        result.observed.append(observed)
                     } catch {
                         result.gaps[choice.id] = error as? DuskError ?? .observation
                     }
@@ -113,7 +158,8 @@ extension RepositoryClient {
             }
             if let selection = pending {
                 observing = true
-                result.observed.append(try read(selection, in: facts))
+                let observed = try read(selection)
+                result.observed.append(observed)
             }
         } catch {
             // An invalid instruction or an unattributable relay says nothing about GitHub.
@@ -122,12 +168,6 @@ extension RepositoryClient {
             else { result.rejection = error as? DuskError ?? .invalidInput }
         }
         return result
-    }
-
-    private func read(_ selection: Selection, in facts: Records) throws -> Observed {
-        let project = try facts.project(selection.project)
-        let value = try observe(project, selection.candidateForObservation(), facts.projects)
-        return Observed(candidate: selection.candidate, value: value, selection: selection.id)
     }
 }
 
@@ -182,24 +222,28 @@ private extension Selection {
     func candidateForObservation() throws -> Candidate {
         var input = candidate
         var known = try Set(input.requirements.map { try GitHubItem($0.issue).key })
-        for check in observation.prerequisites where check.outcome == .mergedDelivery && !check.verified {
+        for check in observation.prerequisites where check.outcome == .mergedDelivery {
             if known.insert(check.requirement).inserted {
-                input.requirements.append(Requirement(issue: check.requirement, outcome: .mergedDelivery))
+                input.requirements.append(Requirement(issue: check.requirement, outcome: .mergedDelivery,
+                                                      delivery: check.delivery?.item, head: check.delivery?.head))
             }
         }
         return input
     }
 
-    mutating func replacePendingProofs(_ proofs: [Requirement], repository: String) throws {
+    mutating func replacePendingProofs(_ proofs: [Requirement], repository: String, accepted: [Check]) throws {
         var supplied = candidate
         supplied.requirements = proofs
         try GitHubItem.validate(supplied, repository: repository)
         for proof in proofs {
             let key = try GitHubItem(proof.issue).key
             guard proof.outcome == .mergedDelivery, let delivery = proof.delivery, let head = proof.head,
-                  observation.prerequisites.contains(where: {
-                    $0.requirement == key && $0.outcome == .mergedDelivery && !$0.verified
-                  }) else { throw DuskError.stale }
+                  !accepted.contains(where: { $0.requirement == key }),
+                  let pending = observation.prerequisites.first(where: { $0.requirement == key }),
+                  pending.outcome == .mergedDelivery, !pending.verified else { throw DuskError.stale }
+            if let prior = pending.delivery {
+                guard try GitHubItem(delivery).key == prior.item, head == prior.head else { throw DuskError.stale }
+            }
             if let index = try candidate.requirements.firstIndex(where: { try GitHubItem($0.issue).key == key }) {
                 let prior = candidate.requirements[index]
                 guard prior.outcome == proof.outcome, prior.result == nil else { throw DuskError.stale }

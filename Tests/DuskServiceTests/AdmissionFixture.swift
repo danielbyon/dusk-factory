@@ -43,7 +43,7 @@ struct AdmissionFixture: Sendable {
         title: String = "Review", body: String? = "Terms", verified: Bool = true,
         state: Target.State = .open, project: Project = project
     ) -> RepositoryClient {
-        RepositoryClient(register: { _, _ in [project] }, observe: { mapped, candidate, _ in
+        RepositoryClient(register: { _, _ in [project] }, observe: { mapped, candidate, _, _ in
             let number = try GitHubItem(candidate.pullRequest ?? candidate.item).number
             let issue = IssueDigest(
                 id: "issue-\(number + 10)", number: number + 10,
@@ -117,7 +117,8 @@ struct AdmissionFixture: Sendable {
     func allowAdmission() throws -> Admission {
         let choice = try selection
         let scope = AdmissionScope(
-            selection: choice.id, revision: choice.revision, head: Self.head, agreement: Self.agreement)
+            selection: choice.id, revision: choice.revision, head: choice.target.head.commit,
+            agreement: Self.agreement)
         let grant = try Permission(expected: expected, scope: scope, validUntil: 500, useLimit: 1)
         let id = UUID()
         #expect(try submit(.authorizeAdmission(grant), newID: id).kind == .committed)
@@ -134,7 +135,7 @@ struct AdmissionFixture: Sendable {
     func assignment(recipient: RoleBinding = owner, evidence: [String] = agreement.evidence) throws -> Change {
         let value = try task
         let scope = AssignmentScope(
-            task: value.id, revision: value.revision, head: Self.head, recipient: recipient,
+            task: value.id, revision: value.revision, head: value.target.head.commit, recipient: recipient,
             responsibility: .readOnlyReview, evidence: evidence)
         return try .authorizeAssignment(Permission(expected: expected, scope: scope, validUntil: 500, useLimit: 1))
     }

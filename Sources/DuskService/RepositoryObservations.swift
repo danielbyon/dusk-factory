@@ -70,12 +70,12 @@ extension RepositoryClient {
     static func using(_ tools: ObservationTools) -> RepositoryClient {
         RepositoryClient(
             register: { try GitHub(tools: tools).register($0, prior: $1) },
-            observe: { try GitHub(tools: tools).observe($0, candidate: $1, projects: $2) })
+            observe: { try GitHub(tools: tools).observe($0, candidate: $1, projects: $2, linkedIssue: &$3) })
     }
 
     static let live = RepositoryClient(
         register: { try GitHub(tools: ObservationTools()).register($0, prior: $1) },
-        observe: { try GitHub(tools: ObservationTools()).observe($0, candidate: $1, projects: $2) })
+        observe: { try GitHub(tools: ObservationTools()).observe($0, candidate: $1, projects: $2, linkedIssue: &$3) })
 }
 
 // GitHub response types stay private. In particular, no Codable evidence model can retain the
@@ -208,10 +208,17 @@ private struct GitHub {
         }
     }
 
+    struct Resolved {
+        let number: Int
+        var pullID: String?
+        var issue: Int?
+        var issueID: String?
+    }
+
     /// Resolve a bare repository number without interpreting a failed PR lookup as an issue.
     /// A unique reverse link is only a candidate until the PR independently points back.
-    func resolve(_ item: GitHubItem) throws -> (number: Int, issue: Int?) {
-        if item.kind == .pull { return (item.number, nil) }
+    func resolve(_ item: GitHubItem) throws -> Resolved {
+        if item.kind == .pull { return Resolved(number: item.number) }
         struct Result: Decodable {
             struct Response: Decodable {
                 struct Repo: Decodable { let issueOrPullRequest: Item }
@@ -219,6 +226,7 @@ private struct GitHub {
             }
             struct Item: Decodable {
                 let __typename: String
+                let id: String
                 let number: Int
                 let closedByPullRequestsReferences: LinkResult.LinkSource.Connection?
             }
@@ -230,9 +238,9 @@ private struct GitHub {
               repository(owner:$owner,name:$name) {
                 issueOrPullRequest(number:$number) {
                   __typename
-                  ... on PullRequest { number }
+                  ... on PullRequest { id number }
                   ... on Issue {
-                    number
+                    id number
                     closedByPullRequestsReferences(first:100,includeClosedPrs:true) {
                       totalCount pageInfo { hasNextPage } nodes { id number repository { nameWithOwner } }
                     }
@@ -244,12 +252,16 @@ private struct GitHub {
         let response: Result = try graph(document, repository: item.repository, number: item.number)
         let object = response.data.repository.issueOrPullRequest
         guard response.errors == nil, object.number == item.number else { throw DuskError.observation }
-        if object.__typename == "PullRequest", item.kind != .issues { return (item.number, nil) }
+        guard object.id.isMeaningful else { throw DuskError.identity }
+        if object.__typename == "PullRequest", item.kind != .issues {
+            return Resolved(number: item.number, pullID: object.id)
+        }
         guard object.__typename == "Issue", let links = object.closedByPullRequestsReferences,
               !links.pageInfo.hasNextPage, links.totalCount == 1, links.nodes.count == 1,
-              let linked = links.nodes.first, linked.repository.nameWithOwner == item.repository, linked.number > 0
+              let linked = links.nodes.first, linked.id.isMeaningful,
+              linked.repository.nameWithOwner == item.repository, linked.number > 0
         else { throw DuskError.identity }
-        return (linked.number, item.number)
+        return Resolved(number: linked.number, pullID: linked.id, issue: item.number, issueID: object.id)
     }
 
     func graph<T: Decodable>(_ queryText: String, repository: String, number: Int) throws -> T {
@@ -261,20 +273,23 @@ private struct GitHub {
         ])
     }
 
-    func observe(_ project: Project, candidate: Candidate, projects: [Project]) throws -> ReviewObservation {
+    func observe(
+        _ project: Project, candidate: Candidate, projects: [Project], linkedIssue: inout LinkedIssue?
+    ) throws -> ReviewObservation {
         let repo = project.repository
         try GitHubItem.validate(candidate, repository: repo.name)
         guard try verify(repo.name, account: project.account) == repo else { throw DuskError.identity }
         try verifyBranch(project.primaryBranch, repository: repo)
         let item = try GitHubItem(candidate.item, repository: repo.name)
-        let selected: (number: Int, issue: Int?)
+        let selected: Resolved
         if let explicit = candidate.pullRequest {
-            selected = try (GitHubItem(explicit, repository: repo.name).number, item.number)
+            selected = try Resolved(number: GitHubItem(explicit, repository: repo.name).number, issue: item.number)
         } else {
             selected = try resolve(item)
         }
         let pull: Pull = try query(["repos/\(repo.name)/pulls/\(selected.number)"])
-        guard pull.number == selected.number, pull.base.repo.id == repo.id,
+        guard pull.number == selected.number, pull.node_id.isMeaningful,
+              selected.pullID == nil || selected.pullID == pull.node_id, pull.base.repo.id == repo.id,
               pull.base.repo.full_name == repo.name,
               ISO8601DateFormatter().date(from: pull.created_at) != nil else { throw DuskError.identity }
         if pull.head.repo.full_name == repo.name {
@@ -306,14 +321,20 @@ private struct GitHub {
         }
         var digest: IssueDigest?
         var requirements = candidate.requirements
+        var blockers: [String: String] = [:]
         if let linked {
-            guard linked.repository.nameWithOwner == repo.name, linked.number > 0 else { throw DuskError.identity }
+            guard linked.repository.nameWithOwner == repo.name, linked.number > 0, linked.id.isMeaningful,
+                  selected.issueID == nil || selected.issueID == linked.id else { throw DuskError.identity }
             let path = "repos/\(repo.name)/issues/\(linked.number)"
             let issue: Issue = try query([path])
             guard issue.fingerprint.id == linked.id, issue.fingerprint.number == linked.number,
                   issue.repositoryURL == "https://api.github.com/repos/" + repo.name,
                   issue.state == "open" || (pull.merged && issue.state == "closed") else { throw DuskError.identity }
             digest = issue.fingerprint
+            // A later read can fail independently. This identifies only the issue and
+            // the verified link, never a new target, prerequisite or permission.
+            linkedIssue = LinkedIssue(repository: repo.id, pullID: pull.node_id, number: pull.number,
+                                      issue: issue.fingerprint)
             let pages: [[Issue]] = try query(["--paginate", "--slurp", path + "/dependencies/blocked_by?per_page=100"])
             guard !pages.isEmpty else { throw DuskError.observation }
             var known = try Set(requirements.map { try GitHubItem($0.issue).key })
@@ -321,13 +342,23 @@ private struct GitHub {
                 let prefix = "https://api.github.com/repos/"
                 guard blocker.repositoryURL.hasPrefix(prefix) else { throw DuskError.identity }
                 let key = "\(blocker.repositoryURL.dropFirst(prefix.count))#\(blocker.fingerprint.number)"
+                let id = blocker.fingerprint.id
+                guard id.isMeaningful, (try? GitHubItem(key).key) == key,
+                      blockers[key] == nil || blockers[key] == id,
+                      !blockers.contains(where: { $0.key != key && $0.value == id }) else { throw DuskError.identity }
+                blockers[key] = id
                 if known.insert(key).inserted {
                     guard requirements.count < Requirement.limit else { throw DuskError.observation }
                     requirements.append(Requirement(issue: key, outcome: .mergedDelivery))
                 }
             }
+            // Publish only a complete, consistent listing. A missing issue detail
+            // cannot prove delivery or make a known blocker disappear.
+            linkedIssue?.blockers = blockers
         }
-        let checks = try requirements.map { try check($0, projects: projects, account: project.account) }
+        let checks = try requirements.map {
+            try check($0, projects: projects, account: project.account, blockers: blockers)
+        }
         let base = try side(pull.base)
         let head = try side(pull.head)
         let checkout = try tools.checkout(root: project.checkout.root, repository: repo.name)
@@ -363,33 +394,36 @@ private struct GitHub {
         let response: LinkResult = try graph(document, repository: pull.base.repo.full_name, number: pull.number)
         let source = response.data.repository.pullRequest
         let links = source.closingIssuesReferences
-        guard response.errors == nil, source.id == pull.node_id, source.number == pull.number,
+        guard response.errors == nil, pull.node_id.isMeaningful, source.id == pull.node_id, source.number == pull.number,
               source.baseRefOid == pull.base.sha, source.headRefOid == pull.head.sha,
               !links.pageInfo.hasNextPage, links.totalCount == links.nodes.count
         else { throw DuskError.observation }
         return links.nodes
     }
 
-    func check(_ required: Requirement, projects: [Project], account: String) throws -> Check {
+    func check(
+        _ required: Requirement, projects: [Project], account: String, blockers: [String: String]
+    ) throws -> Check {
         let item = try GitHubItem(required.issue)
+        var issueID = blockers[item.key]
         guard required.outcome == .mergedDelivery, required.result == nil else {
             guard let result = required.result else { throw DuskError.invalidInput }
             return Check(requirement: item.key, result: result, verified: false,
                          evidence: "Independent result unverified. A merge cannot establish this result.",
-                         next: "Keep this selection pending until independent evidence can be verified.")
+                         next: "Keep this selection pending until independent evidence can be verified.", issueID: issueID)
         }
-        let result = "Linked merged delivery"
         func pending(_ reason: String) -> Check {
-            Check(requirement: item.key, result: result, verified: false, evidence: reason,
-                  next: "Refresh with the linked merged PR and its verified head.", outcome: .mergedDelivery)
+            .pendingDelivery(item.key, issueID: issueID, reason: reason)
         }
         guard let project = projects.first(where: { $0.repository.name == item.repository }),
               project.account == account else { return pending("Missing verified project mapping.") }
         guard try verify(item.repository, account: account) == project.repository else { throw DuskError.identity }
         let path = "repos/\(item.repository)"
         let issue: Issue = try query(["\(path)/issues/\(item.number)"])
-        guard issue.repositoryURL == "https://api.github.com/" + path, issue.fingerprint.number == item.number
+        guard issue.repositoryURL == "https://api.github.com/" + path, issue.fingerprint.number == item.number,
+              issue.fingerprint.id.isMeaningful, issueID == nil || issueID == issue.fingerprint.id
         else { throw DuskError.identity }
+        issueID = issue.fingerprint.id
         guard issue.state == "closed" else { return pending("Blocking issue is open.") }
         guard let delivery = required.delivery, let expected = required.head else {
             return pending("Closure alone does not verify delivery.")
@@ -399,13 +433,16 @@ private struct GitHub {
         guard pull.number == link.number, pull.base.repo.id == project.repository.id,
               pull.base.repo.full_name == item.repository, pull.base.ref == project.primaryBranch,
               pull.state == "closed", pull.merged, let merge = pull.merge_commit_sha, merge.isObjectID,
-              pull.head.sha == expected,
-              try linkedIssues(pull).contains(where: {
-                  $0.id == issue.fingerprint.id && $0.number == item.number && $0.repository.nameWithOwner == item.repository
-              })
+              pull.head.sha == expected else { return pending("The expected linked delivery is unverified.") }
+        let matches = try linkedIssues(pull).filter {
+            $0.id == issueID || ($0.number == item.number && $0.repository.nameWithOwner == item.repository)
+        }
+        guard matches.count == 1, let closed = matches.first, closed.id == issueID,
+              closed.number == item.number, closed.repository.nameWithOwner == item.repository
         else { return pending("The expected linked delivery is unverified.") }
-        return Check(requirement: item.key, result: result, verified: true,
+        return Check(requirement: item.key, result: "Linked merged delivery", verified: true,
                      evidence: "\(link.key) at \(expected) merged as \(merge)", next: "Recheck on refresh.",
-                     outcome: .mergedDelivery)
+                     outcome: .mergedDelivery, issueID: issueID,
+                     delivery: .init(item: link.key, id: pull.node_id, head: expected))
     }
 }

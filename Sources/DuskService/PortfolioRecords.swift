@@ -77,6 +77,7 @@ struct Evidence: Codable, Sendable {
     let observedAt: Int64
     let sourceRevision: Int
     let observations: [ReviewObservation]
+    var interruptedIssues: [UUID: LinkedIssue]?
     let gap: DuskError?
     let rechecked: [UUID]
     let holds: [String: DuskError]
@@ -110,7 +111,9 @@ struct Proposal: Sendable {
     var evidence: Evidence {
         Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
-            observations: input.findings.observed.map(\.value), gap: selection?.gap ?? input.findings.gap,
+            observations: input.findings.observed.map(\.value),
+            interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
+            gap: selection?.gap ?? input.findings.gap,
             rechecked: rechecked.map(\.selection.id),
             holds: rechecked.reduce(into: [:]) { holds, change in
                 holds[change.selection.id.uuidString] = change.selection.gap
@@ -173,14 +176,20 @@ extension Portfolio {
                     newID: proposed.input.newID, operation: proposed.input.operation).decide()
             default: break
             }
-            let facts = proposal.input.current
-            guard facts.history == reference.history, facts.owner == OwnerID.current,
-                  let revision = try Int.fetchOne(db, sql: """
-                      SELECT revision FROM portfolio WHERE singleton=1 AND history=?
-                        AND owner=? AND settingsRevision=? AND authorityRevision=? AND paused=?
-                      """, arguments: [facts.history.uuidString, facts.owner, facts.settingsRevision,
-                                       facts.authorityRevision, facts.paused]),
-                  revision == facts.revision else { return .stale }
+            var facts = proposal.input.current
+            let revision = try Int.fetchOne(db, sql: """
+                SELECT revision FROM portfolio WHERE singleton=1 AND history=?
+                  AND owner=? AND settingsRevision=? AND authorityRevision=? AND paused=?
+                """, arguments: [facts.history.uuidString, facts.owner, facts.settingsRevision,
+                                 facts.authorityRevision, facts.paused])
+            if revision != facts.revision {
+                facts = try Records(db)
+                guard facts.history == reference.history, facts.owner == OwnerID.current else {
+                    throw DuskError.wrongHistory
+                }
+                guard let refusal = proposed.refusingStaleDecision(in: facts) else { return .stale }
+                proposal = refusal
+            }
             if let use = proposal.use {
                 let permission = proposal.permission ?? facts.grants.first { $0.id == use.grant }
                 guard let permission, permission.id == use.grant else { return .stale }
@@ -199,7 +208,7 @@ extension Portfolio {
                       permission.validUntil <= now() {
                 proposal = Proposal(input: proposed.input, message: "", refusal: .authority)
             }
-            let next = revision + 1
+            let next = facts.revision + 1
             let reply = proposal.receipt(next)
             let updatedAuthority = proposal.permission != nil || proposal.use != nil || proposal.paused != nil
             try db.execute(sql: """

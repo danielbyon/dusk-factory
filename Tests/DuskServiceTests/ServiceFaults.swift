@@ -240,6 +240,18 @@ import Testing
         #expect(admitted.reviews.first?.obligations.count == 1)
         #expect(admitted.reviews.first?.authorized.evidence == "Missing assignment grant.")
         #expect(admitted.reviews.first?.intents.isEmpty == true)
+        let accepted = try #require(admitted.reviews.first?.task)
+        try #require(accepted.prerequisites.first?.verified == true)
+        try fixture.source.updateIssue(number: 22)
+        try fixture.change("refresh", Refresh(selection: chosen))
+        let reopened = try #require(fixture.inspect().reviews.first)
+        #expect(!reopened.selection.ready && reopened.task == accepted)
+        let replace = Refresh(selection: chosen, revision: reopened.selection.revision, requirements: [outcome])
+        #expect(try fixture.change("refresh", replace, accepted: false).message == DuskError.stale.rawValue)
+        try fixture.source.updateIssue(number: 22, state: "closed")
+        try fixture.change("refresh", Refresh(selection: chosen))
+        let restored = try #require(fixture.inspect().reviews.first)
+        #expect(restored.selection.ready && restored.task == accepted)
         expectNoDifference(try fixture.receipt(id), saved)
         #expect(try fifth.wait(stopping: true).status == 0)
         try fixture.checkNoWorker()
@@ -333,6 +345,156 @@ import Testing
         try fixture.checkNoWorker()
     }
 
+    @Test func issueEditSurvivesAFailedBlockerReadAndReturnToOriginal() throws {
+        let fixture = try RunningFixture()
+        let source = fixture.source
+        let first = try fixture.start()
+        _ = try fixture.admit()
+        _ = try fixture.authorize(fixture.inspect())
+        let before = try fixture.inspect()
+        let original = try #require(before.reviews.first)
+        try #require(original.authorized.verified)
+        let refresh = Refresh(selection: original.selection.id)
+        let title = "EditBeforeBlockerFailure"
+        try source.updateIssue(title: title)
+        let issue = try source.read("issue17")
+        try source.write("issue17", issue.replacingOccurrences(of: "I17", with: "I-other"))
+        let conflict = try fixture.change("refresh", refresh, accepted: false)
+        #expect(conflict.message == DuskError.identity.rawValue)
+        let untrusted = try #require(fixture.inspect().reviews.first)
+        #expect(untrusted.task == original.task && untrusted.selection.observation == original.selection.observation)
+
+        try source.write("issue17", issue)
+        try source.write("blockers", "[]")
+        let gap = try fixture.change("refresh", refresh, accepted: false)
+        #expect(gap.message == DuskError.observation.rawValue)
+        let interrupted = try #require(fixture.inspect().reviews.first)
+        #expect(interrupted.selection.gap == .observation && !interrupted.authorized.verified)
+        #expect(interrupted.selection.observation.issue?.digest == IssueDigest.fingerprint(
+            title: title, body: "UniqueBodyProbe"))
+        #expect(interrupted.task.baseline?.changes == 1)
+        #expect(interrupted.selection.target == original.selection.target)
+        #expect(interrupted.selection.observation.prerequisites == original.selection.observation.prerequisites)
+        let obsolete = try Assessment(
+            task: interrupted.task.id, revision: interrupted.task.revision,
+            agreementRevision: interrupted.task.agreementRevision,
+            issue: #require(interrupted.selection.observation.issue), author: interrupted.task.agreement.responsible,
+            assessmentReference: "session-77/review/partial", assessedAt: Int64(Date().timeIntervalSince1970),
+            finding: .noImpact, rationale: "Review scope unchanged.", affected: [.review])
+        try fixture.reference.retainTurn(obsolete)
+        #expect(try first.wait(stopping: true).status == 0)
+
+        try source.updateIssue()
+        try source.write("blockers", "[[]]")
+        let second = try fixture.start()
+        let after = try fixture.inspect()
+        let current = try #require(after.reviews.first)
+        #expect(current.selection.gap == nil && current.selection.observation == original.selection.observation)
+        #expect(current.task.baseline?.changes == 2)
+        #expect(current.task.agreement == original.task.agreement)
+        #expect(current.obligations.contains { $0.kind == .reassessment && $0.disposition == .required })
+        #expect(!current.authorized.verified)
+        #expect(current.intents == original.intents && after.uses == before.uses)
+        let receipt = try fixture.send("receipt", [#require(gap.requestID).uuidString], accepted: false)
+        #expect(try JSONDecoder().decode(Reply.self, from: JSONSerialization.data(withJSONObject: receipt)) == gap)
+        let stale = try fixture.change("record-assessment", obsolete, accepted: false)
+        #expect(stale.message == DuskError.stale.rawValue)
+        #expect(try fixture.inspect().reviews.first?.assessments.isEmpty == true)
+        #expect(try second.wait(stopping: true).status == 0)
+        try fixture.checkNoWorker()
+        try checkNoIssueCopies(fixture, probes: [title, "UniqueTitleProbe", "UniqueBodyProbe"])
+    }
+
+    @Test func proveNewBlockerAfterAdmissionWithoutChangingTheAgreement() throws {
+        let fixture = try RunningFixture()
+        let source = fixture.source
+        let first = try fixture.start()
+        _ = try fixture.admit()
+        _ = try fixture.authorize(fixture.inspect())
+        let before = try fixture.inspect()
+        let original = try #require(before.reviews.first)
+        try #require(original.authorized.verified && original.task.prerequisites.isEmpty)
+        try source.updateIssue(number: 22, state: "closed")
+        let issue = try source.read("issue22")
+        try source.write("blockers", "[[\(issue)]]")
+        let id = original.selection.id
+        try fixture.change("refresh", Refresh(selection: id))
+        let held = try #require(fixture.inspect().reviews.first)
+        try #require(!held.authorized.verified && held.selection.revision > original.selection.revision)
+        #expect(held.selection.observation.prerequisites.first?.outcome == .mergedDelivery)
+        #expect(held.selection.observation.prerequisites.first?.verified == false)
+        try source.write("blockers", "[[]]")
+        #expect(try first.wait(stopping: true).status == 0)
+
+        let second = try fixture.start()
+        let retained = try #require(fixture.inspect().reviews.first)
+        #expect(retained.selection == held.selection && !retained.authorized.verified)
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try source.updateLinks(number: 8)
+        let proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                                delivery: "example/review#8", head: source.head)
+        func submit(_ evidence: Requirement, revision: Int, accept: Bool = false) throws -> Reply {
+            try fixture.change("refresh", Refresh(selection: id, revision: revision, requirements: [evidence]),
+                               accepted: accept)
+        }
+        _ = try submit(proof, revision: original.selection.revision)
+        let other = Requirement(issue: "example/review#23", outcome: .mergedDelivery,
+                                delivery: proof.delivery, head: proof.head)
+        _ = try submit(other, revision: held.selection.revision)
+        let independent = Requirement(issue: proof.issue, result: "Separate qualification")
+        _ = try submit(independent, revision: held.selection.revision)
+        #expect(try fixture.inspect().reviews.first?.selection == held.selection)
+
+        // Even after the native listing disappears, a different issue at the same
+        // repository and number cannot satisfy the outstanding obligation.
+        let links = try source.read("links8")
+        try source.write("issue22", issue.replacingOccurrences(of: "I22", with: "I-other"))
+        try source.write("links8", links.replacingOccurrences(of: "I22", with: "I-other"))
+        let mismatch = try submit(proof, revision: held.selection.revision)
+        #expect(mismatch.message == DuskError.identity.rawValue)
+        let conflicted = try #require(fixture.inspect().reviews.first)
+        #expect(!conflicted.authorized.verified && conflicted.selection.candidate == original.selection.candidate)
+        try source.write("issue22", issue)
+        try source.write("links8", links)
+        var wrong = proof
+        wrong.head = String(repeating: "a", count: source.head.count)
+        let wrongHead = try submit(wrong, revision: conflicted.selection.revision)
+        #expect(wrongHead.message == DuskError.held.rawValue)
+        let pending = try #require(fixture.inspect().reviews.first)
+        #expect(!pending.authorized.verified && pending.selection.candidate == original.selection.candidate)
+        try fixture.send("pause")
+        let supplied = try submit(proof, revision: pending.selection.revision, accept: true)
+        let resolved = try #require(fixture.inspect().reviews.first)
+        #expect(resolved.selection.ready && !resolved.authorized.verified)
+        #expect(resolved.selection.observation.prerequisites.first?.verified == true)
+        #expect(resolved.selection.candidate == original.selection.candidate)
+        try fixture.change("resume", fixture.inspect().expected)
+        #expect(try fixture.inspect().reviews.first?.authorized.verified == true)
+        #expect(try second.wait(stopping: true).status == 0)
+
+        let third = try fixture.start()
+        let after = try fixture.inspect()
+        let reopened = try #require(after.reviews.first)
+        #expect(reopened.authorized.verified && reopened.selection == resolved.selection)
+        #expect(reopened.task == original.task && reopened.intents == original.intents)
+        #expect(after.grants == before.grants && after.uses == before.uses)
+        #expect(try fixture.receipt(#require(supplied.requestID)) == supplied)
+
+        // Consistent new responses still cannot substitute a different PR object.
+        let pull = try source.read("pull8")
+        try source.write("pull8", pull.replacingOccurrences(of: "PR8", with: "PR-other"))
+        try source.write("links8", links.replacingOccurrences(of: "PR8", with: "PR-other"))
+        let replacement = try fixture.change("refresh", Refresh(selection: id), accepted: false)
+        #expect(replacement.message == DuskError.identity.rawValue)
+        #expect(try fixture.inspect().reviews.first?.authorized.verified == false)
+        try source.write("pull8", pull)
+        try source.write("links8", links)
+        try fixture.change("refresh", Refresh(selection: id))
+        #expect(try fixture.inspect().reviews.first?.authorized.verified == true)
+        #expect(try third.wait(stopping: true).status == 0)
+        try fixture.checkNoWorker()
+    }
+
     @Test func attributedIssueAssessmentAndIntentSurviveRestart() throws {
         let fixture = try RunningFixture()
         let original = try fixture.start()
@@ -397,13 +559,22 @@ import Testing
         expectNoDifference(qualified.intents, review.intents)
         #expect(try final.wait(stopping: true).status == 0)
         try fixture.checkNoWorker()
+        try checkNoIssueCopies(fixture, probes: [
+            "UniqueTitleProbe", "UniqueBodyProbe", "ChangedTitleProbe", "ChangedBodyProbe",
+        ])
+    }
+
+    private func checkNoIssueCopies(_ fixture: RunningFixture, probes: [String]) throws {
         let directory = URL(fileURLWithPath: fixture.reference.directory)
         var files = try FileManager.default.contentsOfDirectory(at: fixture.source.folder, includingPropertiesForKeys: nil)
             .filter { ["out", "err"].contains($0.pathExtension) }
-        files.append(directory.appendingPathComponent("portfolio.sqlite"))
+        let storage = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("portfolio.sqlite") }
+        try #require(storage.contains { $0.lastPathComponent == "portfolio.sqlite" })
+        files.append(contentsOf: storage)
         for file in files {
             let bytes = try Data(contentsOf: file)
-            for probe in ["UniqueTitleProbe", "UniqueBodyProbe", "ChangedTitleProbe", "ChangedBodyProbe"] {
+            for probe in probes {
                 #expect(bytes.range(of: Data(probe.utf8)) == nil)
             }
         }

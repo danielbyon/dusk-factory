@@ -95,9 +95,9 @@ INPUTS="$HOME/Private"
 "$DUSK" status "$PORTFOLIO" "$HISTORY"
 ```
 
-Use a GitHub issue or PR URL, or `owner/repository#number`. If the selected issue could refer to several PRs, add `pullRequest` to the candidate and identify the intended PR explicitly. Dusk verifies the implementation link. Only a direct Owner choice can select a merged PR for review at its verified head. The merge commit is separate evidence. A closed, unmerged PR or a later change in review state requires reconciliation.
+Use a GitHub issue or PR URL, or `owner/repository#number`. If the selected issue could refer to several PRs, add `pullRequest` to the candidate and identify the intended PR explicitly. When Dusk follows a link from an issue, it checks that the PR points back to the same issue. GitHub’s object IDs, repository names and numbers must agree. Only a direct Owner choice can select a merged PR for review at its verified head. The merge commit is separate evidence. A closed, unmerged PR or a later change in review state requires reconciliation.
 
-A pending selection appears in `payload.pending` and does not count as a managed task. Dusk retains up to 32 distinct prerequisites across GitHub blockers and explicit `requirements`. A blocker still needs proof if it disappears from the listing or you select the same PR through another link.
+A pending selection appears in `payload.pending` and does not count as a managed task. Dusk retains up to 32 distinct prerequisites across GitHub blockers and explicit `requirements`. A blocker still needs proof if it disappears from the listing or you select the same PR through another link. Dusk checks the blocker’s object ID against the issue behind the delivery.
 
 For a delivery, name the issue and set `outcome` to `mergedDelivery`. Supply `delivery` and `head` together when you know the PR and its exact head commit. Dusk checks that the issue closed and the linked PR merged into the primary branch.
 
@@ -112,7 +112,12 @@ For a delivery, name the issue and set `outcome` to `mergedDelivery`. Supply `de
 
 For independent work, use a free-form `result` instead of `outcome`. For example, `{"issue":"example/review#22","result":"Signed platform qualification report"}` stays pending. Dusk cannot verify that report from a merge. It treats older free-form results the same way.
 
-A routine `refresh` takes only `selection`. To add missing delivery evidence or correct the head of the same PR before admission, include the selection’s current `revision` and an array of `requirements` like the delivery above. You cannot substitute a different result, issue or previously named PR. Check the new revision and obtain fresh admission permission. The original selection and its grant use stay in the history.
+A routine `refresh` takes only `selection`. To supply proof, include the selection’s current `revision` and an array of `requirements` like the delivery above. Read the revision from `pending[].selection` or `reviews[].selection` in the status payload.
+
+1. **Before admission.** You can supply a missing delivery or correct the expected head of the same PR. Check the new revision and obtain fresh admission permission.
+2. **After admission.** If a new blocker appears, Dusk holds the assignment. Use `refresh` to prove that specific delivery. Dusk checks the PR, its head and its link to the blocker again on later reads. The accepted prerequisites, agreement and original assignment stay intact. A pause, revocation or pending assessment still applies.
+
+You cannot substitute another result, issue or previously named PR. A refresh spends no grant and starts no worker.
 
 ### 3.1. Permission documents
 
@@ -165,10 +170,12 @@ Set `TASK_ID` from the successful admission receipt’s `reference`. For any doc
 
 `status`, `task show`, `authority` and `receipt` read committed data without polling GitHub. Inspect the cutoff, settings, grant use, holds, obligations and next checks. `authority` accepts an optional task UUID. A recorded use remains in history after expiry or revocation. Large inspections travel in authenticated frames of at most 8 MiB. Every frame belongs to the same committed snapshot. The CLI verifies the sequence before displaying any part of it. Memory use grows with the complete view.
 
-1. `refresh` observes one selection again. Startup checks outstanding selections even if no assignment exists. Dusk also records changes seen during a duplicate or refused selection, or when another candidate wins. Each observed title or body change needs reassessment, even when a later edit restores the previous text. The accepted agreement stays intact. Dusk keeps SHA-256 fingerprints of length-delimited UTF-8 fields. A null body differs from an empty one. It keeps no comparison copies or diffs.
+1. `refresh` checks one selection. Startup checks every outstanding selection, including those awaiting assignment. Dusk records edits even when a duplicate selection is refused, another candidate wins or a later dependency read fails. Each observed title or body change needs reassessment, including a change back to the original text.
 2. `record-assessment` relays an existing Orchestrator assessment through the authenticated Owner connection. Check the original turn as described below. A material change holds the work. A current no-impact decision can restore the same unsent intent without spending the permission again.
 3. `pause` takes no input file. It suspends delegated spending and admission. An explicit selection is still possible. `revoke` takes a document containing `grant`. A pause or revocation uses the facts in the current transaction, even if unrelated decisions have committed since the request began. Neither command depends on a successful inspection.
 4. `resume` takes the current `expected` object. It rechecks each selection. If a read fails, that selection stays on hold until a fresh observation succeeds. Resuming never lifts a revocation.
+
+A failed read alone says nothing about an edit. Once Dusk verifies the linked issue, it keeps a SHA-256 fingerprint of its length-delimited UTF-8 title and body. A null body differs from an empty one. Dusk stores no comparison copies or diffs. A complete blocker listing can establish a hold even if Dusk cannot fetch the issue details. The hold stays until Dusk verifies the delivery.
 
 ### 3.3. Relay a checked assessment
 
@@ -204,7 +211,7 @@ The CLI prints each mutation’s request UUID to standard error before submissio
 
 The CLI has no database connection. A private Unix socket checks the peer’s effective user and authenticates the connection using a per-launch capability. The Owner account, service environment, tools and filesystem are trusted. A process with full access to that account can impersonate the Owner.
 
-One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first. It rechecks the relevant state and grant, then saves the facts, evidence, uses, obligations and intent together. A stale callback cannot replace newer committed state.
+One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first. It rechecks the relevant state and grant, then saves the facts, evidence, uses, obligations and intent together. If a request depends on a permission revision that changed during discovery, the writer refuses it. It preserves newly observed edits and unresolved blockers without overwriting a newer assessment or verified delivery.
 
 Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. Before writing, the service verifies the handle and file identity again, checks that the receipt sequence reaches the current revision and decodes each historical request and disposition. Incompatible history stops startup, including a paused start. There is no background scheduler or automatic worker dispatch.
 

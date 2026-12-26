@@ -31,9 +31,9 @@ extension IssueChanges {
             let updated = AdmissionFixture.stub(
                 title: scenario == "body" ? "Review" : "Changed private title",
                 body: scenario == "body" ? "Changed private body" : "Terms")
-            fixture.repository = RepositoryClient(register: updated.register, observe: { project, candidate, projects in
+            fixture.repository = RepositoryClient(register: updated.register, observe: { project, candidate, projects, linked in
                 if scenario == "unavailable", candidate == other { throw DuskError.observation }
-                return try updated.observe(project, candidate, projects)
+                return try updated.observe(project, candidate, projects, &linked)
             })
             fixture.time = 120
             receipt = try fixture.submit(command, id: request)
@@ -69,7 +69,7 @@ extension IssueChanges {
         let permission = try fixture.delegate([alias])
         let before = try fixture.records
         let command = try fixture.delegated(permission)
-        fixture.repository = RepositoryClient(register: fixture.repository.register, observe: { _, _, _ in
+        fixture.repository = RepositoryClient(register: fixture.repository.register, observe: { _, _, _, _ in
             throw DuskError.observation
         })
         let request = UUID()
@@ -110,6 +110,171 @@ extension IssueChanges {
         #expect(try !fixture.gate().verified)
     }
 
+    @Test(arguments: [false, true])
+    func interveningPermissionCannotEraseAnObservedEdit(_ revoke: Bool) throws {
+        let disk: Fixture
+        let reply: Reply
+        let saved: Records
+        let instruction: Instruction
+        do {
+            var fixture = try AdmissionFixture()
+            try fixture.admit()
+            try fixture.submit(fixture.assignment())
+            disk = fixture.fixture
+            try #require(fixture.gate().verified)
+            let alias = Candidate(item: "https://github.com/example/review/pull/7", requirements: [])
+            let other = Candidate(item: "example/review#8", requirements: [])
+            let permission = try fixture.delegate([alias, other])
+            let command = try fixture.delegated(permission)
+            fixture.time = 110
+            fixture.repository = AdmissionFixture.stub(body: "Edit observed before authorization")
+            let delayed = try fixture.prepare(command).decide()
+            instruction = delayed.input.instruction
+            try #require(delayed.use?.grant == permission)
+            let edit = try #require(delayed.rechecked.first?.selection.observation.issue)
+            try #require(fixture.selection.observation.issue != edit)
+
+            // Interleave a second write after discovery but before the first writer commits.
+            let unrelated = try fixture.delegate([Candidate(item: "example/review#9", requirements: [])])
+            if revoke { try fixture.submit(.revoke(Revocation(grant: permission))) }
+            let current = try fixture.records
+            try #require(current.authorityRevision > delayed.input.current.authorityRevision)
+            switch try fixture.environment.persist(delayed) {
+            case .recorded(let receipt, _):
+                reply = receipt
+            case .stale:
+                // The engine retries the original instruction with its old preconditions.
+                reply = try fixture.submit(command, id: instruction.request)
+            }
+            saved = try fixture.records
+            #expect(reply.kind == .refused && reply.message == DuskError.stale.rawValue)
+            #expect(reply.revision == current.revision + 1)
+            #expect(saved.authorityRevision == current.authorityRevision)
+            #expect(saved.grants == current.grants && saved.grants.contains { $0.id == unrelated })
+            #expect(saved.selections.count == 1 && saved.selections.first?.observation.issue == edit)
+            #expect(saved.uses == current.uses && saved.intents == current.intents)
+            #expect(saved.tasks.first?.baseline?.changes == 1)
+            #expect(saved.tasks.first?.baseline?.lastChangeAt == 110)
+            #expect(saved.obligations.contains { $0.kind == .reassessment && $0.disposition == .required })
+            #expect(try !fixture.gate().verified)
+            guard case .recorded(let replay, _) = try fixture.environment.persist(delayed) else {
+                Issue.record("The original stale refusal was lost.")
+                return
+            }
+            #expect(replay == reply)
+        }
+        let reopened = try AdmissionFixture(disk)
+        #expect(try reopened.portfolio.lookup(instruction) == reply)
+        #expect(try reopened.records == saved)
+        #expect(try !reopened.gate().verified)
+    }
+
+    @Test(arguments: ["complete", "missing detail", "conflicting alias", "newer proof"])
+    func interveningPermissionCannotLoseAnObservedBlocker(_ scenario: String) throws {
+        let source = try RepositoryFixture()
+        let original: Records
+        let disk: Fixture
+        let instruction: Instruction
+        let refusal: Reply
+        let proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                                delivery: "example/review#8", head: source.head)
+        do {
+            var fixture = try AdmissionFixture()
+            disk = fixture.fixture
+            fixture.repository = try .using(source.tools)
+            let registration = Registration(history: disk.reference.history, revision: 0,
+                                            path: source.settingsFile.path, settings: source.settings)
+            try #require(fixture.submit(.register(registration)).kind == .committed)
+            try fixture.select(source.candidate)
+            try #require(fixture.submit(.admit(fixture.allowAdmission())).kind == .committed)
+            try #require(fixture.submit(fixture.assignment()).kind == .committed)
+            try #require(fixture.gate().verified)
+            original = try fixture.records
+            let unrelated = Requirement(issue: "example/review#23", result: "Independent evidence")
+            let alias = Candidate(item: "https://github.com/example/review/issues/17",
+                                  requirements: scenario == "conflicting alias" ? [unrelated] : [])
+            let command = try fixture.delegated(fixture.delegate([alias]))
+            try source.updateIssue(number: 22, state: "closed")
+            let listed = try source.read("issue22")
+            try source.write("blockers", "[[\(listed)]]")
+            if scenario == "missing detail" { try source.write("issue22", "") }
+            let delayed = try fixture.prepare(command).decide()
+            instruction = delayed.input.instruction
+            if scenario == "missing detail" {
+                try #require(source.read("reads").hasSuffix("issue22\n"))
+                try #require(delayed.input.findings.gap == .observation)
+                try source.write("issue22", listed)
+            } else {
+                let observed = try #require(delayed.input.findings.observed.first?.value)
+                try #require(!observed.ready && observed.prerequisites.contains { $0.requirement == proof.issue })
+            }
+            try source.updatePull(merged: true, state: "closed", number: 8)
+            try source.updateLinks(number: 8)
+            if scenario == "newer proof" {
+                try fixture.refresh()
+                let pending = try fixture.selection
+                let correction = Refresh(selection: pending.id, revision: pending.revision, requirements: [proof])
+                try #require(fixture.submit(.refresh(correction)).kind == .committed)
+                try #require(fixture.gate().verified)
+            }
+            _ = try fixture.delegate([Candidate(item: "example/review#9", requirements: [])])
+            let current = try fixture.records
+            switch try fixture.environment.persist(delayed) {
+            case .recorded(let receipt, _): refusal = receipt
+            case .stale: refusal = try fixture.submit(command, id: instruction.request)
+            }
+            #expect(refusal.kind == .refused && refusal.message == DuskError.stale.rawValue)
+            let after = try fixture.records
+            #expect(after.uses == original.uses && after.intents == original.intents)
+            #expect(after.authorityRevision == current.authorityRevision && after.grants == current.grants)
+            #expect(after.tasks == original.tasks && after.obligations == original.obligations)
+            #expect(try fixture.gate().verified == (scenario == "newer proof"))
+            let retained = try #require(after.selections.first)
+            #expect(retained.observation.prerequisites.map(\.issueID) == ["I22"])
+            #expect(retained.candidate == original.selections.first?.candidate)
+            if scenario == "newer proof" { #expect(after.selections == current.selections) }
+        }
+        // A later dependency listing alone cannot retire the observed blocker.
+        try source.write("blockers", "[[]]")
+        var reopened = try AdmissionFixture(disk)
+        reopened.repository = try .using(source.tools)
+        #expect(try reopened.portfolio.lookup(instruction) == refusal)
+        try reopened.refresh()
+        let retained = try reopened.selection
+        #expect(retained.observation.prerequisites.map(\.requirement) == [proof.issue])
+        if scenario != "newer proof" {
+            #expect(try !reopened.gate().verified)
+            let correction = Refresh(selection: retained.id, revision: retained.revision, requirements: [proof])
+            #expect(try reopened.submit(.refresh(correction)).kind == .committed)
+        }
+        #expect(try reopened.gate().verified)
+        #expect(try reopened.records.intents == original.intents)
+        #expect(try reopened.records.uses == original.uses)
+    }
+
+    @Test func delayedReadCannotReplaceANewerAssessment() throws {
+        var fixture = try AdmissionFixture()
+        try fixture.admit()
+        try fixture.submit(fixture.assignment())
+        let permission = try fixture.delegate([AdmissionFixture.item])
+        fixture.repository = AdmissionFixture.stub(title: "Earlier read")
+        fixture.time = 110
+        let delayed = try fixture.prepare(fixture.delegated(permission)).decide()
+        fixture.repository = AdmissionFixture.stub(title: "Later read")
+        fixture.time = 120
+        try fixture.refresh()
+        let newer = try fixture.relay(.noImpact)
+        try fixture.fixture.reference.retainTurn(newer.record)
+        try #require(fixture.submit(.recordAssessment(newer)).kind == .committed)
+        let before = try fixture.records
+        _ = try fixture.environment.persist(delayed)
+        let after = try fixture.records
+        #expect(after.tasks == before.tasks && after.selections == before.selections)
+        #expect(after.assessments == before.assessments && after.obligations == before.obligations)
+        #expect(after.uses == before.uses && after.intents == before.intents)
+        #expect(try fixture.gate().verified)
+    }
+
     @Test func returningToAnEarlierDigestStillNeedsAssessment() throws {
         var fixture = try AdmissionFixture()
         try fixture.admit()
@@ -142,7 +307,7 @@ extension IssueChanges {
         try #require(fixture.gate().verified)
         try fixture.submit(.pause)
         let edited = AdmissionFixture.stub(body: "Changed during pause")
-        fixture.repository = RepositoryClient(register: edited.register, observe: { _, _, _ in
+        fixture.repository = RepositoryClient(register: edited.register, observe: { _, _, _, _ in
             throw DuskError.observation
         })
         #expect(try fixture.submit(.resume(fixture.expected)).kind == .committed)
