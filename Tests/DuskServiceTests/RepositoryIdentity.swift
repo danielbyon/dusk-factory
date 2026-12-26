@@ -1,0 +1,191 @@
+import DuskInterface
+@testable import DuskService
+import Foundation
+import Testing
+
+@Suite struct RepositoryIdentity {
+    @Test(arguments: ["sha1", "sha256"])
+    func verifiedOpenAndMergedHead(_ format: String) throws {
+        let fixture = try RepositoryFixture(format: format)
+        let project = try fixture.register()
+        #expect(project.checkout.commit == fixture.head)
+        #expect(project.checkout.tree == fixture.tree)
+        #expect(project.checkout.root == fixture.checkout.path)
+        #expect(project.routing == Routing(model: "custom", effort: "high", tier: "standard"))
+        let observed = try fixture.observe(project)
+        #expect(observed.target.state == .open)
+        #expect(observed.target.number == 7)
+        #expect(observed.target.head.tree == fixture.tree)
+        #expect(observed.target.checkout == project.checkout)
+        let alias = Candidate(item: "example/review#17", pullRequest: "example/review#7", requirements: [])
+        #expect(try fixture.observe(project, candidate: alias) == observed)
+        for form in ["example/review#7", "example/review#17", "https://github.com/example/review/issues/17"] {
+            let choice = Candidate(item: form, requirements: [])
+            #expect(try fixture.observe(project, candidate: choice) == observed)
+        }
+        try fixture.write("item17", fixture.read("item17").replacingOccurrences(of: "false", with: "true"))
+        #expect(throws: DuskError.identity) {
+            try fixture.observe(project, candidate: Candidate(item: "example/review#17", requirements: []))
+        }
+        try fixture.updatePull(state: "closed")
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        try fixture.updatePull(merged: true, state: "closed")
+        try fixture.updateIssue(state: "closed")
+        let closed = try fixture.observe(project)
+        #expect(closed.target.state == .merged(commit: fixture.head))
+        #expect(closed.target != observed.target)
+        #expect(closed.target.head == observed.target.head)
+    }
+
+    @Test func unrelatedIssueMetadataDoesNotTriggerReassessment() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        let original = try fixture.observe(project)
+        let response = try fixture.read("issue17")
+        try fixture.write("issue17", response.replacingOccurrences(
+            of: #""state":"open""#,
+            with: #""comments":19,"updated_at":"2026-11-04T05:40:00Z","state":"open""#))
+        #expect(try fixture.read("issue17") != response)
+        #expect(try fixture.observe(project) == original)
+    }
+
+    @Test func verifyHeadRepositoryIndependentlyForAFork() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        try fixture.updatePull(headID: 42)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        try fixture.updatePull(headID: 42, headName: "fork/review")
+        try fixture.write("fork", #"{"id":41,"full_name":"fork/review","default_branch":"main"}"#)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        try fixture.write("fork", #"{"id":42,"full_name":"fork/review","default_branch":"main"}"#)
+        let observed = try fixture.observe(project)
+        #expect(observed.target.head.repository == 42)
+        #expect(observed.target.base.repository == 99)
+    }
+
+    @Test func incompleteOrContradictoryObservation() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        try fixture.updateLinks(count: 2)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        let explicit = Candidate(item: "example/review#17", pullRequest: "example/review#7", requirements: [])
+        #expect(try fixture.observe(project, candidate: explicit).issue?.number == 17)
+        try fixture.updateLinks(incomplete: true)
+        #expect(throws: DuskError.observation) { try fixture.observe(project) }
+        try fixture.updateLinks(errors: true)
+        #expect(throws: DuskError.observation) { try fixture.observe(project) }
+        try fixture.updateLinks()
+        try fixture.write("issue17", #"{"node_id":"I17","number":17,"state":"open","title":"Missing body"}"#)
+        #expect(throws: (any Error).self) { try fixture.observe(project) }
+        try fixture.updateIssue()
+        try fixture.updatePull(baseID: 100)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        try fixture.updatePull(headOverride: String(repeating: "f", count: 64))
+        #expect(throws: DuskError.observation) { try fixture.observe(project) }
+        try fixture.updatePull()
+        try fixture.write("commit", #"{"sha":"\#(fixture.head)","tree":{"sha":"\#(fixture.head)"}}"#)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        try fixture.write("repository", #"{"id":99,"full_name":"example/review","default_branch":"renamed"}"#)
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+        try fixture.write("account", #"{"login":"other"}"#)
+        #expect(throws: DuskError.identity) { try fixture.register() }
+        #expect(try !fixture.read("reads").contains("unexpected"))
+    }
+
+    @Test func readTimeoutReapsOnlyTheFixtureTool() throws {
+        let fixture = try RepositoryFixture()
+        let tools = try fixture.tools
+        try fixture.write("gh", """
+            #!/bin/sh
+            trap '' TERM
+            printf '%s' "$$" > "$HOME/timed-out"
+            exec /bin/sleep 8
+            """, mode: 0o700)
+        let start = ContinuousClock.now
+        #expect(throws: DuskError.observation) { try tools.run(tools.gh, [], timeoutMilliseconds: 500) }
+        let pid = try #require(Int32(fixture.read("timed-out")))
+        #expect(ContinuousClock.now - start < .seconds(6))
+        #expect(kill(pid, 0) == -1)
+        #expect(errno == ESRCH)
+    }
+
+    @Test func dirtyRootIsRejected() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        try Data("unknown".utf8).write(to: fixture.checkout.appendingPathComponent("untracked"))
+        #expect(throws: DuskError.identity) { try fixture.observe(project) }
+    }
+
+    @Test func rejectFiltersOnOtherwiseCleanCheckout() throws {
+        let fixture = try RepositoryFixture()
+        _ = try fixture.register()
+        let config = fixture.checkout.appendingPathComponent(".git/config")
+        let prior = try String(contentsOf: config, encoding: .utf8)
+        try (prior + "\n[filter \"danger\"]\nclean = /usr/bin/false\n").write(
+            to: config, atomically: true, encoding: .utf8)
+        #expect(throws: DuskError.identity) { try fixture.tools.checkout(root: fixture.checkout.path, repository: "example/review") }
+        #expect(throws: DuskError.unsafePath) {
+            try fixture.tools.checkout(root: fixture.checkout.path + "/../review", repository: "example/review")
+        }
+        #expect(throws: DuskError.invalidInput) {
+            try GitHubItem("https://github.com/other/review/pull/7", repository: "example/review")
+        }
+    }
+
+    @Test func settingsCannotComeFromAnEnclosingOrLinkedCheckout() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        let tools = try fixture.tools
+        try tools.validateSettingsLocation(fixture.settingsFile.path, managed: [project.checkout])
+        #expect(throws: DuskError.unsafePath) {
+            try tools.validateSettingsLocation(fixture.folder.appendingPathComponent("account").path, managed: [])
+        }
+        #expect(throws: DuskError.unsafePath) {
+            try tools.validateSettingsLocation(fixture.checkout.appendingPathComponent(".git/config").path,
+                                               managed: [project.checkout])
+        }
+        // A second mapping with a physically separate root can still share this configuration clone.
+        let linked = try tools.run(tools.git, [
+            "-C", fixture.settingsFile.deletingLastPathComponent().path, "rev-parse",
+            "--path-format=absolute", "--git-common-dir",
+        ])
+        let clone = Checkout(
+            host: "Mac", root: "/unrelated", gitDirectory: "/unrelated/.git",
+            commonDirectory: String(decoding: linked, as: UTF8.self).trimmingCharacters(in: .newlines),
+            branch: "topic", origin: "example", commit: fixture.head, tree: fixture.tree)
+        #expect(throws: DuskError.unsafePath) {
+            try tools.validateSettingsLocation(fixture.settingsFile.path, managed: [clone])
+        }
+        let request = Registration(history: UUID(), revision: 1, path: fixture.settingsFile.path,
+                                   settings: fixture.settings)
+        // A previously registered clone still protects its siblings if the new document omits it.
+        let reads = try fixture.read("reads")
+        #expect(throws: DuskError.unsafePath) { try RepositoryClient.using(tools).register(request, [clone]) }
+        #expect(try fixture.read("reads") == reads)
+    }
+
+    @Test func nativePrerequisiteRequiresDeliveryAndEvidence() throws {
+        let fixture = try RepositoryFixture()
+        let project = try fixture.register()
+        try fixture.updateIssue(number: 22, state: "closed")
+        try fixture.write("blockers", "[[],[\(fixture.read("issue22"))]]")
+        let closed = try fixture.observe(project)
+        #expect(!closed.ready)
+        #expect(closed.prerequisites.count == 1)
+        #expect(closed.prerequisites.first?.evidence.contains("Closure alone") == true)
+        try fixture.updatePull(merged: true, state: "closed", number: 8)
+        try fixture.updateLinks(number: 8)
+        var proof = Requirement(issue: "example/review#22", result: "Merged fix",
+                                delivery: "example/review#8", head: fixture.head)
+        var candidate = fixture.candidate
+        candidate.requirements = [proof]
+        let verified = try fixture.observe(project, candidate: candidate)
+        #expect(verified.ready)
+        #expect(verified.prerequisites.first?.evidence.contains(fixture.head) == true)
+        proof.head = String(repeating: "a", count: 64)
+        candidate.requirements = [proof]
+        #expect(try !fixture.observe(project, candidate: candidate).ready)
+        try fixture.write("blockers", "[]")
+        #expect(throws: DuskError.observation) { try fixture.observe(project) }
+    }
+}

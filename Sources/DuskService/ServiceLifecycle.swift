@@ -1,0 +1,51 @@
+import DuskInterface
+import Foundation
+
+public enum ServiceMain {
+    public static func run(_ arguments: [String]) async throws {
+        guard arguments.count >= 2 else { throw DuskError.invalidInput }
+        let root = arguments[1]
+        switch arguments[0] {
+        case "init" where arguments.count == 2:
+            let reference = PortfolioReference(directory: root, history: UUID())
+            try OwnerChannel.validate(reference)
+            let request = UUID()
+            try announce(reference, request: request)
+            let portfolio = try Portfolio(reference, initialize: request)
+            guard let receipt = try portfolio.receipt(request) else { throw DuskError.uncertain }
+            try output(receipt)
+        case "recover-launch" where arguments.count == 4:
+            guard let history = UUID(uuidString: arguments[2]),
+                  let request = UUID(uuidString: arguments[3]) else { throw DuskError.invalidInput }
+            let portfolio = try Portfolio(PortfolioReference(directory: root, history: history))
+            guard let receipt = try portfolio.receipt(request) else { throw DuskError.notFound }
+            try output(receipt)
+        case "start" where arguments.count == 3 || arguments.count == 4:
+            guard let history = UUID(uuidString: arguments[2]),
+                  arguments.count == 3 || arguments[3] == "--paused" else { throw DuskError.invalidInput }
+            let reference = PortfolioReference(directory: root, history: history)
+            try OwnerChannel.validate(reference)
+            let paused = arguments.count == 4
+            let request = UUID()
+            if paused { try announce(reference, request: request) }
+            let portfolio = try Portfolio(reference)
+            if paused { try output(portfolio.startPaused(request: request)) }
+            let facts = try portfolio.load()
+            let environment = EngineEnvironment(portfolio: portfolio, repository: .live)
+            let controller = await Controller(environment, facts: facts)
+            try await controller.reconcile()
+            try await OwnerConnection(reference: reference, controller: controller).serve()
+        default:
+            throw DuskError.invalidInput
+        }
+    }
+
+    private static func announce(_ reference: PortfolioReference, request: UUID) throws {
+        let message = try Wire.encode(reference)
+        try FileHandle.standardError.write(contentsOf: message + Data(" request \(request)\n".utf8))
+    }
+
+    private static func output(_ receipt: Reply) throws {
+        try FileHandle.standardOutput.write(contentsOf: Wire.encode(receipt) + Data([10]))
+    }
+}

@@ -1,0 +1,250 @@
+import CryptoKit
+import DuskInterface
+import Foundation
+
+struct Routing: Codable, Equatable, Sendable {
+    var model: String?
+    var effort: String?
+    var tier: String?
+
+    /// Each field falls back independently. A missing value inherits the host default.
+    static func resolve(_ choices: Routing?...) -> Self {
+        let values = choices.compactMap { $0 }
+        return Self(
+            model: values.compactMap(\.model).first,
+            effort: values.compactMap(\.effort).first,
+            tier: values.compactMap(\.tier).first)
+    }
+}
+
+struct Settings: Codable, Equatable, Sendable {
+    let format: Int
+    let account: String
+    var defaults: Routing?
+    var orchestrator: Routing?
+    let projects: [ProjectSettings]
+}
+
+struct ProjectSettings: Codable, Equatable, Sendable {
+    let id: String
+    let repository: String
+    let checkout: String
+    var primaryBranch: String?
+    var account: String?
+    var defaults: Routing?
+    var orchestrator: Routing?
+}
+
+struct Repository: Codable, Equatable, Sendable {
+    let id: Int64
+    let name: String
+    let defaultBranch: String
+}
+
+struct Checkout: Codable, Equatable, Sendable {
+    let host: String
+    let root: String
+    let gitDirectory: String
+    let commonDirectory: String
+    let branch: String
+    let origin: String
+    let commit: String
+    let tree: String
+}
+
+struct Project: Codable, Equatable, Sendable {
+    let id: String
+    let repository: Repository
+    let primaryBranch: String
+    let account: String
+    let checkout: Checkout
+    let routing: Routing
+}
+
+/// A prerequisite names a required outcome. When supplied, the delivery must be a linked,
+/// merged PR with this exact head. Closing the issue or guessing from its title never suffices.
+struct Requirement: Codable, Equatable, Sendable {
+    let issue: String
+    let result: String
+    var delivery: String?
+    var head: String?
+}
+
+struct Candidate: Codable, Equatable, Sendable {
+    let item: String
+    var pullRequest: String?
+    var requirements: [Requirement]
+    var priority: Int?
+    var order: Int?
+}
+
+struct IssueDigest: Codable, Equatable, Sendable {
+    let id: String
+    let number: Int
+    let digest: String
+
+    /// Hash the decoded bytes without normalizing Unicode or line endings. UInt64.max
+    /// represents an explicit null body. Missing fields are rejected by the API decoder.
+    static func fingerprint(title: String, body: String?) -> String {
+        var hash = SHA256()
+        for field in [title, body] {
+            var size = (field.map { UInt64($0.utf8.count) } ?? UInt64.max).bigEndian
+            withUnsafeBytes(of: &size) { hash.update(bufferPointer: $0) }
+            if let field { hash.update(data: Data(field.utf8)) }
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct PullSide: Codable, Equatable, Sendable {
+    let repository: Int64
+    let name: String
+    let branch: String
+    let commit: String
+    let tree: String
+}
+
+/// The accepted target keeps both sides of the PR and the physical mapping at the cutoff.
+struct Target: Codable, Equatable, Sendable {
+    let repository: Int64
+    let pullID: String
+    let number: Int
+    let base: PullSide
+    let head: PullSide
+    let checkout: Checkout
+    let issueID: String?
+    enum State: Codable, Equatable, Sendable { case open, merged(commit: String) }
+    let state: State
+
+    var aliases: [String] {
+        ["pull:" + pullID] + (issueID.map { ["issue:" + $0] } ?? [])
+    }
+}
+
+struct Check: Codable, Equatable, Sendable {
+    let requirement: String
+    let result: String
+    let verified: Bool
+    let evidence: String
+    let next: String
+}
+
+struct ReviewObservation: Codable, Equatable, Sendable {
+    let target: Target
+    let created: String
+    let issue: IssueDigest?
+    let prerequisites: [Check]
+
+    var ready: Bool { prerequisites.allSatisfy(\.verified) }
+}
+
+struct Selection: Codable, Equatable, Sendable {
+    let id: UUID
+    let project: String
+    let grant: UUID?
+    let target: Target
+    let selectedAt: Int64
+    var candidate: Candidate
+    var revision: Int
+    var observation: ReviewObservation
+    var gap: DuskError?
+
+    var ready: Bool { gap == nil && observation.ready && observation.target == target }
+}
+
+struct RoleBinding: Codable, Equatable, Sendable {
+    let orchestrator: String
+    let roleReference: String
+}
+
+struct Agreement: Codable, Equatable, Sendable {
+    let objective: String
+    let exclusions: [String]
+    let criteria: [String]
+    let evidence: [String]
+    let decisions: [String]
+    let unresolvedDecisions: [String]
+    let responsible: RoleBinding
+
+    func validate() throws {
+        let terms = [objective, responsible.orchestrator, responsible.roleReference]
+            + exclusions + criteria + evidence + decisions
+        guard !criteria.isEmpty, !exclusions.isEmpty, !evidence.isEmpty,
+              unresolvedDecisions.isEmpty, terms.allSatisfy(\.isMeaningful)
+        else { throw DuskError.invalidInput }
+    }
+}
+
+extension String {
+    var isMeaningful: Bool {
+        !trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !utf8.contains(0)
+    }
+}
+
+struct AssessmentBaseline: Codable, Equatable, Sendable {
+    var issue: IssueDigest
+    var revision: Int
+    var assessedAt: Int64
+    var lastChangeAt: Int64?
+    var changes: Int = 0
+    var materialHold: Bool = false
+}
+
+struct ReviewTask: Codable, Equatable, Sendable {
+    let id: UUID
+    let selection: UUID
+    let target: Target
+    let agreement: Agreement
+    let agreementRevision: Int
+    let prerequisites: [Check]
+    let settingsRevision: Int
+    let effectiveSettings: Project
+    let admissionGrant: UUID
+    let acceptedAt: Int64
+    var revision: Int
+    var baseline: AssessmentBaseline?
+
+    func needsAssessment(_ selection: Selection) -> Bool {
+        baseline?.issue != selection.observation.issue || baseline?.materialHold == true
+    }
+}
+
+struct Obligation: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable { case review, reassessment }
+    enum Disposition: String, Codable, Sendable { case required, verified }
+    let task: UUID
+    let kind: Kind
+    let trigger: String
+    let scope: Target
+    let dependencies: [String]
+    let responsible: RoleBinding
+    let evidence: [String]
+    let gatedAction: String
+    let nextCheck: String
+    let disposition: Disposition
+}
+
+struct Assessment: Codable, Equatable, Sendable {
+    enum Finding: String, Codable, Sendable { case noImpact, material }
+    let task: UUID
+    let revision: Int
+    let agreementRevision: Int
+    let issue: IssueDigest
+    let author: RoleBinding
+    let assessmentReference: String
+    let assessedAt: Int64
+    let finding: Finding
+    let rationale: String
+    let affected: [Obligation.Kind]
+}
+
+struct AssessmentRelay: Codable, Sendable {
+    let path: String
+    let record: Assessment
+}
+
+struct AttributedAssessment: Codable, Equatable, Sendable {
+    let submittedBy: String
+    let sourceDigest: String
+    let record: Assessment
+}
