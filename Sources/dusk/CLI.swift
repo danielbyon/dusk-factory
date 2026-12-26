@@ -1,6 +1,150 @@
+import ArgumentParser
 import Darwin
 import DuskInterface
 import Foundation
+
+/// Only the first word can be an option. Pass the rest as literal values so
+/// ArgumentParser cannot reinterpret a filename or consume a service argument.
+private struct Invocation: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "dusk",
+        abstract: "Inspect a portfolio or submit one Owner decision.",
+        usage: """
+            dusk [--json] <command> DIR HISTORY [arguments]
+            dusk service init DIR
+            dusk service start DIR HISTORY [--paused]
+            dusk service recover-launch DIR HISTORY REQUEST
+            """,
+        discussion: """
+            DIR is the absolute portfolio directory. Keep the HISTORY UUID printed
+            at initialization. Put --json before the command. Use receipt to check a
+            request before repeating a decision whose reply you missed.
+
+            Inspect the portfolio
+              status DIR HISTORY
+              authority DIR HISTORY [TASK]
+              task [show] DIR HISTORY TASK
+              receipt DIR HISTORY REQUEST
+
+            Make a decision
+              [project] register DIR HISTORY REVISION FILE
+              pause DIR HISTORY
+              <decision> DIR HISTORY FILE
+
+            Decisions that take a JSON file
+              authorize-selection, select, authorize-admission, admit, refresh,
+              authorize-assignment, record-assessment, revoke, resume
+
+            Use UUIDs for TASK and REQUEST, the current settings revision for
+            REVISION and an absolute path for FILE. Pause leaves inspection available.
+            """)
+
+    enum Route: ExpressibleByArgument {
+        case project
+        case owner(OwnerCommand)
+
+        init?(argument: String) {
+            if argument == "project" {
+                self = .project
+            } else if let command = OwnerCommand(rawValue: argument) {
+                self = .owner(command)
+            } else {
+                return nil
+            }
+        }
+    }
+
+    @Flag(name: .long, help: "Write the service reply as JSON.") var json = false
+    @Argument(help: .hidden) var route: Route
+    @Argument(help: .hidden) var operands: [String] = []
+
+    static func read(_ words: [String]) throws -> Self {
+        var literal = words
+        literal.insert("--", at: min(1, words.count))
+        return try parse(literal)
+    }
+
+    private struct Location: ParsableArguments {
+        @Argument var directory: String
+        @Argument(transform: identifier) var history: UUID
+
+        var reference: PortfolioReference {
+            PortfolioReference(directory: directory, history: history)
+        }
+    }
+
+    private struct Lookup: ParsableArguments {
+        @OptionGroup var location: Location
+        @Argument(transform: identifier) var id: UUID
+    }
+
+    private struct Authority: ParsableArguments {
+        @OptionGroup var location: Location
+        @Argument(transform: identifier) var task: UUID?
+    }
+
+    private struct Registration: ParsableArguments {
+        @OptionGroup var location: Location
+        @Argument var revision: Int
+        @Argument var file: String
+    }
+
+    private struct Document: ParsableArguments {
+        @OptionGroup var location: Location
+        @Argument var file: String
+    }
+
+    private static func identifier(_ word: String) throws -> UUID {
+        guard let id = UUID(uuidString: word) else { throw DuskError.invalidInput }
+        return id
+    }
+
+    func input() throws -> (OwnerCommand, PortfolioReference, Data) {
+        // The two long spellings reserve their second word even when operands are missing.
+        let command: OwnerCommand
+        let values: [String]
+        switch route {
+        case .project:
+            guard operands.first == "register" else { throw DuskError.invalidInput }
+            command = .register
+            values = ["--"] + operands.dropFirst()
+        case .owner(.task) where operands.first == "show":
+            command = .task
+            values = ["--"] + operands.dropFirst()
+        case .owner(let name):
+            command = name
+            values = ["--"] + operands
+        }
+
+        switch command {
+        case .status, .pause:
+            return (command, try Location.parse(values).reference, Data())
+        case .authority:
+            let fields = try Authority.parse(values)
+            return (command, fields.location.reference, try fields.task.map(Wire.encode) ?? Data())
+        case .task, .receipt:
+            let fields = try Lookup.parse(values)
+            return (command, fields.location.reference, try Wire.encode(fields.id))
+        case .register:
+            let fields = try Registration.parse(values)
+            let document = try FileIdentity.document(fields.file)
+            let data = Data("{\"history\":".utf8) + (try Wire.encode(fields.location.history))
+                + Data(",\"revision\":\(fields.revision),\"path\":".utf8) + (try Wire.encode(fields.file))
+                + Data(",\"settings\":".utf8) + document + Data("}".utf8)
+            return (command, fields.location.reference, data)
+        case .select, .admit, .refresh, .resume, .revoke, .authorizeSelection, .authorizeAdmission,
+             .authorizeAssignment, .recordAssessment:
+            let fields = try Document.parse(values)
+            let document = try FileIdentity.document(fields.file)
+            if command == .recordAssessment {
+                let data = Data("{\"path\":".utf8) + (try Wire.encode(fields.file))
+                    + Data(",\"record\":".utf8) + document + Data("}".utf8)
+                return (command, fields.location.reference, data)
+            }
+            return (command, fields.location.reference, document)
+        }
+    }
+}
 
 @main
 struct CLI {
@@ -15,25 +159,12 @@ struct CLI {
                 execv(path, CommandLine.unsafeArgv.advanced(by: 1))
                 throw DuskError.unavailable
             }
-            var tokens = arguments[...]
-            let json = tokens.first == "--json"
-            if json { tokens = tokens.dropFirst() }
-            guard let first = tokens.popFirst() else { throw DuskError.invalidInput }
-            let name: String
-            if first == "project", tokens.first == "register" {
-                name = "register"
-                tokens = tokens.dropFirst()
-            } else if first == "task", tokens.first == "show" {
-                name = "task"
-                tokens = tokens.dropFirst()
-            } else {
-                name = first
+            if arguments == ["--help"] || arguments == ["-h"] {
+                try FileHandle.standardOutput.write(contentsOf: Data(Invocation.helpMessage().utf8))
+                return
             }
-            guard let command = OwnerCommand(rawValue: name), let root = tokens.popFirst(),
-                  let history = tokens.popFirst().flatMap(UUID.init(uuidString:))
-            else { throw DuskError.invalidInput }
-            let reference = PortfolioReference(directory: root, history: history)
-            let data = try input(command, history: history, arguments: Array(tokens))
+            let options = try Invocation.read(arguments)
+            let (command, reference, data) = try options.input()
             let id = command.readsOnly ? nil : UUID()
             if let id {
                 try FileHandle.standardError.write(contentsOf: Data("Request \(id)\n".utf8))
@@ -41,7 +172,7 @@ struct CLI {
             let request = OwnerRequest(command: command, input: data, requestID: id)
             let reply = try OwnerChannel.perform(request, on: reference)
             do {
-                try render(reply, json: json)
+                try render(reply, json: options.json)
             } catch {
                 // The service has replied. Repeating a mutation to see its output can apply it twice.
                 let message = (reply.requestID ?? id).map {
@@ -55,36 +186,6 @@ struct CLI {
             let reason = (error as? DuskError ?? .invalidInput).rawValue
             try? FileHandle.standardError.write(contentsOf: Data((reason + "\n").utf8))
             exit(1)
-        }
-    }
-
-    private static func input(
-        _ command: OwnerCommand, history: UUID, arguments: [String]
-    ) throws -> Data {
-        switch command {
-        case .status, .pause:
-            guard arguments.isEmpty else { throw DuskError.invalidInput }
-            return Data()
-        case .authority where arguments.isEmpty:
-            return Data()
-        case .task, .receipt, .authority:
-            guard arguments.count == 1, let id = UUID(uuidString: arguments[0]) else { throw DuskError.invalidInput }
-            return try Wire.encode(id)
-        case .register:
-            guard arguments.count == 2, let revision = Int(arguments[0]) else { throw DuskError.invalidInput }
-            let file = arguments[1]
-            let document = try FileIdentity.document(file)
-            return Data("{\"history\":".utf8) + (try Wire.encode(history))
-                + Data(",\"revision\":\(revision),\"path\":".utf8) + (try Wire.encode(file))
-                + Data(",\"settings\":".utf8) + document + Data("}".utf8)
-        case .recordAssessment:
-            guard arguments.count == 1 else { throw DuskError.invalidInput }
-            let file = arguments[0]
-            return Data("{\"path\":".utf8) + (try Wire.encode(file))
-                + Data(",\"record\":".utf8) + (try FileIdentity.document(file)) + Data("}".utf8)
-        default:
-            guard arguments.count == 1 else { throw DuskError.invalidInput }
-            return try FileIdentity.document(arguments[0])
         }
     }
 

@@ -72,7 +72,8 @@ jobs:
           cases = report.findall(".//testcase")
           groups = collections.Counter(c.get("classname", "").split(".")[-1] for c in cases)
           expected = {"StoreOpening", "IncompatiblePortfolio", "RepositoryIdentity", "Transactions",
-                      "Permissions", "IssueChanges", "ProtocolChecks", "ReviewJourney", "ServiceFaults"}
+                      "Permissions", "IssueChanges", "ProtocolChecks", "ReviewJourney", "ServiceFaults",
+                      "CLICompatibility", "Frameworks"}
           print("Swift Testing cases by suite", dict(groups))
           if expected.difference(groups):
               raise SystemExit(f"Missing suites {sorted(expected.difference(groups))}")

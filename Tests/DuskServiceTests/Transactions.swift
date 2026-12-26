@@ -195,7 +195,11 @@ import Testing
     @Test @MainActor func reducerPublishesOnlyCommittedRevisions() async throws {
         let fixture = try AdmissionFixture()
         let initial = try fixture.records
-        let store = TestStore(initialState: Engine.State(committed: initial)) { Engine(environment: fixture.environment) }
+        let store = TestStore(initialState: Engine.State(committed: initial)) {
+            Engine()
+        } withDependencies: {
+            fixture.install(in: &$0)
+        }
         let request = OwnerRequest(command: .pause, input: Data(), requestID: UUID())
         let job = Job(id: UUID(), caller: OwnerID.current, request: request) { reply in
             #expect(reply.kind == .committed)

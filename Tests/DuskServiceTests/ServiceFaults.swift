@@ -1,5 +1,6 @@
 import CustomDump
 import Darwin
+import Dependencies
 import DuskInterface
 @testable import DuskService
 import Foundation
@@ -144,7 +145,13 @@ import Testing
         // part of the wire protocol. A fresh process must see neither a choice nor a use.
         do {
             let portfolio = try Portfolio(fixture.reference)
-            let env = try EngineEnvironment(portfolio: portfolio, repository: .using(fixture.source.tools))
+            let tools = try fixture.source.tools
+            let env = try withDependencies {
+                $0.bind(portfolio, date: .constant(Date()), uuid: .incrementing)
+                $0.repositoryClient = .using(tools)
+            } operation: {
+                try RequestEffects()
+            }
             let job = Job(id: UUID(), caller: OwnerID.current, request: request, reply: { _ in })
             guard case .observed(let input) = try env.prepare(job) else {
                 Issue.record("Unexpected receipt before selection")

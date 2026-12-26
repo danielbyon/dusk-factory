@@ -1,3 +1,4 @@
+import Clocks
 import DuskInterface
 import Foundation
 
@@ -73,9 +74,15 @@ extension RepositoryClient {
             observe: { try GitHub(tools: tools).observe($0, candidate: $1, projects: $2, progress: &$3) })
     }
 
-    static let live = RepositoryClient(
-        register: { try GitHub(tools: ObservationTools()).register($0, prior: $1) },
-        observe: { try GitHub(tools: ObservationTools()).observe($0, candidate: $1, projects: $2, progress: &$3) })
+    static func live(clock: AnyClock<Duration>) -> RepositoryClient {
+        @Sendable func github() throws -> GitHub {
+            let tools = try ObservationTools(environment: ProcessInfo.processInfo.environment, clock: clock)
+            return GitHub(tools: tools)
+        }
+        return RepositoryClient(
+            register: { try github().register($0, prior: $1) },
+            observe: { try github().observe($0, candidate: $1, projects: $2, progress: &$3) })
+    }
 }
 
 // GitHub response types stay private. In particular, no Codable evidence model can retain the

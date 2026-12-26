@@ -1,15 +1,18 @@
+import Clocks
+import Dependencies
 import DuskInterface
 import Foundation
 
 public enum ServiceMain {
     public static func run(_ arguments: [String]) async throws {
+        @Dependency(\.uuid) var uuid
         guard arguments.count >= 2 else { throw DuskError.invalidInput }
         let root = arguments[1]
         switch arguments[0] {
         case "init" where arguments.count == 2:
-            let reference = PortfolioReference(directory: root, history: UUID())
+            let reference = PortfolioReference(directory: root, history: uuid())
             try OwnerChannel.validate(reference)
-            let request = UUID()
+            let request = uuid()
             try announce(reference, request: request)
             let portfolio = try Portfolio(reference, initialize: request)
             guard let receipt = try portfolio.receipt(request) else { throw DuskError.uncertain }
@@ -26,13 +29,19 @@ public enum ServiceMain {
             let reference = PortfolioReference(directory: root, history: history)
             try OwnerChannel.validate(reference)
             let paused = arguments.count == 4
-            let request = UUID()
+            let request = uuid()
             if paused { try announce(reference, request: request) }
             let portfolio = try Portfolio(reference)
             if paused { try output(portfolio.startPaused(request: request)) }
             let facts = try portfolio.load()
-            let environment = EngineEnvironment(portfolio: portfolio, repository: .live)
-            let controller = await Controller(environment, facts: facts)
+            let controller = try await withDependencies { values in
+                values.bind(portfolio, date: values.date, uuid: uuid)
+                if values.context == .live, values.repositoryClient == nil {
+                    values.repositoryClient = .live(clock: AnyClock(values.suspendingClock))
+                }
+            } operation: {
+                try await Controller(facts: facts)
+            }
             try await controller.reconcile()
             try await OwnerConnection(reference: reference, controller: controller).serve()
         default:

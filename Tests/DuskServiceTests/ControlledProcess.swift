@@ -25,7 +25,7 @@ final class ControlledProcess {
     private let operation: String
 
     init(_ binary: URL, _ arguments: [String], directory: URL, environment: [String: String] = [:],
-         input: Data? = nil, rejectOutput: Bool = false) throws {
+         input: Data? = nil, rejectOutput: Bool = false, rejectDiagnostic: Bool = false) throws {
         operation = "\(binary.lastPathComponent) \(arguments.prefix(2).joined(separator: " "))"
         let name = UUID().uuidString
         output = directory.appendingPathComponent(name + ".out")
@@ -33,9 +33,9 @@ final class ControlledProcess {
         let fileManager = FileManager.default
         guard fileManager.createFile(atPath: output.path, contents: nil),
               fileManager.createFile(atPath: diagnostic.path, contents: nil) else { throw DuskError.storage }
-        // Only this child receives an unwritable stdout. Its stderr and the test host stay usable.
+        // Restrict only this child's selected descriptor. The host keeps both streams.
         let out = try rejectOutput ? FileHandle(forReadingFrom: output) : FileHandle(forWritingTo: output)
-        let err = try FileHandle(forWritingTo: diagnostic)
+        let err = try rejectDiagnostic ? FileHandle(forReadingFrom: diagnostic) : FileHandle(forWritingTo: diagnostic)
         defer { try? out.close(); try? err.close() }
         child.standardOutput = out
         child.standardError = err

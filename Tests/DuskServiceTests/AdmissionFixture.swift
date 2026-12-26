@@ -1,3 +1,4 @@
+import Dependencies
 import DuskInterface
 @testable import DuskService
 import Foundation
@@ -31,6 +32,7 @@ struct AdmissionFixture: Sendable {
 
     let fixture: Fixture
     let portfolio: Portfolio
+    private let ids: UUIDGenerator = .incrementing
     var time: Int64 = 100
     var repository: RepositoryClient = stub()
 
@@ -61,8 +63,15 @@ struct AdmissionFixture: Sendable {
         })
     }
 
-    var environment: EngineEnvironment {
-        EngineEnvironment(portfolio: portfolio, repository: repository, now: { time })
+    func install(in values: inout DependencyValues) {
+        values.bind(portfolio, date: .constant(Date(timeIntervalSince1970: Double(time))), uuid: ids)
+        values.repositoryClient = repository
+    }
+
+    var environment: RequestEffects {
+        get throws {
+            try withDependencies(install) { try RequestEffects() }
+        }
     }
 
     var records: Records { get throws { try portfolio.load() } }

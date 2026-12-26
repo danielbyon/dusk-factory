@@ -1,4 +1,5 @@
 import ComposableArchitecture
+import Dependencies
 import DuskInterface
 import Foundation
 
@@ -11,11 +12,53 @@ struct Job: Sendable {
     let reply: @Sendable (Reply) -> Void
 }
 
-struct EngineEnvironment: Sendable {
+private enum PortfolioKey: DependencyKey {
+    static let liveValue: Portfolio? = nil
+    static let testValue: Portfolio? = nil
+}
+
+private enum RepositoryKey: DependencyKey {
+    static let liveValue: RepositoryClient? = nil
+    static let testValue: RepositoryClient? = nil
+}
+
+extension DependencyValues {
+    fileprivate var servicePortfolio: Portfolio? { self[PortfolioKey.self] }
+
+    var repositoryClient: RepositoryClient? {
+        get { self[RepositoryKey.self] }
+        set { self[RepositoryKey.self] = newValue }
+    }
+
+    /// Opening the database and acquiring ownership precede composition. Require the
+    /// generators here so a test cannot silently inherit system time or random IDs.
+    mutating func bind(_ portfolio: Portfolio, date: DateGenerator, uuid: UUIDGenerator) {
+        self[PortfolioKey.self] = portfolio
+        self.date = date
+        self.uuid = uuid
+    }
+}
+
+/// Capture the store's dependencies before entering the blocking queue. The writer
+/// needs a fresh wall-clock reading even when preparation started much earlier.
+struct RequestEffects: Sendable {
     let portfolio: Portfolio
-    let repository: RepositoryClient
-    var now: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) }
-    var uuid: @Sendable () -> UUID = { UUID() }
+    private let repository: RepositoryClient
+    let now: @Sendable () -> Int64
+    let uuid: UUIDGenerator
+
+    init() throws {
+        @Dependency(\.servicePortfolio) var bound
+        @Dependency(\.repositoryClient) var client
+        @Dependency(\.date) var date
+        @Dependency(\.uuid) var ids
+        guard let bound else { throw DuskError.storage }
+        guard let client else { throw DuskError.observation }
+        portfolio = bound
+        repository = client
+        now = { [date] in Int64(date.now.timeIntervalSince1970) }
+        uuid = ids
+    }
 
     enum Input: Sendable {
         case reply(Reply)
@@ -78,16 +121,15 @@ struct Engine {
         case finished(UUID, Records?)
     }
 
-    let environment: EngineEnvironment
-
     var body: some ReducerOf<Self> {
         Reduce { state, action in
             switch action {
             case .submitted(let job, let retries):
                 state.pending.insert(job.id)
-                return .run { [environment] send in
+                return .run { send in
                     do {
-                        switch try await blocking({ try environment.prepare(job) }) {
+                        let effects = try RequestEffects()
+                        switch try await blocking({ try effects.prepare(job) }) {
                         case .reply(let reply):
                             await send(.finished(job.id, nil))
                             job.reply(reply)
@@ -101,9 +143,10 @@ struct Engine {
                 }
             case .observed(let job, let input, let retries):
                 let proposal = input.decide()
-                return .run { [environment] send in
+                return .run { send in
                     do {
-                        switch try await blocking({ try environment.persist(proposal) }) {
+                        let effects = try RequestEffects()
+                        switch try await blocking({ try effects.persist(proposal) }) {
                         case .stale where retries > 0:
                             await send(.submitted(job, retries: retries - 1))
                         case .stale:
@@ -138,11 +181,13 @@ struct Engine {
 @MainActor
 final class Controller {
     private let store: StoreOf<Engine>
-    private let uuid: @Sendable () -> UUID
+    private let uuid: UUIDGenerator
 
-    init(_ environment: EngineEnvironment, facts: Records) {
-        store = Store(initialState: Engine.State(committed: facts)) { Engine(environment: environment) }
-        uuid = environment.uuid
+    init(facts: Records) throws {
+        let effects = try RequestEffects()
+        guard effects.portfolio.reference.history == facts.history else { throw DuskError.wrongHistory }
+        uuid = effects.uuid
+        store = Store(initialState: Engine.State(committed: facts)) { Engine() }
     }
 
     func submit(_ request: OwnerRequest, caller: String) async -> Reply {

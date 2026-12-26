@@ -1,5 +1,5 @@
 {
-  "originHash" : "287ab318d8c2d5ad1ef424174c03a27aab67e4fb0f17e9c79c64a92c24d71417",
+  "originHash" : "d197cb4dcb0a0ed0d16ea457f3318dbf974b43864ccb5beec3507d2062261240",
   "pins" : [
     {
       "identity" : "combine-schedulers",
@@ -26,6 +26,15 @@
       "state" : {
         "revision" : "dc9c6664160558980ebe6a327e2aef60829e7ee4",
         "version" : "0.4.2"
+      }
+    },
+    {
+      "identity" : "swift-argument-parser",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-argument-parser",
+      "state" : {
+        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
+        "version" : "1.8.2"
       }
     },
     {

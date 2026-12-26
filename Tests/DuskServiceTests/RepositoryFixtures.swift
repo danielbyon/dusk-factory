@@ -1,3 +1,4 @@
+import Clocks
 import DuskInterface
 @testable import DuskService
 import Foundation
@@ -152,7 +153,9 @@ struct RepositoryFixture: Sendable {
         try write("issue\(number)", raw)
     }
 
-    var tools: ObservationTools { get throws { try ObservationTools(environment: environment) } }
+    var tools: ObservationTools {
+        get throws { try ObservationTools(environment: environment, clock: AnyClock(SuspendingClock())) }
+    }
 
     func register(_ settings: Settings? = nil) throws -> Project {
         let request = Registration(history: UUID(), revision: 0, path: settingsFile.path, settings: settings ?? self.settings)

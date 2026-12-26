@@ -1,7 +1,37 @@
+import Clocks
 import Darwin
 import DuskInterface
 import Foundation
 import SystemConfiguration
+
+/// One awake-time budget covers every poll and the final exit wait. Dispatch
+/// uptime and the service's SuspendingClock both exclude system sleep. Keep the
+/// earliest absolute cutoff even if an injected clock stops advancing.
+struct ObservationDeadline {
+    private let clock: AnyClock<Duration>
+    private let end: AnyClock<Duration>.Instant
+    private var cutoff: DispatchTime
+
+    init(clock: AnyClock<Duration>, milliseconds: Int, start: DispatchTime = .now()) {
+        self.clock = clock
+        end = clock.now.advanced(by: .milliseconds(milliseconds))
+        cutoff = start + .milliseconds(milliseconds)
+    }
+
+    mutating func exitLimit(at now: DispatchTime = .now()) throws -> DispatchTime {
+        let remaining = clock.now.duration(to: end)
+        guard remaining > .zero, now < cutoff else { throw DuskError.observation }
+        let (seconds, attoseconds) = remaining.components
+        let nanos = seconds * 1_000_000_000 + attoseconds / 1_000_000_000
+        cutoff = min(cutoff, now + .nanoseconds(Int(clamping: nanos)))
+        return cutoff
+    }
+
+    mutating func pollMilliseconds(at now: DispatchTime = .now()) throws -> Int32 {
+        let limit = try exitLimit(at: now)
+        return Int32(clamping: (limit.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1)
+    }
+}
 
 /// Resolve tools from the service environment. The checkout supplies neither a command string
 /// nor the working directory of the service. Never return subprocess output in a diagnostic.
@@ -10,7 +40,10 @@ struct ObservationTools: Sendable {
     let gh: URL
     let environment: [String: String]
 
-    init(environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+    private let clock: AnyClock<Duration>
+
+    init(environment: [String: String], clock: AnyClock<Duration>) throws {
+        self.clock = clock
         let paths = (environment["PATH"] ?? "").split(separator: ":").filter { $0.hasPrefix("/") }
         func executable(_ name: String) throws -> URL {
             for directory in paths {
@@ -67,16 +100,14 @@ struct ObservationTools: Sendable {
 
         // Bound both ends of the wait. A tool can close stdout before exiting, or leave
         // a pipe open after exit. Neither case should strand a service connection.
-        let deadline = DispatchTime.now() + .milliseconds(timeoutMilliseconds)
+        var deadline = ObservationDeadline(clock: clock, milliseconds: timeoutMilliseconds)
         do {
             var output = Data()
             let fd = pipe.fileHandleForReading.fileDescriptor
             var source = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             var bytes = [UInt8](repeating: 0, count: 65536)
             while true {
-                let now = DispatchTime.now().uptimeNanoseconds
-                guard deadline.uptimeNanoseconds > now else { throw DuskError.observation }
-                let wait = Int32(clamping: (deadline.uptimeNanoseconds - now) / 1_000_000 + 1)
+                let wait = try deadline.pollMilliseconds()
                 let ready = Darwin.poll(&source, 1, wait)
                 if ready < 0 && errno == EINTR { continue }
                 guard ready > 0 else { throw DuskError.observation }
@@ -86,7 +117,7 @@ struct ObservationTools: Sendable {
                 if count == 0 { break }
                 output.append(contentsOf: bytes.prefix(count))
             }
-            guard finished.wait(timeout: deadline) == .success,
+            guard try finished.wait(timeout: deadline.exitLimit()) == .success,
                   process.terminationReason == .exit, process.terminationStatus == 0 else {
                 throw DuskError.observation
             }
