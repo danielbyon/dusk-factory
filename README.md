@@ -66,6 +66,8 @@ An entry may specify `account` and `primaryBranch`. By default Dusk records the 
 
 Use a complete, clean checkout. A clean `git status` can hide tracked changes. Dusk refuses sparse checkout settings, checkout filters, configuration includes and index entries marked `assume-unchanged` or `skip-worktree`. It leaves the checkout and index alone. Choose a complete checkout if you rely on any of those features.
 
+Dusk binds the checkout to one designated Mac. It reads the configured local hostname with SystemConfiguration, lowercases the label and appends `.local`. The stored name must match exactly. A rename, missing name or invalid label puts the checkout on hold. Dusk never looks up another name or updates the binding automatically. The name identifies the expected Mac in this setup. It cannot attest to the hardware.
+
 Dusk compares the root, Git directories, origin, branch or detached state, commit and tree with the registered mapping. It verifies the GitHub repository ID, PR ID and both sides of the PR. The local commit must match the head even when another commit has the same tree. A missing observation, conflicting link or changed default holds the affected work.
 
 ## 3. Select and admit a review
@@ -97,7 +99,9 @@ INPUTS="$HOME/Private"
 
 Use a GitHub issue or PR URL, or `owner/repository#number`. If the selected issue could refer to several PRs, add `pullRequest` to the candidate and identify the intended PR explicitly. When Dusk follows a link from an issue, it checks that the PR points back to the same issue. GitHub’s object IDs, repository names and numbers must agree. Only a direct Owner choice can select a merged PR for review at its verified head. The merge commit is separate evidence. A closed, unmerged PR or a later change in review state requires reconciliation.
 
-A pending selection appears in `payload.pending` and does not count as a managed task. Dusk retains up to 32 distinct prerequisites across GitHub blockers and explicit `requirements`. A blocker still needs proof if it disappears from the listing or you select the same PR through another link. Dusk checks the blocker’s object ID against the issue behind the delivery.
+A pending selection appears in `payload.pending` and does not count as a managed task. Dusk checks the GitHub object ID against the repository and PR number. If the same PR number now identifies a different object, Dusk holds the original selection and refuses to create a replacement.
+
+Dusk supports up to 32 distinct prerequisites across GitHub blockers and explicit `requirements`. A blocker still needs proof if it disappears from the listing or you select the same PR through another link. Even a refused alias can reveal a blocker on the original selection. If the selection itself exceeds the limit, stop and reconcile it. A shorter listing cannot clear that hold.
 
 For a delivery, name the issue and set `outcome` to `mergedDelivery`. Supply `delivery` and `head` together when you know the PR and its exact head commit. Dusk checks that the issue closed and the linked PR merged into the primary branch.
 
@@ -117,7 +121,7 @@ A routine `refresh` takes only `selection`. To supply proof, include the selecti
 1. **Before admission.** You can supply a missing delivery or correct the expected head of the same PR. Check the new revision and obtain fresh admission permission.
 2. **After admission.** If a new blocker appears, Dusk holds the assignment. Use `refresh` to prove that specific delivery. Dusk checks the PR, its head and its link to the blocker again on later reads. The accepted prerequisites, agreement and original assignment stay intact. A pause, revocation or pending assessment still applies.
 
-You cannot substitute another result, issue or previously named PR. A refresh spends no grant and starts no worker.
+Dusk remembers the identity of a dependency issue or nominated delivery PR as soon as it verifies that object, even if a later check fails. Identifying the PR does not prove delivery. A different object at the same number cannot take its place. A refresh spends no grant and starts no worker.
 
 ### 3.1. Permission documents
 
@@ -152,7 +156,7 @@ Each authorization command accepts its own document. Include `expected`, `scope`
 }
 ```
 
-1. **Optional delegated selection.** Use `authorize-selection` with a scope containing `project`, an array of `candidates` and an array of `exclusions` (issue or PR references). Supply one to 32 candidates. The use limit cannot exceed their count. Give `select` the resulting grant UUID in `grant` instead of `candidate`. Dusk filters out ineligible items, then prefers lower explicit `order`, higher `priority`, older PR creation time and stable ID. Dusk resolves the named target before choosing the lowest stable ID among equivalent reusable grants. An issue URL and a PR URL impose different constraints. A bare number can match a verified alias. Direct selection spends no delegated permission.
+1. **Optional delegated selection.** Use `authorize-selection` with a scope containing `project`, an array of `candidates` and an array of `exclusions` (issue or PR references). Supply one to 32 candidates. The use limit cannot exceed their count. Give `select` the resulting grant UUID in `grant` instead of `candidate`. Dusk compares aliases before ranking candidates. If two links to the same review disagree on the target, native blockers or a shared delivery check, Dusk skips that review. Extra requirements on just one candidate stay with it. Among eligible candidates Dusk prefers lower explicit `order`, higher `priority`, older PR creation time and stable ID. Dusk resolves the named target before choosing the lowest stable ID among equivalent reusable grants. An issue URL and a PR URL impose different constraints. A bare number can match a verified alias. Direct selection spends no delegated permission.
 2. **Admission.** Take `selection`, `revision` and `head` from the pending selection’s ID, revision and target head commit. Use `authorize-admission` with the reviewed agreement. Its receipt’s `reference` is the grant UUID. Then use `admit` with a fresh `expected`, the same `selection` and `revision`, and that UUID in `grant`. If a prerequisite changed, refresh and inspect the existing selection. Reassess the agreement against the new revision. A failed admission does not refund or repeat selection.
 3. **Optional assignment.** Only after separate authorization, use `authorize-assignment`. Its scope contains `task`, the task’s `revision`, `head`, `recipient` equal to the accepted `responsible` binding, `responsibility` set to `readOnlyReview` and the exact accepted `evidence` array. The receipt references the operation. The intent stays unsent. Any future dispatcher must recheck live authority and evidence before sending.
 
@@ -175,7 +179,7 @@ Set `TASK_ID` from the successful admission receipt’s `reference`. For any doc
 3. `pause` takes no input file. It suspends delegated spending and admission. An explicit selection is still possible. `revoke` takes a document containing `grant`. A pause or revocation uses the facts in the current transaction, even if unrelated decisions have committed since the request began. Neither command depends on a successful inspection.
 4. `resume` takes the current `expected` object. It rechecks each selection. If a read fails, that selection stays on hold until a fresh observation succeeds. Resuming never lifts a revocation.
 
-A failed read alone says nothing about an edit. Once Dusk verifies the linked issue, it keeps a SHA-256 fingerprint of its length-delimited UTF-8 title and body. A null body differs from an empty one. Dusk stores no comparison copies or diffs. A complete blocker listing can establish a hold even if Dusk cannot fetch the issue details. The hold stays until Dusk verifies the delivery.
+Once Dusk verifies the linked issue’s identity, it keeps a SHA-256 fingerprint of the length-delimited UTF-8 title and body. A null body differs from an empty one. An edit still counts if the issue has closed or another PR linking it fails checkout verification. A failed identity check alone cannot establish an edit. Dusk stores no comparison copies or diffs. A complete blocker listing can establish a hold even if Dusk cannot fetch the issue details.
 
 ### 3.3. Relay a checked assessment
 
@@ -202,16 +206,18 @@ The CLI prints each mutation’s request UUID to standard error before submissio
 ```
 
 1. **No verified service response.** Check the retained location and history. If the service is stopped, start it explicitly. Do not initialize another portfolio.
-2. **Delivery uncertain.** Closing the CLI or interrupting it after submission can lose the reply. Look up the request ID. If it is missing, inspect the current state and reconcile the effect before retrying. A missing reply alone cannot establish failure.
+2. **Missing output.** A command can finish even if the CLI cannot display the reply. Use `receipt` with the request ID printed on standard error. If the service has no receipt, inspect the current state and reconcile the effect before retrying. If only an inspection failed to display, repeat the read.
 3. **Committed or refused.** A receipt with a revision describes the durable decision at that revision. A refusal without a revision establishes no new durable decision. Check current authority separately. An assignment receipt never proves that a worker ran.
-4. **Uncertain initialization or paused start.** While the service is stopped, use `service recover-launch "$PORTFOLIO" "$HISTORY" "$REQUEST_ID"`. If it is running, use `receipt`. The launch reference must match the original directory and history. An old pause receipt does not reinstate the pause. To start paused, append `--paused` to `service start`. The service commits the pause before reconciliation. If the original intent cannot be reconciled, leave the launch stopped.
+4. **Uncertain initialization or paused start.** If receipt output failed or the reply was lost, keep the original launch reference and request ID. While the service is stopped, use `service recover-launch "$PORTFOLIO" "$HISTORY" "$REQUEST_ID"`. If it is running, use `receipt`. The launch reference must match the original directory and history. An old pause receipt does not reinstate the pause. To start paused, append `--paused` to `service start`. The service commits the pause before reconciliation. If the original intent cannot be reconciled, leave the launch stopped.
 5. **Unsafe or incompatible storage.** Preserve the original directory and its files. Stop on a missing database, wrong history, unexpected links or permissions, or an unsupported schema. Do not remove lock files, copy a different database into place or use initialization for recovery.
 
 ## 5. How the service makes a decision
 
 The CLI has no database connection. A private Unix socket checks the peer’s effective user and authenticates the connection using a per-launch capability. The Owner account, service environment, tools and filesystem are trusted. A process with full access to that account can impersonate the Owner.
 
-One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first. It rechecks the relevant state and grant, then saves the facts, evidence, uses, obligations and intent together. If a request depends on a permission revision that changed during discovery, the writer refuses it. It preserves newly observed edits and unresolved blockers without overwriting a newer assessment or verified delivery.
+One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first. It rechecks the relevant state and grant, then saves the facts, evidence, uses, obligations and intent together. If a request depends on a permission revision that changed during discovery, the writer refuses it.
+
+Two clients can start with the same snapshot and read GitHub in a different order. Dusk compares monotonic times at the relevant reads within that service run. An earlier observation cannot undo a later assessment or delivery proof. A later edit, reopened blocker or lost delivery link can still hold the assignment even when the request that found it was stale. A stale request cannot supply fresh permission or delivery credit.
 
 Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. Before writing, the service verifies the handle and file identity again, checks that the receipt sequence reaches the current revision and decodes each historical request and disposition. Incompatible history stops startup, including a paused start. There is no background scheduler or automatic worker dispatch.
 

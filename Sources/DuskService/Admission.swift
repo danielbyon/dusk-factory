@@ -124,10 +124,11 @@ private extension Proposal {
             candidates = input.findings.observed.filter { item in
                 let value = item.value
                 return value.ready && value.target.state == .open
+                    && !input.findings.observed.contains(where: item.contradicts)
                     && !facts.restricted(item.candidate, observed: value, project: project.id)
                     && !excluded.contains(value.target.number)
                     && !(value.issue.map { excluded.contains($0.number) } ?? false)
-                    && matches(value.target, in: order.project).isEmpty
+                    && matches(value, in: order.project).isEmpty
             }.sorted { lhs, rhs in
                 let a = lhs.candidate, b = rhs.candidate
                 if (a.order ?? .max) != (b.order ?? .max) { return (a.order ?? .max) < (b.order ?? .max) }
@@ -142,7 +143,7 @@ private extension Proposal {
         }
         guard let best = candidates.first else { throw DuskError.held }
         try validateTarget(best.value, project: project)
-        let existing = matches(best.value.target, in: order.project)
+        let existing = matches(best.value, in: order.project)
         if let prior = existing.first {
             guard existing.count == 1, prior.target == best.value.target,
                   prior.candidate.requirements == best.candidate.requirements else { throw DuskError.identity }
@@ -162,10 +163,8 @@ private extension Proposal {
         message = best.value.ready ? "Selection recorded." : "Selection pending prerequisites."
     }
 
-    func matches(_ target: Target, in project: String) -> [Selection] {
-        facts.selections.filter { prior in
-            prior.project == project && !Set(prior.target.aliases).isDisjoint(with: target.aliases)
-        }
+    func matches(_ value: ReviewObservation, in project: String) -> [Selection] {
+        facts.selections.filter { $0.project == project && $0.observation.overlaps(value) }
     }
 
     func validateTarget(_ value: ReviewObservation, project: Project) throws {
@@ -197,7 +196,8 @@ private extension Proposal {
             settingsRevision: facts.settingsRevision, effectiveSettings: try facts.project(choice.project),
             admissionGrant: permit.id, acceptedAt: input.time, revision: 1,
             baseline: choice.observation.issue.map {
-                AssessmentBaseline(issue: $0, revision: 1, assessedAt: input.time)
+                AssessmentBaseline(issue: $0, revision: 1, assessedAt: input.time,
+                                   issueReadOrder: input.findings.observed.first?.progress.issueReadOrder)
             })
         task = accepted
         use = GrantUse(grant: permit.id, operation: accepted.id, at: input.time)
@@ -233,31 +233,67 @@ private extension Proposal {
     }
 }
 
+private extension Check {
+    /// An interrupted read can fill an identity. It cannot supply a verified
+    /// head or turn a pending check into a passed check.
+    mutating func bind(issue id: String?, delivery reference: Delivery?) throws {
+        if let id {
+            guard issueID == nil || issueID == id else { throw DuskError.identity }
+            issueID = id
+        }
+        guard let reference else { return }
+        if let current = delivery {
+            guard current.item == reference.item, current.id == reference.id,
+                  current.head == nil || reference.head == nil || current.head == reference.head
+            else { throw DuskError.identity }
+            if current.head != nil { return }
+        }
+        delivery = reference
+    }
+}
+
 private extension Selection {
-    /// Missing detail can establish a hold, never a result. Store pending checks
-    /// in the same list used by inspection, refresh and admission.
+    /// Retain independently identified dependencies even when another check failed.
+    /// Only a native listing can add a requirement to the original selection.
+    mutating func retain(_ read: ObservationProgress, allowNomination: Bool) {
+        if read.sameIssue(as: self) {
+            observation.issue = read.issue
+            let pending = read.blockers.sorted { $0.key < $1.key }.map { key, id in
+                Check.pendingDelivery(key, issueID: id, reason: "Listed blocker needs delivery evidence.")
+            }
+            retainBlockers(pending)
+        }
+        guard read.samePull(as: self) else { return }
+        for index in observation.prerequisites.indices {
+            let key = observation.prerequisites[index].requirement
+            guard let identity = read.dependencies[key] else { continue }
+            do {
+                try observation.prerequisites[index].bind(
+                    issue: identity.issueID, delivery: allowNomination ? identity.delivery : nil)
+            } catch {
+                if gap != .prerequisiteLimit { gap = .identity }
+            }
+        }
+    }
+
     mutating func retainBlockers(_ pending: [Check]) {
-        var checks = observation.prerequisites
         for check in pending where !check.verified {
-            guard let id = check.issueID else { continue }
-            if let index = checks.firstIndex(where: { $0.requirement == check.requirement }) {
-                // An explicit requirement can predate its project mapping. Bind
-                // the first listed ID without replacing the requested outcome.
-                if let known = checks[index].issueID {
-                    if known != id { gap = .identity }
-                } else if !checks[index].verified {
-                    checks[index].issueID = id
+            guard check.issueID != nil else { continue }
+            if let index = observation.prerequisites.firstIndex(where: { $0.requirement == check.requirement }) {
+                do {
+                    try observation.prerequisites[index].bind(issue: check.issueID, delivery: check.delivery)
+                } catch {
+                    if gap != .prerequisiteLimit { gap = .identity }
                 }
                 continue
             }
             guard check.outcome == .mergedDelivery else { continue }
-            guard checks.count < Requirement.limit else {
-                gap = .observation
-                return
+            guard observation.prerequisites.count < Requirement.limit else {
+                gap = .prerequisiteLimit
+                continue
             }
-            checks.append(check)
+            observation.prerequisites.append(check)
         }
-        observation.prerequisites = checks
     }
 }
 
@@ -269,15 +305,9 @@ private extension ReviewObservation {
             guard let index = prerequisites.firstIndex(where: { $0.requirement == old.requirement })
             else { throw DuskError.observation }
             let check = prerequisites[index]
-            if let id = old.issueID {
-                if let current = check.issueID, current != id { throw DuskError.identity }
-                guard check.issueID != nil || !check.verified else { throw DuskError.identity }
-                prerequisites[index].issueID = id
-            }
-            if let proof = old.delivery {
-                if let current = check.delivery, current != proof { throw DuskError.identity }
-                prerequisites[index].delivery = proof
-            }
+            guard old.issueID == nil || check.issueID != nil || !check.verified else { throw DuskError.identity }
+            try prerequisites[index].bind(issue: old.issueID, delivery: old.delivery)
+            if old.verified && check.verified { prerequisites[index].proofReadOrder = old.proofReadOrder }
         }
     }
 }
@@ -297,36 +327,54 @@ extension Proposal {
                   let live = current.selections.first(where: { $0.id == prior.id }),
                   live.target == observed.target else { continue }
             var state = Reconciled(selection: live)
+            let selectionID = prior.id
+            let earlier = facts.tasks.first { $0.selection == selectionID }
+            var active = current.tasks.first { $0.selection == selectionID }
+            // A snapshot can precede an assessment while its issue read follows it.
+            // Compare monotonic order only for evidence committed since this snapshot.
+            let currentOrder = active?.baseline?.issueReadOrder
+            let intervening = currentOrder != earlier?.baseline?.issueReadOrder ? currentOrder : nil
+            var evidence = input.findings.observed.map(\.progress)
+            if let partial = input.findings.interruptedIssues[selectionID] { evidence.append(partial) }
+            var superseded = false
+            for sample in evidence where sample.sameIssue(as: live) {
+                guard let issue = sample.issue, let order = sample.issueReadOrder else { continue }
+                superseded = intervening.map { $0 > order } ?? false
+                if issue != prior.observation.issue || issue != live.observation.issue { sawChange = true }
+                guard !superseded, issue != state.selection.observation.issue, var task = active else { continue }
+                state.selection.observation.issue = issue
+                recordEdit(&task, order: order)
+                active = task
+                state.task = task
+                state.reassessment = assessmentObligation(task, selection: state.selection)
+            }
+            // A new proof can race a refresh that started without its delivery
+            // reference. Only the order of the actual dependency reads tells us
+            // whether that proof already accounted for a negative observation.
+            for proof in live.observation.prerequisites where proof.verified {
+                let priorCheck = prior.observation.prerequisites.first { $0.requirement == proof.requirement }
+                for sample in evidence where sample.samePull(as: live) {
+                    guard let detail = sample.dependencies[proof.requirement], detail.contradicts(proof)
+                    else { continue }
+                    sawChange = true
+                    if let order = proof.proofReadOrder, priorCheck?.proofReadOrder != order,
+                       order > detail.readOrder { continue }
+                    state.selection.gap = state.selection.gap ?? .observation
+                }
+            }
             let pending = observed.observation.prerequisites.filter {
                 !$0.verified && !prior.observation.prerequisites.contains($0)
             }
             if !pending.isEmpty || observed.gap != nil {
                 sawChange = true
-                // Fill a missing identity or add a new blocker. An intervening
-                // delivery or identity binding takes precedence over the stale read.
-                let bound = Set(live.observation.prerequisites.compactMap {
-                    $0.verified || $0.issueID != nil ? $0.requirement : nil
-                })
-                state.selection.retainBlockers(pending.filter { !bound.contains($0.requirement) })
-                if live.revision == prior.revision {
+                let verified = Set(live.observation.prerequisites.filter(\.verified).map(\.requirement))
+                state.selection.retainBlockers(pending.filter { !verified.contains($0.requirement) })
+                if observed.gap == .prerequisiteLimit { state.selection.gap = .prerequisiteLimit }
+                if live.revision == prior.revision && !superseded {
                     state.selection.gap = state.selection.gap ?? observed.gap
-                    if pending.contains(where: { check in
-                        live.observation.prerequisites.contains { $0.requirement == check.requirement && $0.verified }
-                    }) { state.selection.gap = state.selection.gap ?? .observation }
-                }
-            }
-            if let before = facts.tasks.first(where: { $0.selection == prior.id }),
-               let baseline = before.baseline, let changes = read.task?.baseline?.changes,
-               changes > baseline.changes {
-                sawChange = true
-                // A more recent edit or assessment already advanced the task.
-                if var active = current.tasks.first(where: { $0.id == before.id }), active == before {
-                    active.baseline?.changes = changes
-                    active.baseline?.lastChangeAt = input.time
-                    active.revision += changes - baseline.changes
-                    state.selection.observation.issue = observed.observation.issue
-                    state.task = active
-                    state.reassessment = assessmentObligation(active, selection: state.selection)
+                    if pending.contains(where: { verified.contains($0.requirement) }) {
+                        state.selection.gap = state.selection.gap ?? .observation
+                    }
                 }
             }
             if state.selection != live || state.task != nil {
@@ -354,10 +402,14 @@ private extension Proposal {
             var seen = false
             for result in findings.observed {
                 guard !known.isDisjoint(with: result.candidate.numbers)
-                        || !Set(choice.target.aliases).isDisjoint(with: result.value.target.aliases) else { continue }
-                let conflicting = seen && state.selection.observation != result.value
-                let hold = conflicting ? DuskError.observation : (seen ? state.selection.gap : nil)
-                update(&state, from: result, gap: hold)
+                        || choice.observation.overlaps(result.value) else { continue }
+                let previous = state.selection
+                update(&state, from: result, gap: seen ? previous.gap : nil)
+                // Compare reconciled checks. Re-reading the same proof through an
+                // alias must not turn a later read time into a different result.
+                if seen && previous.observation != state.selection.observation {
+                    state.selection.gap = state.selection.gap ?? .observation
+                }
                 seen = true
             }
             if let failed = findings.failedCandidate,
@@ -382,6 +434,7 @@ private extension Proposal {
     func update(_ state: inout Reconciled, from result: Observed?, gap: DuskError?) {
         let prior = state.selection
         let old = prior.observation
+        let progress = result?.progress ?? input.findings.interruptedIssues[prior.id]
         var choice = prior
         do {
             guard let result else { throw gap ?? DuskError.observation }
@@ -413,29 +466,33 @@ private extension Proposal {
         } catch {
             choice = prior
             choice.gap = error as? DuskError ?? .observation
-            // A conflicting alias cannot impose its own requirements. A verified
-            // native dependency observed during that same read still needs proof.
-            let linked = result == nil ? input.findings.interruptedIssues[choice.id] : result?.linkedIssue
-            if let linked, linked.matches(prior) {
-                choice.observation.issue = linked.issue
-                let pending = linked.blockers.sorted { $0.key < $1.key }.map { key, id in
-                    Check.pendingDelivery(key, issueID: id, reason: "Listed blocker needs delivery evidence.")
-                }
-                choice.retainBlockers(pending)
+            if let progress {
+                let alias = result?.candidate ?? input.findings.failedCandidate
+                let ownTerms = alias == nil || alias?.requirements == prior.candidate.requirements
+                let supplyingProof: Bool
+                if case .refresh = input.instruction.change { supplyingProof = true } else { supplyingProof = false }
+                choice.retain(progress, allowNomination: ownTerms || supplyingProof)
             }
         }
+        // An empty listing cannot disprove a known dependency that did not fit.
+        if prior.gap == .prerequisiteLimit { choice.gap = .prerequisiteLimit }
         if choice != prior { choice.revision += 1 }
         state.selection = choice
         guard var active = state.task else { return }
         if old.issue != choice.observation.issue {
-            active.revision += 1
-            active.baseline?.changes += 1
-            active.baseline?.lastChangeAt = input.time
+            recordEdit(&active, order: progress?.issueReadOrder)
             state.task = active
         }
         if active.needsAssessment(choice) {
             state.reassessment = assessmentObligation(active, selection: choice)
         }
+    }
+
+    func recordEdit(_ task: inout ReviewTask, order: UInt64?) {
+        task.revision += 1
+        task.baseline?.changes += 1
+        task.baseline?.lastChangeAt = input.time
+        task.baseline?.issueReadOrder = order
     }
 
     func assessmentObligation(_ task: ReviewTask, selection: Selection) -> Obligation {
@@ -465,6 +522,7 @@ private extension Proposal {
         else { throw DuskError.unauthorized }
         baseline.issue = record.issue
         baseline.assessedChanges = baseline.changes
+        baseline.issueReadOrder = input.findings.observed.first?.progress.issueReadOrder
         baseline.assessedAt = record.assessedAt
         baseline.revision += 1
         baseline.materialHold = record.finding == .material

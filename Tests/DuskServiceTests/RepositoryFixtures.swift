@@ -161,7 +161,7 @@ struct RepositoryFixture: Sendable {
     }
 
     func observe(_ project: Project, candidate: Candidate? = nil) throws -> ReviewObservation {
-        var linked: LinkedIssue?
+        var linked: ObservationProgress?
         return try RepositoryClient.using(tools).observe(project, candidate ?? self.candidate, [project], &linked)
     }
 
@@ -173,15 +173,18 @@ struct RepositoryFixture: Sendable {
         case "$1" in
           user) file=account ;;
           repos/example/review) file=repository ;;
-          repos/example/review/branches/main) file=branch ;;
+          repos/example/dependency) file=dependency ;;
+          repos/example/review/branches/main|repos/example/dependency/branches/main) file=branch ;;
           repos/fork/review) file=fork ;;
           repos/example/review/git/commits/*|repos/fork/review/git/commits/*)
             file=commit
             if test -f "$HOME/merge-${1##*/}"; then file="merge-${1##*/}"; fi ;;
           repos/example/review/pulls/7) file=pull7 ;;
-          repos/example/review/pulls/8) file=pull8 ;;
+          repos/example/review/pulls/8|repos/example/dependency/pulls/8) file=pull8 ;;
+          repos/example/review/pulls/9) file=pull9 ;;
           repos/example/review/issues/17) file=issue17 ;;
-          repos/example/review/issues/22) file=issue22 ;;
+          repos/example/review/issues/23) file=issue23 ;;
+          repos/example/review/issues/22|repos/example/dependency/issues/22) file=issue22 ;;
           --paginate)
             test "$2" = --slurp || exit 82
             case "$3" in
@@ -189,7 +192,8 @@ struct RepositoryFixture: Sendable {
               'repos/example/review/issues/22/dependencies/blocked_by?per_page=100') ;;
               *) exit 82 ;;
             esac
-            file=blockers ;;
+            file=blockers
+            if test -f "$HOME/next" && /usr/bin/grep -qx blockers "$HOME/reads"; then file=next; fi ;;
           graphql)
             case "$3" in
               "query=query("*closingIssuesReferences*) prefix=links ;;
@@ -197,7 +201,7 @@ struct RepositoryFixture: Sendable {
               *) exit 83 ;;
             esac
             for arg in "$@"; do
-              case "$arg" in number=7) file="$prefix"7 ;; number=8) file="$prefix"8 ;; number=17) file="$prefix"17 ;; esac
+              case "$arg" in number=7) file="$prefix"7 ;; number=8) file="$prefix"8 ;; number=9) file="$prefix"9 ;; number=17) file="$prefix"17 ;; esac
             done ;;
           *) printf 'unexpected\n' >> "$HOME/reads"; exit 84 ;;
         esac

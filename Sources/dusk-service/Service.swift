@@ -9,7 +9,7 @@ struct Service {
             try await ServiceMain.run(Array(CommandLine.arguments.dropFirst()))
         } catch {
             let message = (error as? DuskError ?? .storage).rawValue
-            FileHandle.standardError.write(Data((message + "\n").utf8))
+            try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
             exit(1)
         }
     }

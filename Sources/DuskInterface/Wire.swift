@@ -22,6 +22,7 @@ package enum DuskError: String, Error, Codable, Sendable {
     case wrongHistory = "The portfolio history differs from the launch reference."
     case unsafeOpen = "SQLite could not verify the original file and required access mode."
     case unavailable = "No verified service response. Inspect the service or start it explicitly."
+    case launchOutput = "Could not display the receipt. Use dusk service recover-launch with the original directory, history and request ID."
     case unauthorized = "The Owner connection could not be authenticated."
     case uncertain = "Delivery uncertain. Recover the receipt before issuing another instruction."
     case conflict = "The request ID already identifies different contents or preconditions."
@@ -31,6 +32,7 @@ package enum DuskError: String, Error, Codable, Sendable {
     case identity = "GitHub or checkout identity changed. Reconcile the mapping before continuing."
     case observation = "Incomplete external evidence. Check the account, repository and prerequisites."
     case authority = "No single current grant covers this operation."
+    case prerequisiteLimit = "More than 32 prerequisites apply. Reconcile the selection before continuing."
     case held = "The action is restricted. Inspect the outstanding gates."
 }
 

@@ -77,7 +77,7 @@ struct Evidence: Codable, Sendable {
     let observedAt: Int64
     let sourceRevision: Int
     let observations: [ReviewObservation]
-    var interruptedIssues: [UUID: LinkedIssue]?
+    var interruptedIssues: [UUID: ObservationProgress]?
     let gap: DuskError?
     let rechecked: [UUID]
     let holds: [String: DuskError]

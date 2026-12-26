@@ -70,12 +70,12 @@ extension RepositoryClient {
     static func using(_ tools: ObservationTools) -> RepositoryClient {
         RepositoryClient(
             register: { try GitHub(tools: tools).register($0, prior: $1) },
-            observe: { try GitHub(tools: tools).observe($0, candidate: $1, projects: $2, linkedIssue: &$3) })
+            observe: { try GitHub(tools: tools).observe($0, candidate: $1, projects: $2, progress: &$3) })
     }
 
     static let live = RepositoryClient(
         register: { try GitHub(tools: ObservationTools()).register($0, prior: $1) },
-        observe: { try GitHub(tools: ObservationTools()).observe($0, candidate: $1, projects: $2, linkedIssue: &$3) })
+        observe: { try GitHub(tools: ObservationTools()).observe($0, candidate: $1, projects: $2, progress: &$3) })
 }
 
 // GitHub response types stay private. In particular, no Codable evidence model can retain the
@@ -274,7 +274,7 @@ private struct GitHub {
     }
 
     func observe(
-        _ project: Project, candidate: Candidate, projects: [Project], linkedIssue: inout LinkedIssue?
+        _ project: Project, candidate: Candidate, projects: [Project], progress: inout ObservationProgress?
     ) throws -> ReviewObservation {
         let repo = project.repository
         try GitHubItem.validate(candidate, repository: repo.name)
@@ -319,25 +319,22 @@ private struct GitHub {
             guard links.count <= 1 else { throw DuskError.identity }
             linked = links.first
         }
-        var digest: IssueDigest?
+        var read = ObservationProgress(repository: repo.id, pullID: pull.node_id, number: pull.number)
+        defer { progress = read }
         var requirements = candidate.requirements
-        var blockers: [String: String] = [:]
         if let linked {
             guard linked.repository.nameWithOwner == repo.name, linked.number > 0, linked.id.isMeaningful,
                   selected.issueID == nil || selected.issueID == linked.id else { throw DuskError.identity }
             let path = "repos/\(repo.name)/issues/\(linked.number)"
             let issue: Issue = try query([path])
             guard issue.fingerprint.id == linked.id, issue.fingerprint.number == linked.number,
-                  issue.repositoryURL == "https://api.github.com/repos/" + repo.name,
-                  issue.state == "open" || (pull.merged && issue.state == "closed") else { throw DuskError.identity }
-            digest = issue.fingerprint
-            // A later read can fail independently. This identifies only the issue and
-            // the verified link, never a new target, prerequisite or permission.
-            linkedIssue = LinkedIssue(repository: repo.id, pullID: pull.node_id, number: pull.number,
-                                      issue: issue.fingerprint)
+                  issue.repositoryURL == "https://api.github.com/repos/" + repo.name else { throw DuskError.identity }
+            read.record(issue.fingerprint)
+            guard issue.state == "open" || (pull.merged && issue.state == "closed") else { throw DuskError.identity }
             let pages: [[Issue]] = try query(["--paginate", "--slurp", path + "/dependencies/blocked_by?per_page=100"])
             guard !pages.isEmpty else { throw DuskError.observation }
-            var known = try Set(requirements.map { try GitHubItem($0.issue).key })
+            var blockers: [String: String] = [:]
+            var keysByID: [String: String] = [:]
             for blocker in pages.joined() {
                 let prefix = "https://api.github.com/repos/"
                 guard blocker.repositoryURL.hasPrefix(prefix) else { throw DuskError.identity }
@@ -345,19 +342,20 @@ private struct GitHub {
                 let id = blocker.fingerprint.id
                 guard id.isMeaningful, (try? GitHubItem(key).key) == key,
                       blockers[key] == nil || blockers[key] == id,
-                      !blockers.contains(where: { $0.key != key && $0.value == id }) else { throw DuskError.identity }
+                      keysByID[id] == nil || keysByID[id] == key else { throw DuskError.identity }
                 blockers[key] = id
-                if known.insert(key).inserted {
-                    guard requirements.count < Requirement.limit else { throw DuskError.observation }
-                    requirements.append(Requirement(issue: key, outcome: .mergedDelivery))
-                }
+                keysByID[id] = key
             }
-            // Publish only a complete, consistent listing. A missing issue detail
-            // cannot prove delivery or make a known blocker disappear.
-            linkedIssue?.blockers = blockers
+            // The native listing belongs to the issue. An alias can run out of
+            // space for its own terms without invalidating the listing.
+            read.blockers = blockers
+            let known = try Set(requirements.map { try GitHubItem($0.issue).key })
+            let added = blockers.keys.filter { !known.contains($0) }.sorted()
+            guard requirements.count + added.count <= Requirement.limit else { throw DuskError.observation }
+            requirements += added.map { Requirement(issue: $0, outcome: .mergedDelivery) }
         }
         let checks = try requirements.map {
-            try check($0, projects: projects, account: project.account, blockers: blockers)
+            try check($0, projects: projects, account: project.account, read: &read)
         }
         let base = try side(pull.base)
         let head = try side(pull.head)
@@ -365,8 +363,8 @@ private struct GitHub {
         guard checkout == project.checkout, checkout.commit == head.commit,
               checkout.tree == head.tree else { throw DuskError.identity }
         let target = Target(repository: repo.id, pullID: pull.node_id, number: pull.number,
-                            base: base, head: head, checkout: checkout, issueID: digest?.id, state: state)
-        return ReviewObservation(target: target, created: pull.created_at, issue: digest, prerequisites: checks)
+                            base: base, head: head, checkout: checkout, issueID: read.issue?.id, state: state)
+        return ReviewObservation(target: target, created: pull.created_at, issue: read.issue, prerequisites: checks)
     }
 
     func side(_ side: Pull.Side) throws -> PullSide {
@@ -402,10 +400,10 @@ private struct GitHub {
     }
 
     func check(
-        _ required: Requirement, projects: [Project], account: String, blockers: [String: String]
+        _ required: Requirement, projects: [Project], account: String, read: inout ObservationProgress
     ) throws -> Check {
         let item = try GitHubItem(required.issue)
-        var issueID = blockers[item.key]
+        var issueID = read.blockers[item.key]
         guard required.outcome == .mergedDelivery, required.result == nil else {
             guard let result = required.result else { throw DuskError.invalidInput }
             return Check(requirement: item.key, result: result, verified: false,
@@ -413,7 +411,15 @@ private struct GitHub {
                          next: "Keep this selection pending until independent evidence can be verified.", issueID: issueID)
         }
         func pending(_ reason: String) -> Check {
-            .pendingDelivery(item.key, issueID: issueID, reason: reason)
+            var check = Check.pendingDelivery(item.key, issueID: issueID, reason: reason)
+            check.delivery = read.dependencies[item.key]?.delivery
+            if check.delivery != nil {
+                // Record a failed check only for the nominated delivery and expected head.
+                // Missing proof input says nothing about a concurrent successful check.
+                read.dependencies[item.key]?.rejectedHead = required.head
+                read.dependencies[item.key]?.readOrder = DispatchTime.now().uptimeNanoseconds
+            }
+            return check
         }
         guard let project = projects.first(where: { $0.repository.name == item.repository }),
               project.account == account else { return pending("Missing verified project mapping.") }
@@ -424,6 +430,8 @@ private struct GitHub {
               issue.fingerprint.id.isMeaningful, issueID == nil || issueID == issue.fingerprint.id
         else { throw DuskError.identity }
         issueID = issue.fingerprint.id
+        let detail = ObservationProgress.Dependency(issueID: issue.fingerprint.id, closed: issue.state == "closed")
+        read.dependencies[item.key] = detail
         guard issue.state == "closed" else { return pending("Blocking issue is open.") }
         guard let delivery = required.delivery, let expected = required.head else {
             return pending("Closure alone does not verify delivery.")
@@ -431,7 +439,10 @@ private struct GitHub {
         let link = try GitHubItem(delivery, repository: item.repository)
         let pull: Pull = try query(["\(path)/pulls/\(link.number)"])
         guard pull.number == link.number, pull.base.repo.id == project.repository.id,
-              pull.base.repo.full_name == item.repository, pull.base.ref == project.primaryBranch,
+              pull.base.repo.full_name == item.repository, pull.node_id.isMeaningful,
+              pull.head.sha.isObjectID else { throw DuskError.identity }
+        read.dependencies[item.key]?.delivery = .init(item: link.key, id: pull.node_id, head: nil)
+        guard pull.base.ref == project.primaryBranch,
               pull.state == "closed", pull.merged, let merge = pull.merge_commit_sha, merge.isObjectID,
               pull.head.sha == expected else { return pending("The expected linked delivery is unverified.") }
         let matches = try linkedIssues(pull).filter {
@@ -443,6 +454,7 @@ private struct GitHub {
         return Check(requirement: item.key, result: "Linked merged delivery", verified: true,
                      evidence: "\(link.key) at \(expected) merged as \(merge)", next: "Recheck on refresh.",
                      outcome: .mergedDelivery, issueID: issueID,
-                     delivery: .init(item: link.key, id: pull.node_id, head: expected))
+                     delivery: .init(item: link.key, id: pull.node_id, head: expected),
+                     proofReadOrder: detail.readOrder)
     }
 }

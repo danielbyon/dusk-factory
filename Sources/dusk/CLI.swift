@@ -40,11 +40,20 @@ struct CLI {
             }
             let request = OwnerRequest(command: command, input: data, requestID: id)
             let reply = try OwnerChannel.perform(request, on: reference)
-            try render(reply, json: json)
+            do {
+                try render(reply, json: json)
+            } catch {
+                // The service has replied. Repeating a mutation to see its output can apply it twice.
+                let message = (reply.requestID ?? id).map {
+                    "Could not display the reply. Use dusk receipt with request \($0) before retrying."
+                } ?? "Could not display the inspection. Retry this read."
+                try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
+                exit(1)
+            }
             if reply.kind == .refused || reply.kind == .uncertain { exit(1) }
         } catch {
             let reason = (error as? DuskError ?? .invalidInput).rawValue
-            FileHandle.standardError.write(Data((reason + "\n").utf8))
+            try? FileHandle.standardError.write(contentsOf: Data((reason + "\n").utf8))
             exit(1)
         }
     }
@@ -84,33 +93,36 @@ struct CLI {
         if let payload = reply.payload {
             fields["payload"] = try JSONSerialization.jsonObject(with: payload)
         }
+        let bytes: Data
         if json {
-            let bytes = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
-            try FileHandle.standardOutput.write(contentsOf: bytes + Data([10]))
+            bytes = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+                + Data([10])
         } else {
-            print(reply.message)
+            var text = reply.message + "\n"
             fields.removeValue(forKey: "message")
-            show(fields, indent: "")
+            show(fields, indent: "", to: &text)
+            bytes = Data(text.utf8)
         }
+        try FileHandle.standardOutput.write(contentsOf: bytes)
     }
 
-    private static func show(_ value: Any, indent: String) {
+    private static func show(_ value: Any, indent: String, to text: inout String) {
         switch value {
         case let record as [String: Any]:
-            if !indent.isEmpty { print() }
+            if !indent.isEmpty { print(to: &text) }
             for key in record.keys.sorted() {
                 guard let item = record[key] else { continue }
-                print("\(indent)\(key)", terminator: "  ")
-                show(item, indent: indent + "  ")
+                print("\(indent)\(key)", terminator: "  ", to: &text)
+                show(item, indent: indent + "  ", to: &text)
             }
         case let list as [Any]:
-            if list.isEmpty { print("[]") }
+            if list.isEmpty { print("[]", to: &text) }
             for (index, item) in list.enumerated() {
-                print("\n\(indent)\(index + 1).")
-                show(item, indent: indent + "  ")
+                print("\n\(indent)\(index + 1).", to: &text)
+                show(item, indent: indent + "  ", to: &text)
             }
         default:
-            print(value)
+            print(value, to: &text)
         }
     }
 }

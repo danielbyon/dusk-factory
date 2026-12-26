@@ -46,6 +46,11 @@ public enum ServiceMain {
     }
 
     private static func output(_ receipt: Reply) throws {
-        try FileHandle.standardOutput.write(contentsOf: Wire.encode(receipt) + Data([10]))
+        do {
+            try FileHandle.standardOutput.write(contentsOf: Wire.encode(receipt) + Data([10]))
+        } catch {
+            // The launch receipt already exists, even if the caller lost its output.
+            throw DuskError.launchOutput
+        }
     }
 }

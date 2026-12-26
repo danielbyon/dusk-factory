@@ -134,6 +134,8 @@ struct Check: Codable, Equatable, Sendable {
     var outcome: Requirement.Outcome?
     var issueID: String?
     var delivery: Delivery?
+    // Only compare this sample with reads that overlapped the same writer's proof.
+    var proofReadOrder: UInt64?
 
     static func pendingDelivery(_ key: String, issueID: String?, reason: String) -> Self {
         Check(requirement: key, result: "Linked merged delivery", verified: false, evidence: reason,
@@ -141,12 +143,12 @@ struct Check: Codable, Equatable, Sendable {
               outcome: .mergedDelivery, issueID: issueID)
     }
 
-    /// Keep the verified reference separate from the accepted selection. Later reads
-    /// must check the same PR, including when the blocker is no longer listed.
+    /// Bind the nominated PR as soon as it is identified. Only a complete
+    /// delivery proof pins a head. A pending nomination can still correct it.
     struct Delivery: Codable, Equatable, Sendable {
         let item: String
         let id: String
-        let head: String
+        let head: String?
     }
 }
 
@@ -212,6 +214,10 @@ struct AssessmentBaseline: Codable, Equatable, Sendable {
     // Two observed edits can restore the previous digest, even in the same second.
     // Only a checked assessment covers those observations.
     var assessedChanges: Int?
+
+    // Compare only changes made by this writer since an in-flight job took
+    // its snapshot. This monotonic reading has no meaning across launches.
+    var issueReadOrder: UInt64?
 
     var pendingChanges: Bool { changes != (assessedChanges ?? 0) }
 }

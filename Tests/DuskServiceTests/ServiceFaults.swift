@@ -652,3 +652,55 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: invalid))
     }
 }
+
+extension ServiceFaults {
+    @Test(arguments: [false, true])
+    func recoverDecisionAfterOutputFailure(_ json: Bool) throws {
+        let fixture = try RunningFixture()
+        let service = try fixture.start()
+        let arguments = (json ? ["--json"] : []) + ["pause"] + fixture.location
+        let result = try ControlledProcess(
+            Fixture.executable("dusk"), arguments, directory: fixture.source.folder,
+            environment: fixture.source.environment, rejectOutput: true).wait()
+        let diagnostic = String(decoding: result.stderr, as: UTF8.self)
+        let line = try #require(diagnostic.split(separator: "\n").first)
+        let id = try #require(UUID(uuidString: String(line.dropFirst("Request ".count))))
+        #expect(result.status == 1 && result.stdout.isEmpty)
+        #expect(diagnostic.contains("dusk receipt"))
+        #expect(!diagnostic.contains(DuskError.invalidInput.rawValue))
+        let receipt = try fixture.receipt(id)
+        #expect(receipt.kind == .committed && receipt.requestID == id)
+        let view = try fixture.inspect()
+        #expect(view.paused && view.revision == receipt.revision)
+        #expect(try service.wait(stopping: true).status == 0)
+    }
+
+    @Test func recoverLaunchAfterOutputFailure() throws {
+        let directory = try Fixture().root
+        let tool = Fixture.executable("dusk")
+        let cwd = directory.deletingLastPathComponent()
+        var history: UUID?
+        for phase in ["init", "start"] {
+            var args = ["service", phase, directory.path]
+            if let history { args += [history.uuidString, "--paused"] }
+            let result = try ControlledProcess(tool, args, directory: cwd, rejectOutput: true).wait()
+            let diagnostic = String(decoding: result.stderr, as: UTF8.self)
+            let line = try #require(diagnostic.split(separator: "\n").first)
+            let fields = line.components(separatedBy: " request ")
+            try #require(fields.count == 2)
+            let reference = try JSONDecoder().decode(PortfolioReference.self, from: Data(fields[0].utf8))
+            let request = try #require(UUID(uuidString: fields[1]))
+            if let history { #expect(reference.history == history) }
+            history = reference.history
+            #expect(result.status == 1 && result.stdout.isEmpty)
+            #expect(diagnostic.contains("dusk service recover-launch"))
+            #expect(!diagnostic.contains(DuskError.storage.rawValue))
+            let recovery = ["service", "recover-launch", directory.path, reference.history.uuidString, fields[1]]
+            let recovered = try ControlledProcess(tool, recovery, directory: cwd).wait()
+            let reply = try JSONDecoder().decode(Reply.self, from: recovered.stdout)
+            #expect(recovered.status == 0 && reply.kind == .committed && reply.requestID == request)
+            let records = try Portfolio(reference).load()
+            #expect(records.paused == (phase == "start") && records.revision == reply.revision)
+        }
+    }
+}

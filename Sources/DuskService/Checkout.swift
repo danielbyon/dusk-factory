@@ -1,6 +1,7 @@
 import Darwin
 import DuskInterface
 import Foundation
+import SystemConfiguration
 
 /// Resolve tools from the service environment. The checkout supplies neither a command string
 /// nor the working directory of the service. Never return subprocess output in a diagnostic.
@@ -130,6 +131,16 @@ struct ObservationTools: Sendable {
         }
     }
 
+    /// The configured Mac name is one local DNS label. A network-derived alias
+    /// can change between service processes even when the checkout has not moved.
+    static func hostName(_ label: String?) throws -> String {
+        guard let label, (1...63).contains(label.utf8.count),
+              label.first != "-", label.last != "-",
+              label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
+        else { throw DuskError.identity }
+        return label.lowercased() + ".local"
+    }
+
     func checkout(root: String, repository: String) throws -> Checkout {
         guard root.hasPrefix("/"), !root.utf8.contains(0),
               FileIdentity.canonical(root),
@@ -175,7 +186,8 @@ struct ObservationTools: Sendable {
               [gitDirectory, common].allSatisfy(FileIdentity.canonical)
         else { throw DuskError.identity }
         return Checkout(
-            host: ProcessInfo.processInfo.hostName, root: root, gitDirectory: gitDirectory,
+            host: try Self.hostName(SCDynamicStoreCopyLocalHostName(nil) as String?),
+            root: root, gitDirectory: gitDirectory,
             commonDirectory: common, branch: try read("rev-parse", "--abbrev-ref", "HEAD"),
             origin: origin, commit: ids[0], tree: ids[1])
     }

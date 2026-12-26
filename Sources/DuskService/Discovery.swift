@@ -6,21 +6,50 @@ import Foundation
 /// safe to retain as evidence, never raw issue responses or diagnostic output from tools.
 struct RepositoryClient: Sendable {
     let register: @Sendable (Registration, [Checkout]) throws -> [Project]
-    let observe: @Sendable (Project, Candidate, [Project], inout LinkedIssue?) throws -> ReviewObservation
+    let observe: @Sendable (Project, Candidate, [Project], inout ObservationProgress?) throws -> ReviewObservation
 }
 
-/// A linked issue can be authenticated before the rest of the review is observable.
-struct LinkedIssue: Codable, Sendable {
+/// Keep authenticated facts that survive failure of a later read. A dependency
+/// identity can constrain a retry, but cannot establish a successful delivery.
+struct ObservationProgress: Codable, Sendable {
+    struct Dependency: Codable, Sendable {
+        let issueID: String
+        let closed: Bool
+        var readOrder: UInt64 = DispatchTime.now().uptimeNanoseconds
+        var delivery: Check.Delivery?
+        var rejectedHead: String?
+
+        func contradicts(_ proof: Check) -> Bool {
+            guard closed && issueID == proof.issueID else { return true }
+            guard let nomination = delivery, let verified = proof.delivery,
+                  nomination.item == verified.item else { return false }
+            return nomination.id != verified.id || (rejectedHead != nil && rejectedHead == verified.head)
+        }
+    }
+
     let repository: Int64
     let pullID: String
     let number: Int
-    let issue: IssueDigest
+    var issue: IssueDigest?
+    var issueReadOrder: UInt64?
     var blockers: [String: String] = [:]
+    var dependencies: [String: Dependency] = [:]
 
-    func matches(_ selection: Selection) -> Bool {
+    mutating func record(_ digest: IssueDigest) {
+        issue = digest
+        // Sample at the authenticated read, before waiting for the rest of GitHub or Git.
+        issueReadOrder = DispatchTime.now().uptimeNanoseconds
+    }
+
+    func samePull(as selection: Selection) -> Bool {
         let target = selection.target
         return repository == target.repository && pullID == target.pullID && number == target.number
-            && issue.id == target.issueID && issue.number == selection.observation.issue?.number
+    }
+
+    func sameIssue(as selection: Selection) -> Bool {
+        guard let issue else { return false }
+        return repository == selection.target.repository && issue.id == selection.target.issueID
+            && issue.number == selection.observation.issue?.number
     }
 }
 
@@ -28,12 +57,34 @@ struct Observed: Sendable {
     let candidate: Candidate
     let value: ReviewObservation
     let selection: UUID?
-    let nativeBlockers: [String: String]
+    let progress: ObservationProgress
 
-    var linkedIssue: LinkedIssue? {
-        guard let issue = value.issue else { return nil }
-        return LinkedIssue(repository: value.target.repository, pullID: value.target.pullID,
-                           number: value.target.number, issue: issue, blockers: nativeBlockers)
+    /// A delegated choice must agree with the other reads of that objective.
+    /// Independent terms apply only to the designation that requested them.
+    func contradicts(_ other: Self) -> Bool {
+        let rhs = other.value
+        guard value.overlaps(rhs) else { return false }
+        guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created,
+              progress.blockers == other.progress.blockers else { return true }
+        // Repository observation already normalized each issue key. Compare shared
+        // evidence by key, regardless of spelling or order in the two requests.
+        return value.prerequisites.contains { check in
+            guard let peer = rhs.prerequisites.first(where: { $0.requirement == check.requirement })
+            else { return false }
+            if let lhs = check.issueID, let rhs = peer.issueID, lhs != rhs { return true }
+            if let lhs = check.delivery, let rhs = peer.delivery, lhs.item == rhs.item, lhs.id != rhs.id {
+                return true
+            }
+            return check.outcome == peer.outcome && check.result == peer.result && check.verified != peer.verified
+        }
+    }
+}
+
+extension ReviewObservation {
+    func overlaps(_ other: Self) -> Bool {
+        target.repository == other.target.repository
+            && (!numbers.isDisjoint(with: other.numbers)
+                || !Set(target.aliases).isDisjoint(with: other.target.aliases))
     }
 }
 
@@ -44,7 +95,7 @@ struct Findings: Sendable {
     var rejection: DuskError?
     var failedCandidate: Candidate?
     var gaps: [UUID: DuskError] = [:]
-    var interruptedIssues: [UUID: LinkedIssue] = [:]
+    var interruptedIssues: [UUID: ObservationProgress] = [:]
     var assessment: AttributedAssessment?
 }
 
@@ -67,14 +118,18 @@ extension RepositoryClient {
         func fetch(
             _ project: Project, inspecting input: Candidate, for candidate: Candidate, selection: UUID? = nil
         ) throws -> Observed {
-            var linked: LinkedIssue?
+            var progress: ObservationProgress?
             do {
-                let value = try observe(project, input, facts.projects, &linked)
-                return Observed(candidate: candidate, value: value, selection: selection,
-                                nativeBlockers: linked?.blockers ?? [:])
+                let value = try observe(project, input, facts.projects, &progress)
+                var factsRead = progress ?? ObservationProgress(
+                    repository: value.target.repository, pullID: value.target.pullID, number: value.target.number)
+                if factsRead.issue == nil, let issue = value.issue { factsRead.record(issue) }
+                return Observed(candidate: candidate, value: value, selection: selection, progress: factsRead)
             } catch {
-                if let linked, let known = facts.selections.first(where: linked.matches) {
-                    result.interruptedIssues[known.id] = linked
+                if let progress {
+                    for known in facts.selections where progress.sameIssue(as: known) || progress.samePull(as: known) {
+                        result.interruptedIssues[known.id] = progress
+                    }
                 }
                 throw error
             }
@@ -225,7 +280,8 @@ private extension Selection {
         for check in observation.prerequisites where check.outcome == .mergedDelivery {
             if known.insert(check.requirement).inserted {
                 input.requirements.append(Requirement(issue: check.requirement, outcome: .mergedDelivery,
-                                                      delivery: check.delivery?.item, head: check.delivery?.head))
+                                                      delivery: check.delivery?.head == nil ? nil : check.delivery?.item,
+                                                      head: check.delivery?.head))
             }
         }
         return input
@@ -242,7 +298,8 @@ private extension Selection {
                   let pending = observation.prerequisites.first(where: { $0.requirement == key }),
                   pending.outcome == .mergedDelivery, !pending.verified else { throw DuskError.stale }
             if let prior = pending.delivery {
-                guard try GitHubItem(delivery).key == prior.item, head == prior.head else { throw DuskError.stale }
+                guard try GitHubItem(delivery).key == prior.item, prior.head == nil || head == prior.head
+                else { throw DuskError.stale }
             }
             if let index = try candidate.requirements.firstIndex(where: { try GitHubItem($0.issue).key == key }) {
                 let prior = candidate.requirements[index]
