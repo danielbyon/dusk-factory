@@ -11,13 +11,22 @@ struct Job: Sendable {
     let request: OwnerRequest
     let reply: @Sendable (Reply) -> Void
     private(set) var retryReads: [UUID: IssueRead.Batch] = [:]
-    private(set) var priorComparison: Evidence.Comparison?
+    private(set) var priorComparison: RankingAttempt?
+    private(set) var earlierComparison: RankingAttempt?
 
     /// A retry may stop at a precondition or reach only some of the original
     /// issues. Keep each selection's last batch with its own comparison baseline.
     func retrying(_ proposal: Proposal) -> Self {
         var next = self
-        next.priorComparison = proposal.comparisonForRetry
+        // The reducer allows two retries. Each can carry its own unsettled
+        // comparison, never a prior winner or a grant use.
+        if let comparison = proposal.comparisonForRetry {
+            next.earlierComparison = proposal.priorComparison
+            next.priorComparison = comparison
+        } else {
+            next.earlierComparison = proposal.earlierComparison
+            next.priorComparison = proposal.priorComparison
+        }
         let input = proposal.input
         for selection in input.current.selections where proposal.confirmations[selection.id]?.samples != nil {
             guard let baseline = selection.observation.issue else { continue }
@@ -34,11 +43,11 @@ struct Job: Sendable {
     func decide(_ input: Prepared) -> Proposal {
         var proposal = input.decide()
         proposal.retryReads = retryReads.filter { proposal.confirmations[$0.key]?.samples == nil }
-        // Keep the previous comparison for the audit only. A complete new
-        // discovery replaces it, even when all the new reads agree.
-        if input.findings.rejection != nil || input.findings.gap != nil {
-            proposal.priorComparison = priorComparison
-        }
+        // Only the fresh observation participates in ranking. Settle earlier
+        // disputes individually after the current decision is complete.
+        let pending = [earlierComparison, priorComparison].compactMap { $0?.remaining(after: input) }
+        proposal.priorComparison = pending.last
+        proposal.earlierComparison = pending.dropLast().last
         return proposal
     }
 }

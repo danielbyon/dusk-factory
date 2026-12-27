@@ -1727,6 +1727,250 @@ extension RepositoryIdentity {
         #expect(legacy.priorComparison == nil && legacy.observations == current.observations)
     }
 
+    // Let the original, still-valid proposal lose a write race. On the retry
+    // the two PR designations can both succeed without repeating the disputed read.
+    @Test(arguments: ["lost link", "new issue", "new pull", "agreed", "new winner",
+                      "reopened", "one open", "new delivery", "same delivery"])
+    func retryMustObserveTheSameFact(_ mode: String) throws {
+        let source = try RepositoryFixture()
+        let listing = ["lost link", "new issue", "new pull", "agreed", "new winner"].contains(mode)
+        let wins = mode == "new winner"
+        let disk: Fixture
+        let original: Prepared
+        let current: Prepared
+        let receipt: Reply
+        let saved: Records
+        do {
+            let fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let aliases = try deliveryAliases(source, listing: listing, preferProof: true)
+            let peer = Candidate(item: "example/review#7",
+                                 requirements: aliases[listing ? 0 : 1].requirements)
+            let options = try [aliases[0], peer, unlinked(6, in: source)]
+            let grant = try fixture.delegate(options, until: 101)
+            let (retry, first) = try interruptChoice(choiceJob(fixture, named: grant), in: fixture)
+            original = first.input
+            try #require(first.selection?.target.number == 6)
+            try #require(first.evidence.nativeBlockers == [listing ? 1 : 0, 0, nil])
+            // Even an exact match cannot settle itself. These are still the
+            // original reads, before the job has begun its second discovery.
+            let carried = try #require(retry.priorComparison)
+            #expect(carried.remaining(after: original) != nil)
+            if listing {
+                try #require(original.findings.observed.prefix(2).allSatisfy { $0.value.ready })
+            } else {
+                try #require(first.evidence.deliveryConflicts?.first?.fact == .notMerged)
+            }
+            switch mode {
+            case "lost link", "new winner": try source.updateLinks(count: 0)
+            case "new issue":
+                for file in ["issue17", "links7"] {
+                    try source.write(file, source.read(file).replacingOccurrences(of: "I17", with: "other"))
+                }
+            case "new pull":
+                for file in ["item7", "pull7", "links7"] {
+                    try source.write(file, source.read(file).replacingOccurrences(of: "PR7", with: "other"))
+                }
+            case "reopened", "one open":
+                if mode == "reopened" { try source.updateIssue(number: 22) }
+                try source.updateIssue(number: 23)
+            case "new delivery", "same delivery":
+                try source.updateLinks(number: 8, count: 2)
+                if mode == "new delivery" {
+                    for file in ["pull8", "links8"] {
+                        try source.write(file, source.read(file).replacingOccurrences(of: "PR8", with: "other"))
+                    }
+                }
+                try source.write("issue23-pull8", source.read("pull8"))
+            default: break
+            }
+            let before = try fixture.records
+            let effects = try wins ? fixture.environment : expiringDuringDiscovery(fixture)
+            guard case .observed(let input) = try effects.prepare(retry) else { throw DuskError.storage }
+            current = input
+            let observed = input.findings.observed
+            try #require(input.findings.rejection == nil && input.findings.gap == nil)
+            try #require(observed.map(\.candidate) == options)
+            if mode == "lost link" || wins {
+                #expect(observed.prefix(2).allSatisfy {
+                    $0.value.ready && $0.value.issue == nil && $0.progress.listingReadOrder == nil
+                })
+            } else if mode == "reopened" || mode == "one open" {
+                #expect(observed[1].progress.dependencies["example/review#23"]?.pullReadOrder == nil)
+                #expect(observed[1].value.prerequisites.first?.delivery == nil)
+            } else {
+                #expect(observed.prefix(2).allSatisfy { $0.value.ready })
+            }
+            let proposal = retry.decide(input)
+            if mode == "lost link" || wins {
+                enum Interrupted: Error { case writer }
+                #expect(throws: Interrupted.writer) {
+                    try fixture.portfolio.commit(proposal, now: { input.time }) { throw Interrupted.writer }
+                }
+                #expect(try fixture.records == before)
+                #expect(try fixture.portfolio.lookup(input.instruction) == nil)
+                #expect(try decision(fixture, at: before.revision + 1) == nil)
+            }
+            guard case .recorded(let reply, let after) = try effects.persist(proposal) else {
+                throw DuskError.storage
+            }
+            receipt = reply
+            saved = after
+            if wins {
+                #expect(reply.kind == .committed && after.selections.map(\.target.number) == [7])
+                #expect(after.uses.map(\.grant) == [grant])
+            } else {
+                #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue)
+                #expect(reply.reference == nil && after.uses.isEmpty && after.selections.isEmpty)
+            }
+            #expect(after.authorityRevision == before.authorityRevision + (wins ? 1 : 0))
+            #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        let reads = try source.read("reads")
+        let body = try replayChoice(disk, original.instruction, receipt, saved)
+        #expect(try source.read("reads") == reads)
+        let evidence = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(evidence.sourceRevision == current.current.revision)
+        #expect(evidence.observations == current.findings.observed.map(\.value))
+        if mode == "agreed" || mode == "same delivery" {
+            #expect(evidence.priorComparison == nil)
+        } else {
+            let earlier = try #require(evidence.priorComparison)
+            checkAttempt(earlier, original, positions: [0, 1])
+            #expect(earlier.nativeBlockers == [listing ? 1 : 0, 0, nil])
+            #expect((earlier.deliveryConflicts?.first?.fact == .notMerged) == !listing)
+        }
+    }
+
+    private func checkAttempt(_ comparison: Evidence.Comparison, _ original: Prepared, positions: Set<Int>) {
+        #expect(comparison.operation == original.operation && comparison.observedAt == original.time)
+        #expect(comparison.sourceRevision == original.current.revision)
+        let expected = original.findings.observed.map { positions.contains($0.position) ? $0.value : nil }
+        #expect(comparison.observations == expected)
+    }
+
+    @Test(arguments: [false, true])
+    func twoUnresolvedAttemptsStaySeparate(_ listingFirst: Bool) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let original: Prepared
+        let second: Prepared
+        let receipt: Reply
+        let saved: Records
+        do {
+            var fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let aliases = try deliveryAliases(source, listing: listingFirst)
+            if !listingFirst { try source.updateLinks(count: 0) }
+            let peer = Candidate(item: "example/review#7", requirements: aliases[1].requirements)
+            let grant = try fixture.delegate([aliases[0], peer, unlinked(6, in: source)], until: 101)
+            let (retry, first) = try interruptChoice(choiceJob(fixture, named: grant), in: fixture)
+            original = first.input
+            try #require(first.selection?.target.number == 6)
+            _ = try deliveryAliases(source, listing: !listingFirst)
+            try source.updateLinks(count: listingFirst ? 0 : 1)
+            if !listingFirst { try source.updateIssue(number: 23) }
+            let (last, next) = try interruptChoice(retry, in: fixture)
+            second = next.input
+            try #require(next.selection?.target.number == 6)
+            let native = listingFirst ? first.evidence : next.evidence
+            let delivery = listingFirst ? next.evidence : first.evidence
+            try #require(native.nativeBlockers == [1, 0, nil])
+            try #require(delivery.deliveryConflicts?.first?.fact == .notMerged)
+            let before = try fixture.records
+            fixture.time = 101
+            let effects = try fixture.environment
+            guard case .observed(let input) = try effects.prepare(last),
+                  case .recorded(let reply, let after) = try effects.persist(last.decide(input))
+            else { throw DuskError.storage }
+            receipt = reply
+            saved = after
+            #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
+            #expect(input.findings.observed.isEmpty && after.authorityRevision == before.authorityRevision)
+            #expect(after.tasks.isEmpty && after.intents.isEmpty)
+            #expect(after.uses.isEmpty && after.selections.isEmpty && after.grants == before.grants)
+        }
+        let body = try replayChoice(disk, original.instruction, receipt, saved)
+        let evidence = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(evidence.observations.isEmpty && evidence.nativeBlockers == nil && evidence.deliveryConflicts == nil)
+        let recent = try #require(evidence.priorComparison)
+        checkAttempt(recent, second, positions: [0, 1])
+        let document = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let first = try #require(document["earlierComparison"])
+        let earlier = try JSONDecoder().decode(Evidence.Comparison.self, from: JSONSerialization.data(withJSONObject: first))
+        checkAttempt(earlier, original, positions: [0, 1])
+        #expect(evidence.earlierComparison?.operation == original.operation)
+        #expect(earlier.sourceRevision < recent.sourceRevision && recent.sourceRevision < evidence.sourceRevision)
+        let native = listingFirst ? earlier : recent
+        let delivery = listingFirst ? recent : earlier
+        #expect(native.nativeBlockers == [1, 0, nil] && native.deliveryConflicts == nil)
+        #expect(delivery.nativeBlockers == nil && delivery.deliveryConflicts?.count == 1)
+        let conflict = try #require(delivery.deliveryConflicts?.first)
+        #expect(conflict.fact == .notMerged && conflict.proof == 0 && conflict.peer == 1)
+    }
+
+    // PR7 disagrees about a native listing. PR9 disagrees about PR8's state.
+    // Each retry can settle just one pair, leaving holes at the original indices.
+    @Test(arguments: [false, true])
+    func retryResolvesOnlyTheCoveredPair(_ keepListing: Bool) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let first: Prepared
+        let saved: Records
+        let receipt: Reply
+        do {
+            let fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let aliases = try deliveryAliases(source, listing: true)
+            _ = try deliveryAliases(source, listing: false)
+            let proof = aliases[0].requirements
+            let second = Candidate(item: "example/review#7", requirements: proof)
+            var third = try unlinked(9, in: source)
+            third.requirements = proof
+            try source.write("item9", source.read("item7").replacingOccurrences(of: "7", with: "9"))
+            let last = Candidate(item: "example/review#9", requirements: aliases[1].requirements)
+            let options = try [aliases[0], second, third, last, unlinked(6, in: source)]
+            let grant = try fixture.delegate(options, until: 101)
+            let (retry, proposal) = try interruptChoice(choiceJob(fixture, named: grant), in: fixture)
+            first = proposal.input
+            try #require(proposal.selection?.target.number == 6)
+            try #require(proposal.evidence.nativeBlockers == [1, 0, nil, nil, nil])
+            try #require(proposal.evidence.deliveryConflicts?.first?.proof == 2)
+            if keepListing {
+                try source.updateLinks(count: 0)
+                try source.write("issue23-pull8", source.read("pull8"))
+                try source.updateLinks(number: 8, count: 2)
+            } else {
+                try source.updateIssue(number: 23)
+            }
+            let before = try fixture.records
+            let effects = try expiringDuringDiscovery(fixture)
+            guard case .observed(let input) = try effects.prepare(retry) else { throw DuskError.storage }
+            try #require(input.findings.observed.map(\.candidate) == options)
+            let updated = retry.decide(input)
+            #expect(updated.evidence.deliveryConflicts == nil)
+            if keepListing { #expect(updated.evidence.nativeBlockers == nil) }
+            else { #expect(updated.evidence.nativeBlockers == [0, 0, nil, nil, nil]) }
+            guard case .recorded(let reply, let after) = try effects.persist(updated) else { throw DuskError.storage }
+            receipt = reply
+            saved = after
+            #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
+            #expect(after.uses.isEmpty && after.selections.isEmpty && after.authorityRevision == before.authorityRevision)
+            #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        let body = try replayChoice(disk, first.instruction, receipt, saved)
+        let current = try JSONDecoder().decode(Evidence.self, from: body)
+        let prior = try #require(current.priorComparison)
+        checkAttempt(prior, first, positions: keepListing ? [0, 1] : [2, 3])
+        if keepListing {
+            #expect(prior.nativeBlockers == [1, 0, nil, nil, nil] && prior.deliveryConflicts == nil)
+        } else {
+            #expect(prior.nativeBlockers == nil)
+            let conflict = try #require(prior.deliveryConflicts?.first)
+            #expect(conflict.proof == 2 && conflict.peer == 3 && conflict.fact == .notMerged)
+        }
+    }
+
     @Test func bothGrantsUseOneWriterCutoff() throws {
         let source = try RepositoryFixture()
         let fixture = try registeredReview(source)

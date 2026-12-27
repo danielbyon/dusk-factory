@@ -114,15 +114,10 @@ private extension Proposal {
         return observations.filter { item in
             guard item.value.ready, item.value.target.state == .open else { return false }
             return !observations.contains { peer in
-                let conflict = item.contradicts(peer, comparedListings: {
+                item.contradicts(peer, comparedListings: {
                     comparedListings.insert(item.position)
                     comparedListings.insert(peer.position)
-                }, record: { deliveryConflicts.append($0) })
-                if conflict {
-                    disputedPositions.insert(item.position)
-                    disputedPositions.insert(peer.position)
-                }
-                return conflict
+                }, record: { disputes.append($0) })
             }
         }
     }
@@ -531,7 +526,7 @@ extension Proposal {
         }
         // A stale expansion alone must leave no receipt. Keep a comparison
         // or an admitted task's sample if the next attempt cannot repeat it.
-        guard !disputedPositions.isEmpty || !comparedListings.isEmpty
+        guard !disputes.isEmpty || !comparedListings.isEmpty
             || facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil }) else { return nil }
         return reason == .authority || (try? current.validate(change)) == nil ? refusal : nil
     }

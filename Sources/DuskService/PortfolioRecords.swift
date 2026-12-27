@@ -88,6 +88,7 @@ struct Evidence: Codable, Sendable {
     var nativeBlockers: [UInt32?]?
     var deliveryConflicts: [DeliveryConflict]?
     var priorComparison: Comparison?
+    var earlierComparison: Comparison?
     var confirmations: [UUID: Confirmation]?
     var interruptedIssues: [UUID: ObservationProgress]?
     let gap: DuskError?
@@ -96,9 +97,8 @@ struct Evidence: Codable, Sendable {
     let selection: UUID?
     let task: UUID?
 
-    /// A retry can stop before it can compare the same candidates. Keep at
-    /// most one earlier attempt, with empty slots for unrelated observations.
-    /// These positions never identify a current proof, confirmation or winner.
+    /// Each earlier attempt has its own observation positions. Unrelated
+    /// and settled observations leave empty slots in that attempt.
     struct Comparison: Codable, Sendable {
         let operation: UUID
         let observedAt: Int64
@@ -243,6 +243,39 @@ struct Reconciled: Sendable {
     var reassessment: Obligation?
 }
 
+/// In memory only. A completed retry can settle one disagreement and leave
+/// another unread. Keep the original positions when writing the remaining pair.
+struct RankingAttempt: Sendable {
+    let operation: UUID
+    let observedAt: Int64
+    let sourceRevision: Int
+    let count: Int
+    let comparedListings: Set<Int>
+    var disputes: [RankingDispute]
+
+    func remaining(after input: Prepared) -> Self? {
+        var copy = self
+        copy.disputes.removeAll { $0.repeated(in: input.findings.observed) }
+        return copy.disputes.isEmpty ? nil : copy
+    }
+
+    var evidence: Evidence.Comparison {
+        var observations = [ReviewObservation?](repeating: nil, count: count)
+        var masks = [UInt32?](repeating: nil, count: count)
+        for dispute in disputes {
+            for read in [dispute.left, dispute.right] {
+                observations[read.position] = read.value
+                if comparedListings.contains(read.position) { masks[read.position] = read.nativeBlockers }
+            }
+        }
+        let conflicts = disputes.compactMap(\.delivery)
+        return Evidence.Comparison(
+            operation: operation, observedAt: observedAt, sourceRevision: sourceRevision,
+            observations: observations, nativeBlockers: masks.allSatisfy { $0 == nil } ? nil : masks,
+            deliveryConflicts: conflicts.isEmpty ? nil : conflicts)
+    }
+}
+
 struct Proposal: Sendable {
     let input: Prepared
     var message: String
@@ -262,24 +295,21 @@ struct Proposal: Sendable {
     var confirmations: [UUID: Evidence.Confirmation] = [:]
     var retryReads: [UUID: IssueRead.Batch] = [:]
     // Ranking stops at the first contradiction for each of at most 32 candidates.
-    var deliveryConflicts: [DeliveryConflict] = []
+    var disputes: [RankingDispute] = []
     var comparedListings = Set<Int>()
-    var disputedPositions = Set<Int>()
-    var priorComparison: Evidence.Comparison?
+    var priorComparison: RankingAttempt?
+    var earlierComparison: RankingAttempt?
 
     var hasEvidenceToReconcile: Bool {
         !rechecked.isEmpty || !retryReads.isEmpty || priorComparison != nil
-            || !disputedPositions.isEmpty || !comparedListings.isEmpty
+            || !disputes.isEmpty || !comparedListings.isEmpty
     }
 
-    var comparisonForRetry: Evidence.Comparison? {
-        guard !disputedPositions.isEmpty else { return priorComparison }
-        let observations = input.findings.observed
-        return Evidence.Comparison(
+    var comparisonForRetry: RankingAttempt? {
+        guard !disputes.isEmpty else { return nil }
+        return RankingAttempt(
             operation: input.operation, observedAt: input.time, sourceRevision: input.current.revision,
-            observations: observations.map { disputedPositions.contains($0.position) ? $0.value : nil },
-            nativeBlockers: masks(for: comparedListings.intersection(disputedPositions)),
-            deliveryConflicts: deliveryConflicts.isEmpty ? nil : deliveryConflicts)
+            count: input.findings.observed.count, comparedListings: comparedListings, disputes: disputes)
     }
 
     private func masks(for positions: Set<Int>) -> [UInt32?]? {
@@ -289,12 +319,14 @@ struct Proposal: Sendable {
     }
 
     var evidence: Evidence {
-        Evidence(
+        let deliveryConflicts = disputes.compactMap(\.delivery)
+        return Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
             observations: input.findings.observed.map(\.value),
             nativeBlockers: masks(for: comparedListings),
             deliveryConflicts: deliveryConflicts.isEmpty ? nil : deliveryConflicts,
-            priorComparison: priorComparison,
+            priorComparison: priorComparison?.evidence,
+            earlierComparison: earlierComparison?.evidence,
             confirmations: confirmations.isEmpty ? nil : confirmations,
             interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
             gap: selection?.gap ?? input.findings.gap,
@@ -436,7 +468,8 @@ extension Portfolio {
             // still belongs to the observations submitted with this request.
             proposal.priorComparison = proposed.priorComparison
             proposal.comparedListings = proposed.comparedListings
-            proposal.deliveryConflicts = proposed.deliveryConflicts
+            proposal.earlierComparison = proposed.earlierComparison
+            proposal.disputes = proposed.disputes
             let next = facts.revision + 1
             let reply = proposal.receipt(next)
             let updatedAuthority = proposal.permission != nil || proposal.use != nil || proposal.paused != nil
