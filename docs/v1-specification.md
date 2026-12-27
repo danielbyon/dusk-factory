@@ -215,7 +215,7 @@ Refresh stale discovery without disrupting live work. Only confirmed unavailabil
 2. If authority exists and the host refuses, diagnose the refusal immediately. Resolve a verified setup error within existing authority. Never relax access controls, route around a denial or resend an unchanged request in the same conditions.
 3. If capability or delivery is uncertain, inspect the original attempt, target and possible writers. Withhold any action whose required precondition remains unverified. Keep independent work moving. Apply ENG7 before retry or transfer. Retain the existing no-op rules for completed handoffs.
 
-**Acceptance.** A session can read the correct candidate but its writable scope covers another checkout. Credit the verified read only. Observe no write to either checkout and no duplicate approval request. After an authorized correction, verify the intended effect independently. A second case with a revoked grant must still withhold the write after access returns.
+**Acceptance.** A session can read the correct candidate but its writable scope covers another checkout. Credit the verified read only. Check the existing attempt record for the actual session, target, observed access or refusal, and disposition. With the mismatch known, verify that no write was issued to either checkout and no duplicate approval was requested. After an authorized correction, verify the intended effect independently. A second case with a revoked grant must still withhold the write after access returns.
 
 ### 6.3. Detecting missed work and no-ops
 
