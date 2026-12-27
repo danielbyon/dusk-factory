@@ -47,23 +47,31 @@ struct ObservationProgress: Codable, Sendable {
                 return .superseded
             }
 
-            if !closed || issueID != proof.issueID { return compare(readOrder, prior?.issue) }
-            guard let current = proof.delivery else { return .none }
+            var result = Findings.TargetConflict.none
+            if !closed || issueID != proof.issueID {
+                result = compare(readOrder, prior?.issue)
+                if case .unresolved = result { return result }
+            }
+            // A later issue read can settle the issue conflict while the nominated
+            // PR still has a separate, more recent disagreement.
+            guard let current = proof.delivery else { return result }
             if failedItem == current.item, let rejectedHead, rejectedHead == current.head {
                 return compare(pullReadOrder, prior?.pull)
             }
-            guard let delivery, delivery.item == current.item else { return .none }
+            guard let delivery, delivery.item == current.item else { return result }
             // A link read on a different PR object cannot contradict this one.
             if delivery.id != current.id { return compare(pullReadOrder, prior?.pull) }
 
-            var result = Findings.TargetConflict.none
             if let merge, let established = current.merge, merge != established {
                 result = compare(pullReadOrder, prior?.pull)
                 if case .unresolved = result { return result }
             }
             // A newer merge check may still predate a failed backlink check.
             guard let rejectedHead, rejectedHead == current.head else { return result }
-            if let linkReadOrder { return compare(linkReadOrder, prior?.link) }
+            if let linkReadOrder {
+                guard issueID == proof.issueID else { return result }
+                return compare(linkReadOrder, prior?.link)
+            }
             return compare(pullReadOrder, prior?.pull)
         }
     }
@@ -94,6 +102,7 @@ struct ObservationProgress: Codable, Sendable {
     var listingFailed = false
     // An incomplete response identifies the requested number but may
     // provide no trustworthy issue ID or closing PR.
+    var barePull: (number: Int, id: String?)?
     var reverseIssue: (id: String?, number: Int)?
     var resolvedPull: (id: String, number: Int)?
     // These reads can fail before GitHub has returned a pull request.
@@ -203,6 +212,7 @@ struct Findings: Sendable {
     var failedCandidate: Candidate?
     var gaps: [UUID: DuskError] = [:]
     var interruptedIssues: [UUID: ObservationProgress] = [:]
+    var unresolvedPulls: [UUID: UInt64] = [:]
     var unresolvedLinks: [UUID: UInt64] = [:]
     var assessment: AttributedAssessment?
 
@@ -217,6 +227,10 @@ struct Findings: Sendable {
             let observed = failure == .repository ? read.repositoryReadOrder : read.branchReadOrder
             let confirmation = failure == .repository ? newer?.repository : newer?.branch
             guard let observed, let confirmation, confirmation > observed else { return .unresolved }
+            found = true
+        }
+        if let failed = unresolvedPulls[selection.id] {
+            guard let order = newer?.pull, order > failed else { return .unresolved }
             found = true
         }
         if let failed = unresolvedLinks[selection.id] {
@@ -299,6 +313,15 @@ extension RepositoryClient {
                 if let progress {
                     if let link = progress.linkedIssue { result.issueReads.append(link) }
                     result.issueReads += progress.dependencyIssues
+                    // A bare PR alias can fail before we reach the PR endpoint.
+                    // Match the request to the existing pin, regardless of the returned kind.
+                    if let pull = progress.barePull, let order = progress.reverseReadOrder {
+                        for choice in facts.selections where choice.project == project.id
+                            && choice.target.repository == progress.repository && choice.target.number == pull.number
+                            && choice.target.pullID != pull.id {
+                            result.unresolvedPulls[choice.id] = order
+                        }
+                    }
                     // Only issue-only selections require a unique reverse link.
                     // A different closing PR is a conflict even if its own reads fail.
                     if let issue = progress.reverseIssue, let order = progress.reverseReadOrder {
@@ -380,7 +403,6 @@ extension RepositoryClient {
             case .refresh(let refresh):
                 var selection = try facts.selection(refresh.selection)
                 if let additional = refresh.requirements {
-                    guard refresh.revision == selection.revision, !additional.isEmpty else { throw DuskError.stale }
                     let repository = try facts.project(selection.project).repository.name
                     let accepted = facts.tasks.first { $0.selection == selection.id }?.prerequisites ?? []
                     try selection.replacePendingProofs(additional, repository: repository, accepted: accepted)
@@ -523,6 +545,10 @@ extension Records {
         if let submitted = change.expected {
             guard submitted.history == history else { throw DuskError.wrongHistory }
             guard submitted == expected else { throw DuskError.stale }
+        }
+        if case .refresh(let refresh) = change, let proofs = refresh.requirements {
+            let choice = try selection(refresh.selection)
+            guard refresh.revision == choice.revision, !proofs.isEmpty else { throw DuskError.stale }
         }
         if case .register(let registration) = change {
             guard registration.history == history else { throw DuskError.wrongHistory }

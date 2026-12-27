@@ -260,8 +260,9 @@ private struct GitHub {
               }
             }
             """
-        // A failed response can challenge a known issue's reverse link. It
-        // cannot establish the identity of the issue or of its closing PR.
+        // Before resolving a bare number, we know which object was requested.
+        // A failed lookup cannot establish its kind or supply a replacement ID.
+        if item.kind == nil { progress.barePull = (item.number, nil) }
         progress.reverseIssue = (nil, item.number)
         defer { progress.reverseReadOrder = DispatchTime.now().uptimeNanoseconds }
         let response: Result = try graph(document, repository: item.repository, number: item.number)
@@ -269,6 +270,7 @@ private struct GitHub {
         guard response.errors == nil, object.number == item.number else { throw DuskError.observation }
         guard object.id.isMeaningful else { throw DuskError.identity }
         if object.__typename == "PullRequest", item.kind != .issues {
+            progress.barePull = (item.number, object.id)
             return Resolved(number: item.number, pullID: object.id)
         }
         guard object.__typename == "Issue" else { throw DuskError.identity }

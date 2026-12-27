@@ -10,6 +10,31 @@ struct Job: Sendable {
     let caller: String
     let request: OwnerRequest
     let reply: @Sendable (Reply) -> Void
+    private(set) var retryReads: (snapshot: Records, time: Int64, issues: [IssueRead])?
+
+    /// A retry can stop at a stale precondition before reaching the repository.
+    /// Keep the last observation's snapshot and fingerprint samples together.
+    func retrying(_ proposal: Proposal) -> Self {
+        var next = self
+        let input = proposal.input
+        if proposal.confirmations.values.contains(where: { $0.samples != nil }) {
+            let issues = input.findings.issueReads.map {
+                IssueRead(repository: $0.repository, issue: $0.issue, order: $0.order)
+            }
+            next.retryReads = (input.current, input.time, issues)
+        }
+        return next
+    }
+
+    func decide(_ input: Prepared) -> Proposal {
+        guard input.findings.rejection == .stale, let prior = retryReads else { return input.decide() }
+        // Compare against every commit since the original read, including writes
+        // on either side of the retry's load. Never retry proof or authority.
+        return Prepared(
+            instruction: input.instruction, current: prior.snapshot,
+            findings: Findings(issueReads: prior.issues, rejection: .stale), time: prior.time,
+            newID: input.newID, operation: input.operation).decide()
+    }
 }
 
 private enum PortfolioKey: DependencyKey {
@@ -144,13 +169,13 @@ struct Engine {
                     }
                 }
             case .observed(let job, let input, let retries):
-                let proposal = input.decide()
+                let proposal = job.decide(input)
                 return .run { send in
                     do {
                         let effects = try RequestEffects()
                         switch try await blocking({ try effects.persist(proposal) }) {
                         case .stale where retries > 0:
-                            await send(.submitted(job, retries: retries - 1))
+                            await send(.submitted(job.retrying(proposal), retries: retries - 1))
                         case .stale:
                             throw DuskError.stale
                         case .recovered(let receipt):

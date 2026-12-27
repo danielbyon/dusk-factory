@@ -110,6 +110,16 @@ struct Evidence: Codable, Sendable {
         var issue: UInt64?
         var listing: UInt64?
         var checkout: UInt64?
+        // These digests belong to one selection and one decision. A stale
+        // read can explain an edit without replacing a later displayed digest.
+        struct Sample: Codable, Sendable {
+            let order: UInt64
+            let digest: String
+            // After this confirmation, a delayed digest no longer describes
+            // the value that another reader could have seen.
+            let supersededAt: UInt64?
+        }
+        var samples: [Sample]?
         var fingerprint: UInt64?
         var assessment: UInt64?
         var deliveries: [String: Proof]?
@@ -136,9 +146,30 @@ struct Evidence: Codable, Sendable {
             if !proofs.isEmpty { deliveries = proofs }
         }
 
+        mutating func record(_ read: IssueRead, supersededAt: UInt64? = nil) {
+            if supersededAt == nil { fingerprint = read.order }
+            if samples == nil { samples = [] }
+            samples?.append(Sample(order: read.order, digest: read.issue.digest, supersededAt: supersededAt))
+        }
+
+        /// Only the nearest committed read on each side of an in-flight sample
+        /// can distinguish a repeated digest from a separate change.
+        private mutating func retainNeighbors(_ reads: [Sample], around orders: [UInt64]) {
+            let ordered = ((samples ?? []) + reads).sorted { $0.order < $1.order }
+            var keep = Set<Int>()
+            var index = 0
+            for order in orders {
+                while index < ordered.count && ordered[index].order < order { index += 1 }
+                if index > 0 { keep.insert(index - 1) }
+                if index < ordered.count { keep.insert(index) }
+            }
+            samples = keep.sorted().map { ordered[$0] }
+        }
+
         // Commits can arrive out of read order. An explicit PR lookup says
         // nothing about the reverse lookup used by an earlier issue alias.
-        mutating func include(_ next: Self) {
+        mutating func include(_ next: Self, around orders: [UInt64] = []) {
+            if let reads = next.samples, !orders.isEmpty { retainNeighbors(reads, around: orders) }
             func latest(_ a: UInt64?, _ b: UInt64?) -> UInt64? {
                 if let a, let b { return max(a, b) }
                 return a ?? b
@@ -169,7 +200,10 @@ struct Evidence: Codable, Sendable {
 
     /// The only comparable samples are those committed by this writer while the
     /// request was in flight. Never compare uptime against a previous service run.
-    static func confirmations(in db: Database, since revision: Int) throws -> [UUID: Confirmation] {
+    static func confirmations(
+        in db: Database, since revision: Int, comparing pending: [UUID: Confirmation] = [:]
+    ) throws -> [UUID: Confirmation] {
+        let orders = pending.compactMapValues { $0.samples?.map(\.order).sorted() }
         struct Samples: Decodable { let confirmations: [UUID: Confirmation]? }
         let rows = try Data.fetchCursor(db, sql: "SELECT body FROM evidence WHERE revision > ? ORDER BY revision",
                                         arguments: [revision])
@@ -177,7 +211,7 @@ struct Evidence: Codable, Sendable {
         while let row = try rows.next() {
             let samples = try JSONDecoder().decode(Samples.self, from: row)
             for (id, read) in samples.confirmations ?? [:] {
-                latest[id, default: Confirmation()].include(read)
+                latest[id, default: Confirmation()].include(read, around: orders[id] ?? [])
             }
         }
         return latest
@@ -290,8 +324,9 @@ extension Portfolio {
                     throw DuskError.wrongHistory
                 }
                 guard proposed.selection != nil || !proposed.rechecked.isEmpty else { return .stale }
-                let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision)
-                guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer)
+                let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision,
+                                                   comparing: proposed.confirmations)
+                guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer, now: now)
                 else { return .stale }
                 proposal = refusal
             }
@@ -301,7 +336,9 @@ extension Portfolio {
                 if !permission.covers(permission.scope, project: permission.project, at: now(), in: facts) {
                     // Expiry cancels the permission, but cannot erase an edit
                     // observed on an existing task before the writer ran.
-                    if let refusal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority) {
+                    if let refusal = proposal.refusingStaleDecision(
+                    in: facts, confirmations: [:], reason: .authority, now: now
+                ) {
                         proposal = refusal
                     } else {
                         guard case .select = instruction.change, !proposal.rechecked.isEmpty else { return .stale }
@@ -314,7 +351,7 @@ extension Portfolio {
                 }
             } else if let permission = proposal.permission, permission.revokedAt == nil,
                       permission.validUntil <= now() {
-                proposal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority)
+                proposal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority, now: now)
                     ?? Proposal(input: proposal.input, message: "", refusal: .authority)
             }
             let next = facts.revision + 1

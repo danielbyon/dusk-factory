@@ -354,7 +354,8 @@ extension Proposal {
     /// Refuse the stale decision and keep only attributable changes and holds.
     /// Never transfer permission, proof or an assessment from the old proposal.
     func refusingStaleDecision(
-        in current: Records, confirmations: [UUID: Evidence.Confirmation], reason: DuskError = .stale
+        in current: Records, confirmations: [UUID: Evidence.Confirmation], reason: DuskError = .stale,
+        now: () -> Int64
     ) -> Proposal? {
         var refusal = Proposal(input: input, message: "", refusal: reason)
         var sawChange = false
@@ -372,12 +373,20 @@ extension Proposal {
             var evidence = input.findings.observed.map(\.progress)
             if let partial = input.findings.interruptedIssues[selectionID] { evidence.append(partial) }
             var superseded = false
-            var previous = prior.observation.issue
+            var previous = prior.observation.issue?.digest
+            var intervening = (newer?.samples ?? [])[...]
             for sample in input.findings.issueReads where sample.matches(live) {
                 let issue = sample.issue
-                let transition = issue != previous
-                previous = issue
                 let order = sample.order
+                // An edit or assessment can change the baseline after the snapshot.
+                // A delayed repeat on either side belongs to the same change.
+                while let read = intervening.first, read.order < order {
+                    intervening.removeFirst()
+                    if let end = read.supersededAt, end < order { continue }
+                    previous = read.digest
+                }
+                let transition = issue.digest != previous && issue.digest != intervening.first?.digest
+                previous = issue.digest
                 superseded = newer?.assessment.map { $0 > order } ?? false
                 if issue != prior.observation.issue || issue != live.observation.issue { sawChange = true }
                 guard !superseded, var task = active else { continue }
@@ -385,12 +394,11 @@ extension Proposal {
                 // A later read tells us which fingerprint to display. Only
                 // a later assessment can settle the intervening edit.
                 let older = newer?.fingerprint.map { $0 > order } ?? false
-                if !older {
-                    state.selection.observation.issue = issue
-                    refusal.confirmations[selectionID, default: .init()].fingerprint = order
-                }
-                // An older repeat of the snapshot did not edit the issue back.
-                // A real intervening change still needs assessment after a revert.
+                if !older { state.selection.observation.issue = issue }
+                refusal.confirmations[selectionID, default: .init()].record(
+                    sample, supersededAt: older ? newer?.fingerprint : nil)
+                // An older repeat leaves the task revision alone. A genuine
+                // reversion after an assessment reopens the obligation.
                 guard changed && (!older || transition) else { continue }
                 recordEdit(&task, order: order)
                 active = task
@@ -426,7 +434,8 @@ extension Proposal {
             let pending = observed.observation.prerequisites.filter {
                 !$0.verified && !prior.observation.prerequisites.contains($0)
             }
-            if !pending.isEmpty || observed.gap != nil || input.findings.unresolvedLinks[selectionID] != nil {
+            if !pending.isEmpty || observed.gap != nil || input.findings.unresolvedLinks[selectionID] != nil
+                || input.findings.unresolvedPulls[selectionID] != nil {
                 sawChange = true
                 let verified = Set(proofs.map(\.requirement))
                 state.selection.retainBlockers(pending.filter { !verified.contains($0.requirement) })
@@ -450,10 +459,20 @@ extension Proposal {
                 refusal.rechecked.append(state)
             }
         }
-        // An expiry refusal is final. Keep its fingerprint samples even
-        // when nothing changed. Ordinary stale proposals can still retry.
-        if reason == .authority && !refusal.confirmations.isEmpty { return refusal }
-        return sawChange ? refusal : nil
+        if sawChange || input.findings.rejection == .stale { return refusal }
+        // A competing first admission must retry against the winning task.
+        // Its job carries the fingerprint into a possible precondition refusal.
+        guard facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil }) else { return nil }
+        // Keep unchanged reads when a retry would stop before discovery. Check
+        // the same revisions and named selection grant as the observation effect.
+        let change = input.instruction.change
+        guard reason != .authority, (try? current.validate(change)) != nil else { return refusal }
+        if case .select(let choice) = change, let id = choice.grant,
+           (try? current.permission(id, project: choice.project, at: now())) == nil {
+            refusal.refusal = .authority
+            return refusal
+        }
+        return nil
     }
 }
 
@@ -591,7 +610,7 @@ private extension Proposal {
             // A native blocker belongs to its issue. Other terms on a PR that
             // also referenced this issue stay with that PR.
             if !read.blockers.isEmpty { state.selection.retainListedBlockers(read.blockers) }
-            confirmations[original.id, default: .init()].fingerprint = read.order
+            confirmations[original.id, default: .init()].record(read)
             guard read.issue != previous else { continue }
             previous = read.issue
             changed = true

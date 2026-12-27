@@ -1,4 +1,5 @@
 import Clocks
+import ComposableArchitecture
 import Dependencies
 import DuskInterface
 @testable import DuskService
@@ -110,6 +111,144 @@ import os
         #expect(try fixture.records.uses.map(\.grant) == [grant])
         #expect(await controller.submit(request, caller: OwnerID.current) == reply)
         #expect(reads.withLock { $0 } == 2)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor func losingAdmissionKeepsItsReadOnTheSameJob(_ laterEdit: Bool) async throws {
+        let id = UUID()
+        let (fixture, admission, losing, delayed, admitted) = try prepareAdmissions(id, laterEdit: laterEdit)
+        let refresh = delayed.instruction.change
+        let edit = try #require(delayed.findings.issueReads.first)
+        let last = try #require(losing.findings.issueReads.first)
+
+        // Resume the real effect after observation, then wait for the retry and its receipt.
+        let request = try OwnerRequest(command: .admit, input: Wire.encode(admission), requestID: id)
+        let replies = OSAllocatedUnfairLock(initialState: [Reply]())
+        let job = Job(id: UUID(), caller: OwnerID.current, request: request) { reply in
+            replies.withLock { $0.append(reply) }
+        }
+        let store = TestStore(initialState: Engine.State(committed: admitted, pending: [job.id])) {
+            Engine()
+        } withDependencies: {
+            fixture.install(in: &$0)
+            $0.repositoryClient = RepositoryClient(register: fixture.repository.register, observe: { _, _, _, _ in
+                Issue.record("An obsolete admission must stop before another read.")
+                throw DuskError.observation
+            })
+        }
+        await store.send(.observed(job, losing, retries: 2))
+        await store.receive(\.submitted)
+        await store.receive(\.observed)
+        await store.receive(\.finished) {
+            $0.pending.remove(job.id)
+            $0.committed = (try? fixture.records) ?? admitted
+        }
+        await store.finish()
+        let receipt = try #require(try fixture.portfolio.lookup(losing.instruction))
+        #expect(replies.withLock { $0 } == [receipt])
+        #expect(receipt.kind == .refused && receipt.message == DuskError.stale.rawValue)
+        #expect(store.state.committed.tasks == admitted.tasks && store.state.committed.selections == admitted.selections)
+        guard case .recorded(let reply, let held) = try fixture.environment.persist(delayed.decide()) else {
+            throw DuskError.storage
+        }
+        #expect(reply.kind == .refused && reply.message == DuskError.stale.rawValue)
+        #expect(held.selections[0].observation.issue == (laterEdit ? edit.issue : last.issue))
+        #expect(held.tasks[0].baseline?.changes == 1 && held.tasks[0].needsAssessment(held.selections[0]))
+        #expect(held.obligations.contains { $0.kind == .reassessment && $0.disposition == .required })
+        #expect(held.intents.isEmpty && held.uses == admitted.uses && held.grants == admitted.grants)
+        #expect(held.authorityRevision == admitted.authorityRevision)
+        #expect(try fixture.submit(.admit(admission), id: id) == receipt)
+        #expect(try fixture.submit(refresh, id: delayed.instruction.request) == reply)
+        #expect(try fixture.records == held)
+        #expect(try fixture.portfolio.receipt(id) == receipt)
+    }
+
+    private func prepareAdmissions(_ id: UUID, laterEdit: Bool) throws
+        -> (AdmissionFixture, Admission, Prepared, Prepared, Records) {
+        let fixture = try AdmissionFixture()
+        try fixture.register()
+        try fixture.select()
+        let admission = try fixture.allowAdmission()
+        let winner = try fixture.prepare(.admit(admission))
+        let refresh = Change.refresh(Refresh(selection: admission.selection))
+        var editor = fixture
+        editor.repository = AdmissionFixture.stub(body: "Transient edit")
+        let early = try laterEdit ? nil : editor.prepare(refresh)
+        let losing = try fixture.prepare(.admit(admission), id: id)
+        let delayed = try early ?? editor.prepare(refresh)
+        let first = try #require(winner.findings.issueReads.first)
+        let edit = try #require(delayed.findings.issueReads.first)
+        let last = try #require(losing.findings.issueReads.first)
+        try #require(first.issue == last.issue && edit.issue != first.issue)
+        try #require(first.order < edit.order && first.order < last.order)
+        try #require((edit.order > last.order) == laterEdit)
+        guard case .recorded(let ok, let admitted) = try fixture.environment.persist(winner.decide()),
+              ok.kind == .committed else { throw DuskError.storage }
+        try #require(admitted.tasks.count == 1 && admitted.uses.count == 1 && admitted.intents.isEmpty)
+        try #require(admitted.uses.first?.grant == admission.grant)
+
+        return (fixture, admission, losing, delayed, admitted)
+    }
+
+    @Test(arguments: ["before load", "after load", "after receipt"], [false, true])
+    func resubmittedAdmissionOrdersOverlappingEdits(_ placement: String, _ laterEdit: Bool) throws {
+        let disk: Fixture
+        let saved: Records
+        let receipt: Reply
+        let id = UUID()
+        do {
+            let (fixture, admission, losing, edit, admitted) = try prepareAdmissions(id, laterEdit: laterEdit)
+            disk = fixture.fixture
+            let request = try OwnerRequest(command: .admit, input: Wire.encode(admission), requestID: id)
+            let job = Job(id: UUID(), caller: OwnerID.current, request: request) { _ in }
+            let effects = try fixture.environment
+            let first = job.decide(losing)
+            guard case .stale = try effects.persist(first) else {
+                Issue.record("The competing admission must retry.")
+                return
+            }
+            try #require(try fixture.records == admitted)
+            let resubmitted = job.retrying(first)
+            func commitEdit() throws -> Reply {
+                guard case .recorded(let refused, let held) = try effects.persist(edit.decide()) else {
+                    throw DuskError.storage
+                }
+                #expect(refused.kind == .refused && refused.message == DuskError.stale.rawValue)
+                #expect(held.tasks[0].needsAssessment(held.selections[0]))
+                #expect(held.tasks[0].baseline?.changes == 1)
+                return refused
+            }
+            var other: Reply?
+            if placement == "before load" { other = try commitEdit() }
+            guard case .observed(let input) = try effects.prepare(resubmitted) else { throw DuskError.storage }
+            try #require(input.findings.rejection == .stale && input.findings.issueReads.isEmpty)
+            if placement == "after load" { other = try commitEdit() }
+            let retry = resubmitted.decide(input)
+            var result = try effects.persist(retry)
+            if case .stale = result {
+                let final = resubmitted.retrying(retry)
+                guard case .observed(let next) = try effects.prepare(final) else { throw DuskError.storage }
+                result = try effects.persist(final.decide(next))
+            }
+            guard case .recorded(let refused, _) = result else { throw DuskError.storage }
+            receipt = refused
+            #expect(receipt.kind == .refused && receipt.message == DuskError.stale.rawValue)
+            if placement == "after receipt" { other = try commitEdit() }
+
+            saved = try fixture.records
+            let latest = laterEdit ? edit : losing
+            #expect(saved.selections[0].observation.issue == latest.findings.issueReads.first?.issue)
+            #expect(saved.tasks.count == 1 && saved.tasks[0].needsAssessment(saved.selections[0]))
+            #expect(saved.obligations.contains { $0.kind == .reassessment && $0.disposition == .required })
+            #expect(saved.uses == admitted.uses && saved.grants == admitted.grants && saved.intents.isEmpty)
+            #expect(saved.authorityRevision == admitted.authorityRevision && saved.revision == admitted.revision + 2)
+            #expect(try fixture.submit(.admit(admission), id: id) == receipt)
+            #expect(try fixture.submit(edit.instruction.change, id: edit.instruction.request) == other)
+            #expect(try fixture.records == saved)
+        }
+        let reopened = try AdmissionFixture(disk)
+        #expect(try reopened.records == saved)
+        #expect(try reopened.portfolio.receipt(id) == receipt)
     }
 
     @Test @MainActor func permissionExpiresAtTheWriter() async throws {
