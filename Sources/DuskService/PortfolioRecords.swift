@@ -83,6 +83,7 @@ struct Evidence: Codable, Sendable {
     let observedAt: Int64
     let sourceRevision: Int
     let observations: [ReviewObservation]
+    var deliveryConflicts: [DeliveryConflict]?
     var confirmations: [UUID: Confirmation]?
     var interruptedIssues: [UUID: ObservationProgress]?
     let gap: DuskError?
@@ -244,11 +245,14 @@ struct Proposal: Sendable {
     var paused: Bool?
     var confirmations: [UUID: Evidence.Confirmation] = [:]
     var retryReads: [UUID: IssueRead.Batch] = [:]
+    // Ranking stops at the first contradiction for each of at most 32 candidates.
+    var deliveryConflicts: [DeliveryConflict] = []
 
     var evidence: Evidence {
         Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
             observations: input.findings.observed.map(\.value),
+            deliveryConflicts: deliveryConflicts.isEmpty ? nil : deliveryConflicts,
             confirmations: confirmations.isEmpty ? nil : confirmations,
             interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
             gap: selection?.gap ?? input.findings.gap,
@@ -367,6 +371,9 @@ extension Portfolio {
                     proposal.reconcileRetry(read, for: id, in: facts, since: newer[id])
                 }
             }
+            // The writer may replace the proposal with a refusal. The comparison
+            // still belongs to the observations submitted with this request.
+            proposal.deliveryConflicts = proposed.deliveryConflicts
             let next = facts.revision + 1
             let reply = proposal.receipt(next)
             let updatedAuthority = proposal.permission != nil || proposal.use != nil || proposal.paused != nil

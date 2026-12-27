@@ -125,7 +125,9 @@ private extension Proposal {
             candidates = input.findings.observed.filter { item in
                 let value = item.value
                 return value.ready && value.target.state == .open
-                    && !input.findings.observed.contains(where: item.contradicts)
+                    && !input.findings.observed.contains { peer in
+                        item.contradicts(peer) { deliveryConflicts.append($0) }
+                    }
                     && !facts.restricted(item.candidate, observed: value, project: project.id)
                     && !excluded.contains(value.target.number)
                     && !(value.issue.map { excluded.contains($0.number) } ?? false)
@@ -157,7 +159,7 @@ private extension Proposal {
         selection = Selection(
             id: id, project: project.id, grant: attributed, target: best.value.target, selectedAt: input.time,
             candidate: best.candidate, revision: 1, observation: best.value,
-            gap: best.progress.contradictsDelivery(in: best.value) ? .identity : nil)
+            gap: best.deliveryConflict(in: best.value) != nil ? .identity : nil)
         if let permission = attributed {
             use = GrantUse(grant: permission, operation: id, at: input.time)
         }
@@ -578,7 +580,7 @@ private extension Proposal {
             guard result.value.target == choice.target else { throw DuskError.identity }
             var observed = result.value
             try observed.reconcilePrerequisites(with: old)
-            guard !result.progress.contradictsDelivery(in: observed) else { throw DuskError.identity }
+            guard result.deliveryConflict(in: observed) == nil else { throw DuskError.identity }
             if case .refresh(let request) = input.instruction.change {
                 if state.task == nil {
                     choice.candidate = result.candidate

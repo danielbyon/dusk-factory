@@ -537,9 +537,13 @@ private struct GitHub {
         }
         read.dependencies[item.key]?.delivery = .init(item: link.key, id: pull.node_id, head: nil)
         read.dependencies[item.key]?.observedHead = pull.head.sha
-        guard pull.base.ref == project.primaryBranch,
-              pull.state == "closed", pull.merged, let merge = pull.merge_commit_sha, merge.isObjectID
-        else { return pending("The expected linked delivery is unverified.") }
+        func unverified(_ reason: DeliveryConflict.Fact) -> Check {
+            read.dependencies[item.key]?.mergeFailure = reason
+            return pending("The expected linked delivery is unverified.")
+        }
+        guard pull.base.ref == project.primaryBranch else { return unverified(.base) }
+        guard pull.state == "closed", pull.merged else { return unverified(.notMerged) }
+        guard let merge = pull.merge_commit_sha, merge.isObjectID else { return unverified(.missingMerge) }
         read.dependencies[item.key]?.merge = merge
         guard pull.head.sha == expected else { return pending("The expected linked delivery is unverified.") }
         let links: [LinkResult.Link]

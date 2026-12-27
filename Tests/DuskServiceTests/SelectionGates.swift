@@ -1487,8 +1487,65 @@ extension RepositoryIdentity {
         #expect(after.tasks.isEmpty && after.uses.isEmpty && after.grants.isEmpty)
     }
 
-    @Test(arguments: ["merge", "fallback", "object", "head", "open", "base", "requested", "link"], [false, true])
+    @Test(arguments: ["merge", "fallback", "object", "head", "open", "base", "missing", "requested", "link"], [false, true])
     func pendingAliasStillChecksTheSharedDelivery(_ response: String, _ reverse: Bool) throws {
+        try checkPendingAlias(response, reverse: reverse)
+    }
+
+    @Test(arguments: [false, true])
+    func fallbackEvidenceRollsBackWithTheChoice(_ reverse: Bool) throws {
+        try checkPendingAlias("fallback", reverse: reverse, interrupt: true)
+    }
+
+    @Test func expiredFallbackKeepsTheConflictOnItsOwnReceipt() throws {
+        let source = try RepositoryFixture()
+        let fixture = try registeredReview(source)
+        for number in [6, 9] {
+            try source.updatePull(number: number)
+            try source.updateLinks(number: number, count: 0)
+        }
+        // Rechecking an existing selection gives the writer a decision to
+        // retain when the proposed use expires before commit.
+        let existing = Candidate(item: "https://github.com/example/review/pull/9", requirements: [])
+        try fixture.select(existing)
+        for number in [22, 23] { try source.updateIssue(number: number, state: "closed") }
+        try source.updatePull(number: 8)
+        try source.write("issue23-pull8", source.read("pull8"))
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try source.updateLinks(number: 8)
+        let proof = Candidate(item: source.candidate.item, requirements: [
+            Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                        delivery: "example/review#8", head: source.head),
+        ])
+        let peer = Candidate(item: "example/review#17", requirements: [
+            Requirement(issue: "example/review#23", outcome: .mergedDelivery,
+                        delivery: "example/review#8", head: source.head),
+        ])
+        let alternate = Candidate(item: "https://github.com/example/review/pull/6", requirements: [])
+        let grant = try fixture.delegate([proof, peer, existing, alternate], until: 101)
+        let input = try fixture.prepare(fixture.delegated(grant))
+        let proposal = input.decide()
+        try #require(proposal.selection?.candidate == alternate && proposal.use?.grant == grant)
+        guard case .recorded(let reply, let after) = try fixture.portfolio.commit(proposal, now: { 101 }) else {
+            throw DuskError.storage
+        }
+        #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
+        #expect(after.selections == input.current.selections && after.uses.isEmpty)
+        #expect(after.authorityRevision == input.current.authorityRevision)
+        let stored = try decision(fixture, at: after.revision)
+        let body = try #require(stored)
+        try checkDeliveryEvidence(body, response: "open", reverse: false, peerCheck: 0)
+        #expect(try fixture.submit(input.instruction.change, id: input.instruction.request) == reply)
+        #expect(try fixture.records == after)
+    }
+
+    private func decision(_ fixture: AdmissionFixture, at revision: Int) throws -> Data? {
+        try fixture.portfolio.database.read { db in
+            try Data.fetchOne(db, sql: "SELECT body FROM evidence WHERE revision = ?", arguments: [revision])
+        }
+    }
+
+    private func checkPendingAlias(_ response: String, reverse: Bool, interrupt: Bool = false) throws {
         let source = try RepositoryFixture()
         let disk: Fixture
         let saved: Records
@@ -1501,9 +1558,9 @@ extension RepositoryIdentity {
             let other = String(repeating: "f", count: source.head.count)
             let disputed = response != "requested" && response != "link"
             let fallback = response == "fallback" || response == "requested"
+            let merge = ["merge": other, "fallback": other, "missing": ""][response]
             try source.updatePull(merged: response != "open", state: response == "open" ? "open" : "closed",
-                                  number: 8, headOverride: response == "head" ? other : nil,
-                                  merge: ["merge", "fallback"].contains(response) ? other : nil)
+                                  number: 8, headOverride: response == "head" ? other : nil, merge: merge)
             var peer = try source.read("pull8")
             if response == "object" { peer = peer.replacingOccurrences(of: "PR8", with: "other") }
             if response == "base" { peer = peer.replacingOccurrences(of: "\"main\"", with: "\"other\"") }
@@ -1514,12 +1571,15 @@ extension RepositoryIdentity {
                 Requirement(issue: "example/review#22", outcome: .mergedDelivery,
                             delivery: "example/review#8", head: source.head),
             ], order: 1)
-            let pending = Candidate(item: "example/review#17", requirements: [
+            var pending = Candidate(item: "example/review#17", requirements: [
                 Requirement(issue: "https://github.com/example/review/issues/23", outcome: .mergedDelivery,
                             delivery: "https://github.com/example/review/pull/8",
                             head: ["requested", "object"].contains(response) ? other : source.head),
             ], order: 2)
             let alternative = Candidate(item: "https://github.com/example/review/pull/6", requirements: [], order: 3)
+            if interrupt {
+                pending.requirements.insert(Requirement(issue: "example/review#21", result: "Independent check"), at: 0)
+            }
             var options = reverse ? [pending, eligible] : [eligible, pending]
             if fallback {
                 try source.updatePull(number: 6)
@@ -1545,7 +1605,20 @@ extension RepositoryIdentity {
                 try #require(detail.merge == other && detail.linkReadOrder != nil)
             }
 
-            guard case .recorded(let reply, let after) = try fixture.environment.persist(request.decide()) else {
+            let proposal = request.decide()
+            if interrupt {
+                enum Interruption: Error { case beforeCommit }
+                let time = fixture.time
+                #expect(throws: Interruption.beforeCommit) {
+                    try fixture.portfolio.commit(proposal, now: { time }) {
+                        throw Interruption.beforeCommit
+                    }
+                }
+                #expect(try fixture.records == before)
+                #expect(try fixture.portfolio.lookup(instruction) == nil)
+                #expect(try decision(fixture, at: before.revision + 1) == nil)
+            }
+            guard case .recorded(let reply, let after) = try fixture.environment.persist(proposal) else {
                 throw DuskError.storage
             }
             saved = after
@@ -1556,12 +1629,55 @@ extension RepositoryIdentity {
             #expect(after.uses.map(\.grant) == (expected.isEmpty ? [] : [grant]))
             #expect(after.authorityRevision == before.authorityRevision + expected.count)
             #expect(after.tasks.isEmpty && after.intents.isEmpty && after.grants == before.grants)
+            #expect(reply == Reply(expected.isEmpty ? .refused : .committed,
+                                   expected.isEmpty ? DuskError.held.rawValue : "Selection recorded.",
+                                   requestID: instruction.request, reference: after.selections.first?.id.uuidString,
+                                   revision: before.revision + 1))
             #expect(try fixture.submit(instruction.change, id: instruction.request) == reply)
             #expect(try fixture.records == after)
         }
         let reopened = try AdmissionFixture(disk)
         #expect(try reopened.portfolio.lookup(instruction) == receipt)
+        let revision = try #require(receipt.revision)
+        let stored = try decision(reopened, at: revision)
+        let body = try #require(stored)
+        try checkDeliveryEvidence(body, response: response, reverse: reverse, peerCheck: interrupt ? 1 : 0)
+
+        guard case .select(let order) = instruction.change else { throw DuskError.invalidInput }
+        let request = try OwnerRequest(command: .select, input: Wire.encode(order), requestID: instruction.request)
+        let job = Job(id: UUID(), caller: instruction.caller, request: request) { _ in }
+        guard case .reply(let replay) = try reopened.environment.prepare(job) else {
+            Issue.record("Replaying a recorded choice started another observation.")
+            return
+        }
+        #expect(replay == receipt)
+        #expect(try decision(reopened, at: revision) == body)
         #expect(try reopened.records == saved)
+    }
+
+    // Check the stored decision without consulting the response files. Only
+    // the reason and positions within this attempt belong in the conflict.
+    private func checkDeliveryEvidence(_ body: Data, response: String, reverse: Bool, peerCheck: Int) throws {
+        var document = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let conflicts = document.removeValue(forKey: "deliveryConflicts")
+        let expected = ["merge": "merge", "fallback": "merge", "object": "object", "head": "head",
+                        "open": "notMerged", "base": "base", "missing": "missingMerge"]
+        if let fact = expected[response] {
+            let record: NSDictionary = ["proof": reverse ? 1 : 0, "proofCheck": 0,
+                                        "peer": reverse ? 0 : 1, "peerCheck": peerCheck, "fact": fact]
+            #expect(conflicts as? [NSDictionary] == [record])
+        } else {
+            #expect(conflicts == nil)
+        }
+        let decoder = JSONDecoder()
+        let evidence = try decoder.decode(Evidence.self, from: body)
+        let older = try decoder.decode(Evidence.self, from: JSONSerialization.data(withJSONObject: document))
+        #expect(older.deliveryConflicts == nil)
+        #expect(older.observations == evidence.observations)
+        #expect(evidence.observations[reverse ? 1 : 0].prerequisites[0].issueID == "I22")
+        let pending = evidence.observations[reverse ? 0 : 1].prerequisites[peerCheck]
+        #expect(pending.issueID == "I23" && pending.delivery?.item == "example/review#8")
+        #expect(!pending.verified && pending.delivery?.head == nil && pending.delivery?.merge == nil)
     }
 
     @Test(arguments: [false, true], [false, true])

@@ -49,19 +49,26 @@ struct ObservationProgress: Codable, Sendable {
         // Compare the observed head in memory. A pending check still stores
         // only the PR identity, leaving the proposed head open to correction.
         var observedHead: String?
+        var mergeFailure: DeliveryConflict.Fact?
         enum CodingKeys: CodingKey {
             case issueID, closed, readOrder, pullReadOrder, linkReadOrder, delivery, failedItem, rejectedHead, merge
         }
 
         func contradictsPull(_ pin: Check.Delivery) -> Bool {
             if failedItem == pin.item { return rejectedHead != nil && rejectedHead == pin.head }
-            guard let delivery, delivery.item == pin.item else { return false }
-            if delivery.id != pin.id { return true }
-            // Once the PR is identified, compare its actual head and merge into
-            // the primary branch, even if the caller requested a different head.
-            guard let observedHead, let head = pin.head else { return false }
-            guard observedHead == head, let merge else { return true }
-            return pin.merge.map { $0 != merge } ?? false
+            return disagreement(with: pin) != nil
+        }
+
+        // Compare the actual response. A wrong requested head or a missing
+        // issue backlink alone says nothing about another blocker's proof.
+        func disagreement(with pin: Check.Delivery) -> DeliveryConflict.Fact? {
+            guard let delivery, delivery.item == pin.item else { return nil }
+            guard delivery.id == pin.id else { return .object }
+            guard let observedHead, let head = pin.head else { return nil }
+            guard observedHead == head else { return .head }
+            guard let merge else { return mergeFailure ?? .missingMerge }
+            if let expected = pin.merge, expected != merge { return .merge }
+            return nil
         }
     }
 
@@ -125,18 +132,6 @@ struct ObservationProgress: Codable, Sendable {
             && pull?.base.commit == target.base.commit && pull?.head.commit == target.head.commit
     }
 
-    /// Only a verified delivery pins a head. If its issue reopens, that pin
-    /// still constrains PR responses for other blockers. A pending nomination
-    /// alone cannot establish a head or merge.
-    func contradictsDelivery(in observation: ReviewObservation) -> Bool {
-        observation.prerequisites.contains { check in
-            guard let pin = check.delivery, pin.head != nil else { return false }
-            return dependencies.contains { key, detail in
-                (check.verified || key != check.requirement) && detail.contradictsPull(pin)
-            }
-        }
-    }
-
     /// Issue state and closing links belong to one requirement. A PR's identity,
     /// head and merge must agree wherever this selection uses the same delivery.
     func dependencyConflict(
@@ -196,21 +191,53 @@ struct ObservationProgress: Codable, Sendable {
     }
 }
 
+/// Both pairs of indices refer to observations and their prerequisite lists
+/// in the same receipt revision. The checks already identify the PR and issues.
+struct DeliveryConflict: Codable, Sendable {
+    enum Fact: String, Codable, Sendable { case object, head, base, notMerged, missingMerge, merge }
+    let proof: Int
+    let proofCheck: Int
+    let peer: Int
+    let peerCheck: Int
+    let fact: Fact
+}
+
 struct Observed: Sendable {
+    let position: Int
     let candidate: Candidate
     let value: ReviewObservation
     let selection: UUID?
     let progress: ObservationProgress
     let fetchStarted: UInt64
 
+    /// A verified head still constrains other blockers when its issue reopens.
+    /// Walk the checks in observation order so the first conflict is reproducible.
+    func deliveryConflict(in observation: ReviewObservation, at proof: Int? = nil) -> DeliveryConflict? {
+        for (i, check) in observation.prerequisites.enumerated() {
+            guard let pin = check.delivery, pin.head != nil else { continue }
+            for (j, peer) in value.prerequisites.enumerated()
+                where check.verified || peer.requirement != check.requirement {
+                if let fact = progress.dependencies[peer.requirement]?.disagreement(with: pin) {
+                    return DeliveryConflict(proof: proof ?? position, proofCheck: i,
+                                            peer: position, peerCheck: j, fact: fact)
+                }
+            }
+        }
+        return nil
+    }
+
     /// A delegated choice must agree with the other reads of that objective.
     /// Independent terms apply only to the designation that requested them.
-    func contradicts(_ other: Self) -> Bool {
+    func contradicts(_ other: Self, record: (DeliveryConflict) -> Void = { _ in }) -> Bool {
         let rhs = other.value
         guard value.overlaps(rhs) else { return false }
         guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created,
               progress.blockers == other.progress.blockers else { return true }
-        if progress.contradictsDelivery(in: rhs) || other.progress.contradictsDelivery(in: value) { return true }
+        if let conflict = other.deliveryConflict(in: value, at: position)
+            ?? deliveryConflict(in: rhs, at: other.position) {
+            record(conflict)
+            return true
+        }
         // Each issue still needs its own closing link.
         return value.prerequisites.contains { check in
             rhs.prerequisites.contains { peer in
@@ -381,8 +408,8 @@ extension RepositoryClient {
                     repository: value.target.repository, pullID: value.target.pullID, number: value.target.number)
                 if factsRead.issue == nil, let issue = value.issue { factsRead.record(issue) }
                 progress = factsRead
-                return Observed(candidate: candidate, value: value, selection: selection,
-                                progress: factsRead, fetchStarted: start)
+                return Observed(position: result.observed.count, candidate: candidate, value: value,
+                                selection: selection, progress: factsRead, fetchStarted: start)
             } catch {
                 if progress == nil, let failure = error as? DuskError,
                    failure == .observation || failure == .unsafePath {
