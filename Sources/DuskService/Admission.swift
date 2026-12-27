@@ -107,8 +107,29 @@ private extension Proposal {
         message = "Permission recorded."
     }
 
+    // An expired request or an interrupted final lookup can still leave two
+    // completed reads that disagree. Compare them before deciding who can win.
+    mutating func consistentCandidates() -> [Observed] {
+        let observations = input.findings.observed
+        return observations.filter { item in
+            guard item.value.ready, item.value.target.state == .open else { return false }
+            return !observations.contains { peer in
+                let conflict = item.contradicts(peer, comparedListings: {
+                    comparedListings.insert(item.position)
+                    comparedListings.insert(peer.position)
+                }, record: { deliveryConflicts.append($0) })
+                if conflict {
+                    disputedPositions.insert(item.position)
+                    disputedPositions.insert(peer.position)
+                }
+                return conflict
+            }
+        }
+    }
+
     mutating func select(_ order: Choice) throws {
         reconcileExisting(in: order.project)
+        let consistent = order.grant == nil ? [] : consistentCandidates()
         if let gap = input.findings.gap { throw gap }
         let project = try facts.project(order.project)
         let candidates: [Observed]
@@ -122,16 +143,9 @@ private extension Proposal {
             attributed = try facts.selectionPermission(
                 id, project: order.project, at: input.time, observed: input.findings.observed).id
             let excluded = scope.excludedNumbers
-            candidates = input.findings.observed.filter { item in
+            candidates = consistent.filter { item in
                 let value = item.value
-                return value.ready && value.target.state == .open
-                    && !input.findings.observed.contains { peer in
-                        item.contradicts(peer, comparedListings: {
-                            comparedListings.insert(item.position)
-                            comparedListings.insert(peer.position)
-                        }, record: { deliveryConflicts.append($0) })
-                    }
-                    && !facts.restricted(item.candidate, observed: value, project: project.id)
+                return !facts.restricted(item.candidate, observed: value, project: project.id)
                     && !excluded.contains(value.target.number)
                     && !(value.issue.map { excluded.contains($0.number) } ?? false)
                     && matches(value, in: order.project).isEmpty
@@ -430,11 +444,12 @@ extension Proposal {
     /// Never transfer permission, proof or an assessment from the old proposal.
     func refusingStaleDecision(
         in current: Records, confirmations: [UUID: Evidence.Confirmation], reason: DuskError = .stale,
-        now: () -> Int64
+        terminal: Bool = false
     ) -> Proposal? {
         // A retry may have failed before reaching an issue it read earlier.
         // A concurrent write cannot turn that rejection into a generic stale reply.
-        let stopped = retryReads.isEmpty ? nil : input.findings.rejection ?? input.findings.gap
+        let retry = !retryReads.isEmpty || priorComparison != nil
+        let stopped = retry ? input.findings.rejection ?? input.findings.gap : nil
         var refusal = Proposal(input: input, message: "", refusal: stopped ?? reason)
         var sawChange = false
         var reads = rechecked
@@ -507,22 +522,18 @@ extension Proposal {
                 refusal.rechecked.append(state)
             }
         }
-        if sawChange || stopped != nil || input.findings.rejection == .stale { return refusal }
-        // A competing first admission must retry against the winning task.
-        // Its job carries the fingerprint into a possible precondition refusal.
-        guard hasRankingEvidence || facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil })
-        else { return nil }
-        // A retry that fails before discovery cannot reproduce this comparison.
-        // If only an equivalent grant expired, the named grant may still
-        // allow a new choice. Discard this ranking and run discovery again.
+        if terminal || sawChange || stopped != nil || input.findings.rejection == .stale { return refusal }
         let change = input.instruction.change
-        guard reason != .authority || hasRankingEvidence, (try? current.validate(change)) != nil else { return refusal }
-        if case .select(let choice) = change, let id = choice.grant,
-           (try? current.permission(id, project: choice.project, at: now())) == nil {
-            refusal.refusal = .authority
-            return refusal
+        // A valid named grant permits fresh discovery after an unrelated
+        // write or the expiry of a different grant. Recompute the choice.
+        if case .select(let choice) = change, choice.grant != nil, choice.expected == current.expected {
+            return nil
         }
-        return nil
+        // A stale expansion alone must leave no receipt. Keep a comparison
+        // or an admitted task's sample if the next attempt cannot repeat it.
+        guard !disputedPositions.isEmpty || !comparedListings.isEmpty
+            || facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil }) else { return nil }
+        return reason == .authority || (try? current.validate(change)) == nil ? refusal : nil
     }
 }
 

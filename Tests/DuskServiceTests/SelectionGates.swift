@@ -1,10 +1,12 @@
 import Clocks
+import Dependencies
 import DuskInterface
 @testable import DuskService
 import Foundation
 import GRDB
 import SystemConfiguration
 import Testing
+import os
 
 extension ServiceFaults {
     @Test func refreshOfPairedIssueAndPullKeepsOneReview() throws {
@@ -1557,17 +1559,9 @@ extension RepositoryIdentity {
         }
     }
 
-    private func writeChoiceAtExpiry(
-        listing: Bool, existingReview: Bool, equivalent: Bool, intervening: (authority: Bool, fallback: Bool)?
-    ) throws -> (Fixture, Instruction, Reply, Records) {
-        let source = try RepositoryFixture()
-        var fixture = try registeredReview(source)
-        for number in [6, 9] {
-            try source.updatePull(number: number)
-            try source.updateLinks(number: number, count: 0)
-        }
-        let existing = Candidate(item: "https://github.com/example/review/pull/9", requirements: [])
-        if existingReview { try fixture.select(existing) }
+    private func deliveryAliases(
+        _ source: RepositoryFixture, listing: Bool, preferProof: Bool = false
+    ) throws -> [Candidate] {
         for number in [22, 23] { try source.updateIssue(number: number, state: "closed") }
         if listing {
             try source.write("blockers", "[[\(source.read("issue22"))]]")
@@ -1581,21 +1575,405 @@ extension RepositoryIdentity {
         let proof = Candidate(item: source.candidate.item, requirements: [
             Requirement(issue: "example/review#22", outcome: .mergedDelivery,
                         delivery: "example/review#8", head: source.head),
-        ], order: equivalent ? 1 : nil)
+        ], order: preferProof ? 1 : nil)
         let peer = Candidate(item: "example/review#17", requirements: [
             Requirement(issue: "example/review#23", outcome: .mergedDelivery,
                         delivery: "example/review#8", head: source.head),
         ])
+        return [proof, peer]
+    }
+
+    private func unlinked(_ number: Int, in source: RepositoryFixture) throws -> Candidate {
+        try source.updatePull(number: number)
+        try source.updateLinks(number: number, count: 0)
+        return Candidate(item: "https://github.com/example/review/pull/\(number)", requirements: [])
+    }
+
+    private func choiceJob(_ fixture: AdmissionFixture, named: UUID) throws -> Job {
+        let choice = try Choice(expected: fixture.expected, project: "review", grant: named)
+        let request = try OwnerRequest(command: .select, input: Wire.encode(choice), requestID: UUID())
+        return Job(id: UUID(), caller: OwnerID.current, request: request) { _ in }
+    }
+
+    // A separate refusal advances the revision without changing authority.
+    private func interruptChoice(_ job: Job, in fixture: AdmissionFixture) throws -> (Job, Proposal) {
+        let effects = try fixture.environment
+        guard case .observed(let input) = try effects.prepare(job) else { throw DuskError.storage }
+        let proposal = job.decide(input)
+        try #require(proposal.rechecked.isEmpty && proposal.use != nil)
+        try #require(fixture.submit(fixture.delegated(UUID())).kind == .refused)
+        let before = try fixture.records
+        guard case .stale = try effects.persist(proposal) else {
+            Issue.record("A receipt alone should allow rediscovery under a valid permission.")
+            throw DuskError.stale
+        }
+        #expect(try fixture.records == before)
+        #expect(try fixture.portfolio.lookup(input.instruction) == nil)
+        return (job.retrying(proposal), proposal)
+    }
+
+    @Test(arguments: ["expired", "delivery", "revision", "second receipt", "partial", "disjoint",
+                      "replaced", "settled", "fresh"])
+    func comparisonSurvivesTerminalRetry(_ mode: String) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let attempted: Prepared
+        let next: Prepared
+        let receipt: Reply
+        let saved: Records
+        let disjoint = mode == "disjoint"
+        let partial = disjoint || mode == "partial"
+        do {
+            var fixture = try registeredReview(source)
+            disk = fixture.fixture
+            var options = try deliveryAliases(source, listing: mode != "delivery", preferProof: mode == "fresh")
+                + [unlinked(6, in: source)]
+            if disjoint { options.insert(try unlinked(9, in: source), at: 0) }
+            let grant = try fixture.delegate(options, until: 101)
+            let job = try choiceJob(fixture, named: grant)
+            var (retry, proposal) = try interruptChoice(job, in: fixture)
+            try #require(proposal.selection?.target.number == 6 && proposal.use?.grant == grant)
+            var masks: [UInt32?] = [mode == "delivery" ? 0 : 1, 0, nil]
+            if disjoint { masks.insert(nil, at: 0) }
+            try #require(proposal.evidence.nativeBlockers == masks)
+            if mode == "replaced" || mode == "settled" {
+                // Both listings now agree. Only the replaced case has a new
+                // disagreement, this time about the nominated delivery.
+                if mode == "replaced" { _ = try deliveryAliases(source, listing: false) }
+                (retry, proposal) = try interruptChoice(retry, in: fixture)
+                try #require(proposal.evidence.nativeBlockers == [0, 0, nil])
+                try #require(proposal.evidence.priorComparison == nil)
+                try #require((proposal.evidence.deliveryConflicts != nil) == (mode == "replaced"))
+            }
+            attempted = proposal.input
+            switch mode {
+            case "revision": _ = try fixture.delegate([source.candidate])
+            case "partial": try source.write("item17", "{}")
+            case "disjoint": try source.write("pull7", "{}")
+            case "fresh": break
+            default: fixture.time = 101
+            }
+            let effects = try fixture.environment
+            guard case .observed(let input) = try effects.prepare(retry) else { throw DuskError.storage }
+            next = input
+            if mode == "second receipt" {
+                try #require(fixture.submit(fixture.delegated(UUID())).kind == .refused)
+            }
+            let before = try fixture.records
+            let final = retry.decide(input)
+            try #require(input.instruction.request == attempted.instruction.request)
+            try #require(input.instruction.caller == attempted.instruction.caller)
+            if mode == "expired" {
+                enum Interrupted: Error { case writer }
+                #expect(throws: Interrupted.writer) {
+                    try fixture.portfolio.commit(final, now: { 101 }) { throw Interrupted.writer }
+                }
+                #expect(try fixture.records == before)
+                #expect(try fixture.portfolio.lookup(input.instruction) == nil)
+                #expect(try decision(fixture, at: before.revision + 1) == nil)
+            }
+            guard case .recorded(let reply, let after) = try effects.persist(final) else {
+                Issue.record("Lost the terminal disposition after retry.")
+                throw DuskError.storage
+            }
+            receipt = reply
+            saved = after
+            if mode == "fresh" {
+                #expect(reply.kind == .committed)
+                #expect(after.selections.map(\.target.number) == [7])
+                #expect(after.uses.map(\.grant) == [grant])
+                #expect(after.authorityRevision == before.authorityRevision + 1)
+            } else {
+                let reason: DuskError = mode == "revision" ? .stale : (partial ? .observation : .authority)
+                #expect(reply.kind == .refused && reply.message == reason.rawValue && reply.reference == nil)
+                #expect(after.selections.isEmpty && after.uses.isEmpty)
+                #expect(after.authorityRevision == before.authorityRevision)
+                #expect(input.findings.observed.count == (partial ? 1 : 0))
+                if disjoint { #expect(input.findings.observed.first?.value.target.number == 9) }
+            }
+            #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        let body = try replayChoice(disk, attempted.instruction, receipt, saved)
+        let current = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(current.sourceRevision == next.current.revision)
+        #expect(current.observations == next.findings.observed.map(\.value))
+        if mode == "fresh" { try checkListings(body, [0, 0, nil]) }
+        else { #expect(current.nativeBlockers == nil && current.deliveryConflicts == nil) }
+        if mode == "fresh" || mode == "settled" {
+            #expect(current.priorComparison == nil)
+            return
+        }
+        let prior = try #require(current.priorComparison)
+        #expect(prior.sourceRevision == attempted.current.revision && prior.observedAt == attempted.time)
+        #expect(prior.operation == attempted.operation && prior.operation != next.operation)
+        let expected = attempted.findings.observed.map { $0.value.target.number == 7 ? $0.value : nil }
+        #expect(prior.observations == expected)
+        let delivery = mode == "delivery" || mode == "replaced"
+        var masks: [UInt32?] = [delivery ? 0 : 1, 0, nil]
+        if disjoint { masks.insert(nil, at: 0) }
+        #expect(prior.nativeBlockers == masks)
+        if delivery {
+            let conflicts = try #require(prior.deliveryConflicts)
+            try #require(conflicts.count == 1)
+            let conflict = conflicts[0]
+            #expect(conflict.proof == 0 && conflict.peer == 1 && conflict.fact == .notMerged)
+            #expect(conflict.proofCheck == 0 && conflict.peerCheck == 0)
+        } else {
+            #expect(prior.deliveryConflicts == nil)
+        }
+        var document = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        document.removeValue(forKey: "priorComparison")
+        let legacy = try JSONDecoder().decode(Evidence.self, from: JSONSerialization.data(withJSONObject: document))
+        #expect(legacy.priorComparison == nil && legacy.observations == current.observations)
+    }
+
+    @Test func bothGrantsUseOneWriterCutoff() throws {
+        let source = try RepositoryFixture()
+        let fixture = try registeredReview(source)
+        let options = try [unlinked(9, in: source), unlinked(6, in: source)]
+        let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+        for id in ids { _ = try fixture.delegate(options, until: 101, id: id, limit: 2) }
+        let job = try choiceJob(fixture, named: ids[1])
+        guard case .observed(let input) = try fixture.environment.prepare(job) else { throw DuskError.storage }
+        let proposed = job.decide(input)
+        let ticks = OSAllocatedUnfairLock(initialState: 100)
+        let clock: @Sendable () -> Int64 = {
+            ticks.withLock { value in
+                defer { value += 1 }
+                return Int64(value)
+            }
+        }
+        guard case .recorded(let receipt, let records) = try fixture.portfolio.commit(proposed, now: clock),
+              case .recorded(let replay, let after) = try fixture.portfolio.commit(proposed, now: clock) else {
+            Issue.record("Both grants covered the choice at the writer cutoff.")
+            return
+        }
+        #expect(receipt.kind == .committed && receipt == replay && after == records)
+        #expect(after.uses.map(\.grant) == [ids[0]] && after.selections.map(\.target.number) == [6])
+        #expect(ticks.withLock { $0 } == 101)
+    }
+
+    // The first sample authorizes discovery. The second checks the returned observations.
+    private func expiringDuringDiscovery(_ fixture: AdmissionFixture) throws -> RequestEffects {
+        let clock = OSAllocatedUnfairLock(initialState: 100)
+        return try withDependencies {
+            fixture.install(in: &$0)
+            $0.date = DateGenerator {
+                clock.withLock { tick in
+                    defer { tick = 101 }
+                    return Date(timeIntervalSince1970: Double(tick))
+                }
+            }
+        } operation: { try RequestEffects() }
+    }
+
+    @Test(arguments: ["named entry", "named discovery", "named writer",
+                      "attributed entry", "attributed discovery", "attributed writer"],
+          ["plain", "prior", "aliases", "both"])
+    func namedAndAttributedExpiry(_ boundary: String, _ context: String) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let instruction: Instruction
+        let receipt: Reply
+        let saved: Records
+        let namedExpires = boundary.hasPrefix("named")
+        let writer = boundary.hasSuffix("writer")
+        let prior = context == "prior" || context == "both"
+        let aliases = context == "aliases" || context == "both"
+        do {
+            var fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let existing = try unlinked(9, in: source)
+            if prior { try fixture.select(existing) }
+            var options = try [existing, unlinked(6, in: source)]
+            if aliases {
+                options += [source.candidate, Candidate(item: "example/review#17", requirements: [])]
+            }
+            let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+            let lower = try fixture.delegate(options, until: namedExpires ? 500 : 101, id: ids[0], limit: 2)
+            let named = try fixture.delegate(options, until: namedExpires ? 101 : 500, id: ids[1], limit: 2)
+            let job = try choiceJob(fixture, named: named)
+            if boundary.hasSuffix("entry") { fixture.time = 101 }
+            let effects = try boundary.hasSuffix("discovery") ? expiringDuringDiscovery(fixture) : fixture.environment
+            guard case .observed(let input) = try effects.prepare(job) else { throw DuskError.storage }
+            instruction = input.instruction
+            let proposal = job.decide(input)
+            let stopped = namedExpires && boundary.hasSuffix("entry")
+            try #require(input.findings.observed.map(\.candidate) == (stopped ? [] : options))
+            try #require(input.time == (writer ? 100 : 101))
+            if writer {
+                try #require(proposal.use?.grant == lower && proposal.selection?.target.number == 6)
+                try #require(proposal.rechecked.count == (prior ? 1 : 0))
+            }
+            let before = try fixture.records
+            fixture.time = 101
+            let atCutoff = try fixture.environment
+            var result = try atCutoff.persist(proposal)
+            if !namedExpires && writer {
+                try #require(try fixture.portfolio.lookup(instruction) == nil)
+                guard case .stale = result else {
+                    Issue.record("Expiry of the attributed grant must allow a fresh choice.")
+                    return
+                }
+                #expect(try fixture.records == before)
+                let retry = job.retrying(proposal)
+                guard case .observed(let next) = try atCutoff.prepare(retry) else { throw DuskError.storage }
+                try #require(next.findings.observed.map(\.candidate) == options)
+                result = try atCutoff.persist(retry.decide(next))
+            }
+            guard case .recorded(let reply, let after) = result else { throw DuskError.storage }
+            receipt = reply
+            saved = after
+            if namedExpires {
+                #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
+                #expect(after.authorityRevision == before.authorityRevision)
+                #expect(after.uses.isEmpty && after.selections == before.selections)
+            } else {
+                #expect(reply.kind == .committed)
+                #expect(after.uses.map(\.grant) == [named])
+                #expect(after.selections.filter { $0.grant == named }.map(\.target.number) == [6])
+                #expect(after.authorityRevision == before.authorityRevision + 1)
+            }
+            #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        _ = try replayChoice(disk, instruction, receipt, saved)
+    }
+
+    @Test(arguments: [false, true], ["expiry", "interrupted", "other receipt"])
+    func completedComparisonsBeforeRefusal(_ listing: Bool, _ boundary: String) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let instruction: Instruction
+        let receipt: Reply
+        let saved: Records
+        let interrupted = boundary == "interrupted"
+        do {
+            let fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let options = try deliveryAliases(source, listing: listing) + [unlinked(6, in: source)]
+            let named = try fixture.delegate(options, until: 101)
+            let job = try choiceJob(fixture, named: named)
+            if interrupted { try source.write("pull6", "{}") }
+            let effects = try interrupted ? fixture.environment : expiringDuringDiscovery(fixture)
+            guard case .observed(let input) = try effects.prepare(job) else { throw DuskError.storage }
+            instruction = input.instruction
+            try #require(input.findings.observed.count == (interrupted ? 2 : 3))
+            let proposed = job.decide(input)
+            let reason: DuskError = interrupted ? .observation : .authority
+            try #require(proposed.refusal == reason && proposed.use == nil)
+            if boundary == "other receipt" {
+                try #require(fixture.submit(fixture.delegated(UUID())).kind == .refused)
+            }
+            let before = try fixture.records
+            guard case .recorded(let reply, let after) = try effects.persist(proposed) else {
+                Issue.record("The terminal refusal lost the completed comparison.")
+                throw DuskError.storage
+            }
+            saved = after
+            receipt = reply
+            #expect(reply.kind == .refused && reply.message == reason.rawValue && reply.reference == nil)
+            #expect(after.uses.isEmpty && after.selections.isEmpty && after.authorityRevision == before.authorityRevision)
+            #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        let body = try replayChoice(disk, instruction, receipt, saved)
+        var masks: [UInt32?] = [listing ? 1 : 0, 0]
+        if !interrupted { masks.append(nil) }
+        try checkListings(body, masks)
+        try checkDeliveryEvidence(body, response: listing ? "link" : "open", reverse: false, peerCheck: 0)
+    }
+
+    @Test(arguments: ["discovery", "writer", "held", "named conflict", "attributed conflict"])
+    func recheckAtSelectionCutoff(_ mode: String) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let instruction: Instruction
+        let receipt: Reply
+        let saved: Records
+        let conflict = mode.hasSuffix("conflict")
+        let held = mode == "held"
+        do {
+            var fixture = try registeredReview(source)
+            disk = fixture.fixture
+            var existing = try unlinked(9, in: source)
+            if !conflict {
+                try source.updateIssue(number: 22)
+                existing.requirements = [
+                    Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                                delivery: "example/review#8", head: source.head),
+                ]
+            }
+            try fixture.select(existing)
+            let previous = try fixture.selection
+            try #require(previous.ready == conflict)
+            if conflict {
+                try source.updatePull(merged: true, state: "closed", number: 9)
+            } else {
+                try source.updateIssue(number: 22, state: "closed")
+                try source.updatePull(merged: true, state: "closed", number: 8)
+                try source.updateLinks(number: 8)
+            }
+            let options = try held ? [existing] : [existing, unlinked(6, in: source)]
+            let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+            let attributedExpires = mode == "attributed conflict"
+            if !held {
+                _ = try fixture.delegate(options, until: attributedExpires ? 101 : 500, id: ids[0], limit: 2)
+            }
+            let named = try fixture.delegate(options, until: held || attributedExpires ? 500 : 101,
+                                             id: ids[1], limit: held ? 1 : 2)
+            let job = try choiceJob(fixture, named: named)
+            let effects = try mode == "discovery" ? expiringDuringDiscovery(fixture) : fixture.environment
+            guard case .observed(let input) = try effects.prepare(job) else { throw DuskError.storage }
+            instruction = input.instruction
+            try #require(input.findings.observed.map(\.candidate) == options)
+            let proposed = job.decide(input)
+            if conflict { try #require(proposed.rechecked.first?.selection.gap == .identity) }
+            else { try #require(input.findings.observed.first?.value.ready == true) }
+            if !held && mode != "discovery" { try #require(proposed.use?.grant == ids[0]) }
+            let before = try fixture.records
+            fixture.time = 101
+            guard case .recorded(let reply, let after) = try fixture.environment.persist(proposed) else {
+                throw DuskError.storage
+            }
+            saved = after
+            receipt = reply
+            let reason: DuskError = held ? .held : .authority
+            #expect(reply.kind == .refused && reply.message == reason.rawValue && reply.reference == nil)
+            #expect(after.uses.isEmpty && after.authorityRevision == before.authorityRevision)
+            #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
+            try #require(after.selections.map(\.id) == [previous.id])
+            let current = after.selections[0]
+            #expect(current.ready == held)
+            if conflict {
+                #expect(current.gap == .identity && current.observation == previous.observation)
+            } else {
+                let check = try #require(current.observation.prerequisites.first)
+                #expect(check.delivery?.id == "PR8" && check.verified == held)
+                #expect(check.delivery?.head == (held ? source.head : nil))
+                #expect(check.delivery?.merge == (held ? source.head : nil))
+            }
+        }
+        _ = try replayChoice(disk, instruction, receipt, saved)
+    }
+
+    private func writeChoiceAtExpiry(
+        listing: Bool, existingReview: Bool, equivalent: Bool, intervening: (authority: Bool, fallback: Bool)?
+    ) throws -> (Fixture, Instruction, Reply, Records) {
+        let source = try RepositoryFixture()
+        var fixture = try registeredReview(source)
+        for number in [6, 9] {
+            try source.updatePull(number: number)
+            try source.updateLinks(number: number, count: 0)
+        }
+        let existing = Candidate(item: "https://github.com/example/review/pull/9", requirements: [])
+        if existingReview { try fixture.select(existing) }
+        var options = try deliveryAliases(source, listing: listing, preferProof: equivalent)
         let alternate = Candidate(item: "https://github.com/example/review/pull/6", requirements: [])
-        var options = [proof, peer]
         if existingReview { options.append(existing) }
         if intervening?.fallback != false { options.append(alternate) }
         let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
         let grant = try fixture.delegate(options, until: 101, id: ids[0], limit: equivalent ? 2 : 1)
         let named = equivalent ? try fixture.delegate(options, id: ids[1], limit: 2) : grant
-        let choice = try Choice(expected: fixture.expected, project: "review", grant: named)
-        let request = try OwnerRequest(command: .select, input: Wire.encode(choice), requestID: UUID())
-        let job = Job(id: UUID(), caller: OwnerID.current, request: request) { _ in }
+        let job = try choiceJob(fixture, named: named)
         guard case .observed(let input) = try fixture.environment.prepare(job) else { throw DuskError.storage }
         let proposal = job.decide(input)
         if intervening?.fallback == false {

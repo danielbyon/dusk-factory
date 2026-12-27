@@ -87,6 +87,7 @@ struct Evidence: Codable, Sendable {
     // empty list. A missing mask leaves membership unknown, including on older receipts.
     var nativeBlockers: [UInt32?]?
     var deliveryConflicts: [DeliveryConflict]?
+    var priorComparison: Comparison?
     var confirmations: [UUID: Confirmation]?
     var interruptedIssues: [UUID: ObservationProgress]?
     let gap: DuskError?
@@ -94,6 +95,18 @@ struct Evidence: Codable, Sendable {
     let holds: [String: DuskError]
     let selection: UUID?
     let task: UUID?
+
+    /// A retry can stop before it can compare the same candidates. Keep at
+    /// most one earlier attempt, with empty slots for unrelated observations.
+    /// These positions never identify a current proof, confirmation or winner.
+    struct Comparison: Codable, Sendable {
+        let operation: UUID
+        let observedAt: Int64
+        let sourceRevision: Int
+        let observations: [ReviewObservation?]
+        let nativeBlockers: [UInt32?]?
+        let deliveryConflicts: [DeliveryConflict]?
+    }
 
     /// Keep the order of completed checks in the decision evidence. A successful
     /// repeat is useful to overlapping requests even when the selection is unchanged.
@@ -251,16 +264,37 @@ struct Proposal: Sendable {
     // Ranking stops at the first contradiction for each of at most 32 candidates.
     var deliveryConflicts: [DeliveryConflict] = []
     var comparedListings = Set<Int>()
-    var hasRankingEvidence: Bool { !comparedListings.isEmpty || !deliveryConflicts.isEmpty }
+    var disputedPositions = Set<Int>()
+    var priorComparison: Evidence.Comparison?
+
+    var hasEvidenceToReconcile: Bool {
+        !rechecked.isEmpty || !retryReads.isEmpty || priorComparison != nil
+            || !disputedPositions.isEmpty || !comparedListings.isEmpty
+    }
+
+    var comparisonForRetry: Evidence.Comparison? {
+        guard !disputedPositions.isEmpty else { return priorComparison }
+        let observations = input.findings.observed
+        return Evidence.Comparison(
+            operation: input.operation, observedAt: input.time, sourceRevision: input.current.revision,
+            observations: observations.map { disputedPositions.contains($0.position) ? $0.value : nil },
+            nativeBlockers: masks(for: comparedListings.intersection(disputedPositions)),
+            deliveryConflicts: deliveryConflicts.isEmpty ? nil : deliveryConflicts)
+    }
+
+    private func masks(for positions: Set<Int>) -> [UInt32?]? {
+        positions.isEmpty ? nil : input.findings.observed.map {
+            positions.contains($0.position) ? $0.nativeBlockers : nil
+        }
+    }
 
     var evidence: Evidence {
         Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
             observations: input.findings.observed.map(\.value),
-            nativeBlockers: comparedListings.isEmpty ? nil : input.findings.observed.map {
-                comparedListings.contains($0.position) ? $0.nativeBlockers : nil
-            },
+            nativeBlockers: masks(for: comparedListings),
             deliveryConflicts: deliveryConflicts.isEmpty ? nil : deliveryConflicts,
+            priorComparison: priorComparison,
             confirmations: confirmations.isEmpty ? nil : confirmations,
             interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
             gap: selection?.gap ?? input.findings.gap,
@@ -333,34 +367,52 @@ extension Portfolio {
                   AND owner=? AND settingsRevision=? AND authorityRevision=? AND paused=?
                 """, arguments: [facts.history.uuidString, facts.owner, facts.settingsRevision,
                                  facts.authorityRevision, facts.paused])
-            if revision != facts.revision {
+            let advanced = revision != facts.revision
+            if advanced {
                 facts = try Records(db)
                 guard facts.history == reference.history, facts.owner == OwnerID.current else {
                     throw DuskError.wrongHistory
                 }
-                guard proposed.selection != nil || !proposed.rechecked.isEmpty || !proposed.retryReads.isEmpty
-                    || proposed.hasRankingEvidence else { return .stale }
+            }
+            // A reusable grant can take the charge only while the named
+            // grant still permits selection. Use one cutoff for both.
+            let selectionTime: Int64?
+            let namedUnavailable: Bool
+            if case .select(let choice) = instruction.change, let id = choice.grant,
+               choice.expected == facts.expected, proposed.input.findings.rejection == nil {
+                let time = now()
+                selectionTime = time
+                namedUnavailable = proposed.refusal == .authority
+                    || (try? facts.permission(id, project: choice.project, at: time)) == nil
+                // If the only grant expired and there is no evidence to
+                // preserve, the ordinary retry can confirm expiry before reading.
+                if namedUnavailable, proposed.use?.grant == id, !proposed.hasEvidenceToReconcile {
+                    return .stale
+                }
+            } else {
+                selectionTime = nil
+                namedUnavailable = false
+            }
+            if advanced || namedUnavailable {
+                guard namedUnavailable || proposed.selection != nil || proposed.hasEvidenceToReconcile
+                else { return .stale }
                 let orders = proposed.confirmations.compactMapValues { $0.samples?.map(\.order).sorted() }
                 let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision, around: orders)
-                guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer, now: now)
-                else { return .stale }
+                guard let refusal = proposed.refusingStaleDecision(
+                    in: facts, confirmations: newer, reason: namedUnavailable ? .authority : .stale,
+                    terminal: namedUnavailable
+                ) else { return .stale }
                 proposal = refusal
             }
             if let use = proposal.use {
                 let permission = proposal.permission ?? facts.grants.first { $0.id == use.grant }
                 guard let permission, permission.id == use.grant else { return .stale }
-                let time = now()
+                let time = selectionTime ?? now()
                 if !permission.covers(permission.scope, project: permission.project, at: time, in: facts) {
-                    // Check the named and attributed grants at the same instant.
-                    if let refusal = proposal.refusingStaleDecision(
-                        in: facts, confirmations: [:], reason: .authority, now: { time }
-                    ) {
-                        proposal = refusal
-                    } else {
-                        guard case .select = instruction.change, !proposal.hasRankingEvidence,
-                              !proposal.rechecked.isEmpty else { return .stale }
-                        proposal = Proposal(input: proposal.input, message: "", refusal: .authority)
-                    }
+                    guard let refusal = proposal.refusingStaleDecision(
+                        in: facts, confirmations: [:], reason: .authority
+                    ) else { return .stale }
+                    proposal = refusal
                 } else if case .selection = permission.scope {
                     guard let selection = proposal.selection, selection.grant == permission.id,
                           !facts.restricted(selection.candidate, observed: selection.observation,
@@ -368,7 +420,7 @@ extension Portfolio {
                 }
             } else if let permission = proposal.permission, permission.revokedAt == nil,
                       permission.validUntil <= now() {
-                proposal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority, now: now)
+                proposal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority)
                     ?? Proposal(input: proposal.input, message: "", refusal: .authority)
             }
             // The retry's own validation determines the receipt. Recover only
@@ -382,6 +434,7 @@ extension Portfolio {
             }
             // The writer may replace the proposal with a refusal. The comparison
             // still belongs to the observations submitted with this request.
+            proposal.priorComparison = proposed.priorComparison
             proposal.comparedListings = proposed.comparedListings
             proposal.deliveryConflicts = proposed.deliveryConflicts
             let next = facts.revision + 1

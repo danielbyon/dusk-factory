@@ -191,8 +191,8 @@ struct ObservationProgress: Codable, Sendable {
     }
 }
 
-/// Both pairs of indices refer to observations and their prerequisite lists
-/// in the same receipt revision. The checks already identify the PR and issues.
+/// The indices refer to observations and checks from one discovery attempt.
+/// Never resolve them against another attempt, even on the same receipt.
 struct DeliveryConflict: Codable, Sendable {
     enum Fact: String, Codable, Sendable { case object, head, base, notMerged, missingMerge, merge }
     let proof: Int
