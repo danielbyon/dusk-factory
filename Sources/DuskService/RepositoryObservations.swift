@@ -315,12 +315,17 @@ private struct GitHub {
         } else {
             selected = try resolve(item, progress: &read)
         }
-        let pull: Pull = try query(["repos/\(repo.name)/pulls/\(selected.number)"])
+        // The request identifies the PR we tried to read. A failed response
+        // can hold that PR, but it cannot establish an object ID.
+        read.number = selected.number
+        let pull: Pull
+        do {
+            defer { read.pullReadOrder = DispatchTime.now().uptimeNanoseconds }
+            pull = try query(["repos/\(repo.name)/pulls/\(selected.number)"])
+        }
         guard pull.number == selected.number, pull.node_id.isMeaningful,
               pull.base.repo.id == repo.id, pull.base.repo.full_name == repo.name else { throw DuskError.identity }
         read.pullID = pull.node_id
-        read.number = pull.number
-        read.pullReadOrder = DispatchTime.now().uptimeNanoseconds
         guard selected.pullID == nil || selected.pullID == pull.node_id,
               ISO8601DateFormatter().date(from: pull.created_at) != nil else { throw DuskError.identity }
         if pull.head.repo.full_name == repo.name {
@@ -341,10 +346,11 @@ private struct GitHub {
             throw DuskError.identity
         }
         read.pull = (pull.base.reference, pull.head.reference, state)
-        let links = try linkedIssues(pull)
-        // A complete list can disprove the requested link. Sample it before
-        // checking the designation, even when that check ends discovery.
-        read.linkReadOrder = DispatchTime.now().uptimeNanoseconds
+        let links: [LinkResult.Link]
+        do {
+            defer { read.linkReadOrder = DispatchTime.now().uptimeNanoseconds }
+            links = try linkedIssues(pull)
+        }
         let linked: LinkResult.Link?
         if let issueNumber = selected.issue {
             let matches = links.filter { $0.number == issueNumber && $0.repository.nameWithOwner == repo.name }
@@ -487,18 +493,31 @@ private struct GitHub {
             return pending("Closure alone does not verify delivery.")
         }
         let link = try GitHubItem(delivery, repository: item.repository)
-        let pull: Pull = try query(["\(path)/pulls/\(link.number)"])
-        guard pull.number == link.number, pull.base.repo.id == project.repository.id,
-              pull.base.repo.full_name == item.repository, pull.node_id.isMeaningful,
-              pull.head.sha.isObjectID else { throw DuskError.identity }
-        read.dependencies[item.key]?.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+        let pull: Pull
+        do {
+            defer { read.dependencies[item.key]?.pullReadOrder = DispatchTime.now().uptimeNanoseconds }
+            pull = try query(["\(path)/pulls/\(link.number)"])
+            guard pull.number == link.number, pull.base.repo.id == project.repository.id,
+                  pull.base.repo.full_name == item.repository, pull.node_id.isMeaningful,
+                  pull.head.sha.isObjectID else { throw DuskError.identity }
+        } catch {
+            read.dependencies[item.key]?.failedItem = link.key
+            read.dependencies[item.key]?.rejectedHead = expected
+            throw error
+        }
         read.dependencies[item.key]?.delivery = .init(item: link.key, id: pull.node_id, head: nil)
         guard pull.base.ref == project.primaryBranch,
               pull.state == "closed", pull.merged, let merge = pull.merge_commit_sha, merge.isObjectID,
               pull.head.sha == expected else { return pending("The expected linked delivery is unverified.") }
         read.dependencies[item.key]?.merge = merge
-        let links = try linkedIssues(pull)
-        read.dependencies[item.key]?.linkReadOrder = DispatchTime.now().uptimeNanoseconds
+        let links: [LinkResult.Link]
+        do {
+            defer { read.dependencies[item.key]?.linkReadOrder = DispatchTime.now().uptimeNanoseconds }
+            links = try linkedIssues(pull)
+        } catch {
+            read.dependencies[item.key]?.rejectedHead = expected
+            throw error
+        }
         let matches = links.filter {
             $0.id == issueID || ($0.number == item.number && $0.repository.nameWithOwner == item.repository)
         }

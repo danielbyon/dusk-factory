@@ -48,9 +48,13 @@ struct Records: Equatable, Sendable {
         }
         projects = try rows("SELECT body FROM projects ORDER BY id")
         var choices: [Selection] = try rows("SELECT body FROM selections ORDER BY rowid")
-        for index in choices.indices { try choices[index].observation.restoreVerifiedMerges() }
+        let accepted: [ReviewTask] = try rows("SELECT body FROM tasks ORDER BY rowid")
+        for index in choices.indices {
+            let id = choices[index].id
+            try choices[index].observation.restoreVerifiedMerges(for: id, tasks: accepted)
+        }
         selections = choices
-        tasks = try rows("SELECT body FROM tasks ORDER BY rowid")
+        tasks = accepted
         obligations = try rows("SELECT body FROM obligations ORDER BY task, kind")
         grants = try rows("SELECT body FROM grants ORDER BY rowid")
         uses = try rows("SELECT body FROM grantUses ORDER BY rowid")

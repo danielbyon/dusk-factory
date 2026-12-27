@@ -338,6 +338,9 @@ private extension ReviewObservation {
             else { throw DuskError.observation }
             let check = prerequisites[index]
             guard old.issueID == nil || check.issueID != nil || !check.verified else { throw DuskError.identity }
+            // A pinned head means a delivery passed before. Without its merge
+            // we cannot tell whether a new result is the same delivery.
+            if check.verified, old.delivery?.head != nil, old.delivery?.merge == nil { throw DuskError.identity }
             try prerequisites[index].bind(issue: old.issueID, delivery: old.delivery)
             // The decision evidence carries fresh read times. Keep the original
             // proof sample in the selection so a repeat does not change its revision.
@@ -374,13 +377,15 @@ extension Proposal {
                 let order = sample.order
                 superseded = newer?.assessment.map { $0 > order } ?? false
                 if issue != prior.observation.issue || issue != live.observation.issue { sawChange = true }
-                guard !superseded, issue != state.selection.observation.issue, var task = active else { continue }
+                guard !superseded, var task = active else { continue }
+                let changed = issue != state.selection.observation.issue
                 // A later read tells us which fingerprint to display. Only
                 // a later assessment can settle the intervening edit.
                 if newer?.fingerprint.map({ $0 > order }) != true {
                     state.selection.observation.issue = issue
                     refusal.confirmations[selectionID, default: .init()].fingerprint = order
                 }
+                guard changed else { continue }
                 recordEdit(&task, order: order)
                 active = task
                 state.task = task

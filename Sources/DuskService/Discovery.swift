@@ -33,6 +33,8 @@ struct ObservationProgress: Codable, Sendable {
         var pullReadOrder: UInt64?
         var linkReadOrder: UInt64?
         var delivery: Check.Delivery?
+        // A failed read names the requested PR without binding the response's identity.
+        var failedItem: String?
         var rejectedHead: String?
         var merge: String?
 
@@ -46,11 +48,21 @@ struct ObservationProgress: Codable, Sendable {
             }
 
             if !closed || issueID != proof.issueID { return compare(readOrder, prior?.issue) }
-            guard let delivery, let current = proof.delivery, delivery.item == current.item else { return .none }
-            if delivery.id != current.id || (merge != nil && current.merge != nil && merge != current.merge) {
+            guard let current = proof.delivery else { return .none }
+            if failedItem == current.item, let rejectedHead, rejectedHead == current.head {
                 return compare(pullReadOrder, prior?.pull)
             }
-            guard let rejectedHead, rejectedHead == current.head else { return .none }
+            guard let delivery, delivery.item == current.item else { return .none }
+            // A link read on a different PR object cannot contradict this one.
+            if delivery.id != current.id { return compare(pullReadOrder, prior?.pull) }
+
+            var result = Findings.TargetConflict.none
+            if let merge, let established = current.merge, merge != established {
+                result = compare(pullReadOrder, prior?.pull)
+                if case .unresolved = result { return result }
+            }
+            // A newer merge check may still predate a failed backlink check.
+            guard let rejectedHead, rejectedHead == current.head else { return result }
             if let linkReadOrder { return compare(linkReadOrder, prior?.link) }
             return compare(pullReadOrder, prior?.pull)
         }
@@ -193,7 +205,8 @@ struct Findings: Sendable {
                 guard let order = newer?.pull, order > failed else { return .unresolved }
                 found = true
             }
-            if let failed = read.linkReadOrder, !read.linkResolved || read.issue?.id != target.issueID {
+            if read.matchesPull(target), let failed = read.linkReadOrder,
+               !read.linkResolved || read.issue?.id != target.issueID {
                 guard let order = newer?.link, order > failed else { return .unresolved }
                 found = true
             }
@@ -280,7 +293,8 @@ extension RepositoryClient {
                     // the same issue from two PRs, in either order.
                     result.interruptedIssues[selection] = progress
                 } else if let progress {
-                    for known in facts.selections where progress.sameIssue(as: known) || progress.samePull(as: known)
+                    for known in facts.selections where progress.sameIssue(as: known)
+                        || (progress.repository == known.target.repository && progress.number == known.target.number)
                         || (progress.mappingFailure != nil && project.id == known.project
                             && !known.observation.numbers.isDisjoint(with: candidate.numbers)) {
                         result.interruptedIssues[known.id] = progress

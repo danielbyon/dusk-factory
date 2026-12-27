@@ -187,16 +187,28 @@ struct ReviewObservation: Codable, Equatable, Sendable {
 
     var ready: Bool { prerequisites.allSatisfy(\.verified) }
 
-    /// Earlier selections stored the merge only in Dusk's own verified record.
-    /// Accept that exact format for a typed delivery. Never interpret user terms.
-    mutating func restoreVerifiedMerges() throws {
+    /// Earlier writers kept the merge in the verified check's evidence. Once
+    /// a blocker reopened, only a matching accepted check can supply that pin.
+    /// Restoring the pin leaves the pending check unverified.
+    mutating func restoreVerifiedMerges(for selection: UUID, tasks: [ReviewTask]) throws {
         for index in prerequisites.indices {
             let check = prerequisites[index]
-            guard check.verified, check.outcome == .mergedDelivery,
-                  let delivery = check.delivery, delivery.merge == nil, let head = delivery.head else { continue }
-            let merge = check.evidence.split(separator: " ").last.map(String.init) ?? ""
+            guard check.outcome == .mergedDelivery, let delivery = check.delivery,
+                  delivery.merge == nil, let head = delivery.head else { continue }
+            let proof: Check?
+            if check.verified {
+                proof = check
+            } else {
+                let task = tasks.first { $0.selection == selection && $0.target == target }
+                proof = task?.prerequisites.first {
+                    $0.verified && $0.outcome == .mergedDelivery && $0.requirement == check.requirement
+                        && check.issueID != nil && $0.issueID == check.issueID && $0.delivery == delivery
+                }
+            }
+            guard let proof else { continue }
+            let merge = proof.evidence.split(separator: " ").last.map(String.init) ?? ""
             guard merge.isObjectID,
-                  check.evidence == Check.Delivery.evidence(item: delivery.item, head: head, merge: merge)
+                  proof.evidence == Check.Delivery.evidence(item: delivery.item, head: head, merge: merge)
             else { throw DuskError.incompatible }
             prerequisites[index].delivery?.merge = merge
         }
