@@ -125,6 +125,18 @@ struct ObservationProgress: Codable, Sendable {
             && pull?.base.commit == target.base.commit && pull?.head.commit == target.head.commit
     }
 
+    /// Only a verified delivery pins a head. If its issue reopens, that pin
+    /// still constrains PR responses for other blockers. A pending nomination
+    /// alone cannot establish a head or merge.
+    func contradictsDelivery(in observation: ReviewObservation) -> Bool {
+        observation.prerequisites.contains { check in
+            guard let pin = check.delivery, pin.head != nil else { return false }
+            return dependencies.contains { key, detail in
+                (check.verified || key != check.requirement) && detail.contradictsPull(pin)
+            }
+        }
+    }
+
     /// Issue state and closing links belong to one requirement. A PR's identity,
     /// head and merge must agree wherever this selection uses the same delivery.
     func dependencyConflict(
@@ -189,6 +201,7 @@ struct Observed: Sendable {
     let value: ReviewObservation
     let selection: UUID?
     let progress: ObservationProgress
+    let fetchStarted: UInt64
 
     /// A delegated choice must agree with the other reads of that objective.
     /// Independent terms apply only to the designation that requested them.
@@ -197,8 +210,8 @@ struct Observed: Sendable {
         guard value.overlaps(rhs) else { return false }
         guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created,
               progress.blockers == other.progress.blockers else { return true }
-        // One delivery can close several issues. Its identity is common to
-        // them all, but each issue still needs its own closing link.
+        if progress.contradictsDelivery(in: rhs) || other.progress.contradictsDelivery(in: value) { return true }
+        // Each issue still needs its own closing link.
         return value.prerequisites.contains { check in
             rhs.prerequisites.contains { peer in
                 if let a = check.delivery, let b = peer.delivery, a.conflicts(with: b) { return true }
@@ -231,6 +244,7 @@ struct Findings: Sendable {
     var failedCandidate: Candidate?
     var gaps: [UUID: DuskError] = [:]
     var interruptedIssues: [UUID: ObservationProgress] = [:]
+    var failedStarts: [UUID: UInt64] = [:]
     var unresolvedPulls: [UUID: UInt64] = [:]
     var unresolvedLinks: [UUID: UInt64] = [:]
     var assessment: AttributedAssessment?
@@ -242,6 +256,10 @@ struct Findings: Sendable {
     func targetConflict(for selection: Selection, since newer: Evidence.Confirmation?) -> TargetConflict {
         let target = selection.target
         var found = false
+        if let failed = failedStarts[selection.id] {
+            guard let start = newer?.fetchStarted, start > failed else { return .unresolved }
+            found = true
+        }
         if let read = interruptedIssues[selection.id], let failure = read.mappingFailure {
             let observed = failure == .repository ? read.repositoryReadOrder : read.branchReadOrder
             let confirmation = failure == .repository ? newer?.repository : newer?.branch
@@ -354,15 +372,30 @@ extension RepositoryClient {
                     }
                 }
             }
+            // Tool resolution precedes the first repository read. A request
+            // already in flight cannot confirm that a later setup failure cleared.
+            let start = DispatchTime.now().uptimeNanoseconds
             do {
                 let value = try observe(project, input, facts.projects, &progress)
                 var factsRead = progress ?? ObservationProgress(
                     repository: value.target.repository, pullID: value.target.pullID, number: value.target.number)
                 if factsRead.issue == nil, let issue = value.issue { factsRead.record(issue) }
                 progress = factsRead
-                return Observed(candidate: candidate, value: value, selection: selection, progress: factsRead)
+                return Observed(candidate: candidate, value: value, selection: selection,
+                                progress: factsRead, fetchStarted: start)
             } catch {
-                if let selection, let progress {
+                if progress == nil, let failure = error as? DuskError,
+                   failure == .observation || failure == .unsafePath {
+                    let order = DispatchTime.now().uptimeNanoseconds
+                    if let selection {
+                        result.failedStarts[selection] = order
+                    } else {
+                        for known in facts.selections where known.project == project.id
+                            && !known.observation.numbers.isDisjoint(with: candidate.numbers) {
+                            result.failedStarts[known.id] = order
+                        }
+                    }
+                } else if let selection, let progress {
                     // Keep each interrupted read in its own slot. Resume can observe
                     // the same issue from two PRs, in either order.
                     result.interruptedIssues[selection] = progress
@@ -395,6 +428,8 @@ extension RepositoryClient {
                 let candidates: [Candidate]
                 switch (choice.candidate, choice.grant) {
                 case (let single?, nil):
+                    // Reject an invalid designation before treating its number as a known alias.
+                    try GitHubItem.validate(single, repository: project.repository.name)
                     candidates = [single]
                 case (nil, let id?):
                     // Resolve the named constraints before considering equivalent grants.

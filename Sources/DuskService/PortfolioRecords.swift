@@ -102,6 +102,7 @@ struct Evidence: Codable, Sendable {
             var link: UInt64
         }
 
+        var fetchStarted: UInt64?
         var repository: UInt64?
         var branch: UInt64?
         var reverse: UInt64?
@@ -127,6 +128,7 @@ struct Evidence: Codable, Sendable {
         init() {}
 
         init(_ read: Observed) {
+            fetchStarted = read.fetchStarted
             repository = read.progress.repositoryReadOrder
             branch = read.progress.branchReadOrder
             reverse = read.progress.resolvedPull == nil ? nil : read.progress.reverseReadOrder
@@ -174,6 +176,7 @@ struct Evidence: Codable, Sendable {
                 if let a, let b { return max(a, b) }
                 return a ?? b
             }
+            fetchStarted = latest(fetchStarted, next.fetchStarted)
             repository = latest(repository, next.repository)
             branch = latest(branch, next.branch)
             reverse = latest(reverse, next.reverse)

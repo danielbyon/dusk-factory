@@ -156,7 +156,8 @@ private extension Proposal {
         let id = input.newID
         selection = Selection(
             id: id, project: project.id, grant: attributed, target: best.value.target, selectedAt: input.time,
-            candidate: best.candidate, revision: 1, observation: best.value)
+            candidate: best.candidate, revision: 1, observation: best.value,
+            gap: best.progress.contradictsDelivery(in: best.value) ? .identity : nil)
         if let permission = attributed {
             use = GrantUse(grant: permission, operation: id, at: input.time)
         }
@@ -577,6 +578,7 @@ private extension Proposal {
             guard result.value.target == choice.target else { throw DuskError.identity }
             var observed = result.value
             try observed.reconcilePrerequisites(with: old)
+            guard !result.progress.contradictsDelivery(in: observed) else { throw DuskError.identity }
             if case .refresh(let request) = input.instruction.change {
                 if state.task == nil {
                     choice.candidate = result.candidate
