@@ -21,6 +21,7 @@ struct OwnerConnection: Sendable {
             signal(number, SIG_IGN)
             return DispatchSource.makeSignalSource(signal: number, queue: queue)
         }
+        let monitor = Task { await controller.monitor() }
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             incoming.setEventHandler {
                 let socket = accept(listener, nil, nil)
@@ -53,12 +54,18 @@ struct OwnerConnection: Sendable {
                 clients.notify(queue: queue) { done.resume() }
             }
             for source in signals {
-                source.setEventHandler { incoming.cancel() }
+                source.setEventHandler {
+                    controller.handoff.close()
+                    incoming.cancel()
+                }
                 source.resume()
             }
             incoming.resume()
             log.record(.listening)
         }
+        monitor.cancel()
+        await monitor.value
+        await controller.shutdown()
         for source in signals { source.cancel() }
         log.record(.drained)
     }

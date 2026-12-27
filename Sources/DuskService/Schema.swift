@@ -7,7 +7,9 @@ import GRDB
 enum Schema {
     static let applicationID = 0x4455534B
 
-    static func migrator(reference: PortfolioReference?, initialization: UUID?) -> DatabaseMigrator {
+    static func migrator(
+        reference: PortfolioReference?, initialization: UUID?, predecessor: Bool = false
+    ) -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("portfolio") { db in
             try db.execute(sql: """
@@ -74,6 +76,45 @@ enum Schema {
             try Receipts.insert(
                 db, caller: owner, normalized: Wire.encode(Launch.initialize(reference)), reply: receipt)
         }
+        if !predecessor {
+            migrator.registerMigration("dispatch") { db in
+                try db.execute(sql: """
+                    CREATE TABLE operations(
+                        operation TEXT PRIMARY KEY REFERENCES outbox,
+                        task TEXT NOT NULL REFERENCES tasks,
+                        successor TEXT UNIQUE REFERENCES outbox DEFERRABLE INITIALLY DEFERRED,
+                        stopped INTEGER REFERENCES receipts(revision),
+                        eligibleSince INTEGER
+                    ) STRICT;
+                    CREATE UNIQUE INDEX currentIntent ON operations(task) WHERE successor IS NULL;
+                    INSERT INTO operations(operation, task) SELECT operation, task FROM outbox;
+                    CREATE TABLE renewals(
+                        permission TEXT PRIMARY KEY REFERENCES grants, operation TEXT NOT NULL REFERENCES operations,
+                        revision INTEGER NOT NULL UNIQUE REFERENCES receipts(revision), body BLOB NOT NULL
+                    ) STRICT;
+                    CREATE TABLE attempts(
+                        id TEXT PRIMARY KEY, operation TEXT NOT NULL REFERENCES operations,
+                        revision INTEGER NOT NULL UNIQUE REFERENCES receipts(revision),
+                        current INTEGER NOT NULL CHECK(current IN (0,1)), body BLOB NOT NULL
+                    ) STRICT;
+                    CREATE UNIQUE INDEX singleClaim ON attempts(operation) WHERE current=1;
+                    CREATE TABLE reservations(
+                        resource TEXT PRIMARY KEY, attempt TEXT NOT NULL REFERENCES attempts,
+                        kind TEXT NOT NULL CHECK(kind IN ('slot','writer'))
+                    ) STRICT;
+                    CREATE TABLE retries(
+                        predecessor TEXT PRIMARY KEY REFERENCES attempts,
+                        revision INTEGER NOT NULL UNIQUE REFERENCES receipts(revision),
+                        body BLOB NOT NULL, consumedBy TEXT UNIQUE REFERENCES attempts
+                    ) STRICT;
+                    CREATE TABLE workerEvents(
+                        id TEXT PRIMARY KEY, attempt TEXT NOT NULL REFERENCES attempts,
+                        sequence INTEGER NOT NULL CHECK(sequence>0), revision INTEGER NOT NULL REFERENCES receipts(revision),
+                        body BLOB NOT NULL, UNIQUE(attempt, sequence)
+                    ) STRICT;
+                    """)
+            }
+        }
         return migrator
     }
 
@@ -86,16 +127,26 @@ enum Schema {
             """)
     }
 
+    private static let predecessorDefinitions = Result {
+        let memory = try DatabaseQueue()
+        try migrator(reference: nil, initialization: nil, predecessor: true).migrate(memory)
+        return try memory.read(definitions)
+    }
+
     private static let expectedDefinitions = Result {
         let memory = try DatabaseQueue()
         try migrator(reference: nil, initialization: nil).migrate(memory)
         return try memory.read(definitions)
     }
 
-    static func validate(_ db: Database, reference: PortfolioReference) throws {
-        let migrator = migrator(reference: reference, initialization: nil)
+    static func validate(
+        _ db: Database, reference: PortfolioReference, allowUpgrade: Bool = false
+    ) throws {
+        let sql = try definitions(db)
+        let predecessor = try allowUpgrade && sql == predecessorDefinitions.get()
+        let migrator = migrator(reference: reference, initialization: nil, predecessor: predecessor)
         guard try Int.fetchOne(db, sql: "PRAGMA application_id") == applicationID,
-              try definitions(db) == expectedDefinitions.get(),
+              try predecessor || sql == expectedDefinitions.get(),
               try !migrator.hasBeenSuperseded(db),
               try migrator.completedMigrations(db) == migrator.migrations,
               try String.fetchOne(db, sql: "PRAGMA quick_check(1)") == "ok",
@@ -114,6 +165,7 @@ enum Schema {
 }
 
 enum OwnerID {
+    static let dispatcher = "service:dispatch"
     static let reconciler = "service:reconciliation"
     // The authenticated local controller survives a capability rotation. History is checked
     // independently, before a request can reach this caller's receipt namespace.
@@ -155,6 +207,7 @@ enum Receipts {
             """)
         let paused = try Wire.encode(Launch.paused(reference))
         var last = 0
+        var latest: [UUID: String] = [:]
         while let row = try rows.next() {
             let number = try row.decode(Int.self, forColumn: "revision")
             guard number == last + 1 else { throw DuskError.incompatible }
@@ -170,6 +223,13 @@ enum Receipts {
             if bytes == paused {
                 guard !hasDecision, caller == OwnerID.current, receipt.kind == .committed, receipt.reference == nil
                 else { throw DuskError.incompatible }
+            } else if caller == OwnerID.dispatcher {
+                guard hasDecision, receipt.kind == .committed, try db.tableExists("attempts"),
+                      let body = try Data.fetchOne(db, sql: "SELECT body FROM evidence WHERE revision=?",
+                                                   arguments: [number]) else { throw DuskError.incompatible }
+                let change = try Wire.decode(DispatchRecord.self, from: bytes)
+                latest[change.key.attempt] = try change.validate(
+                    in: db, history: reference.history, revision: number, receipt: receipt, evidence: body)
             } else {
                 guard hasDecision else { throw DuskError.incompatible }
                 let command = try Wire.decode(Change.self, from: bytes)
@@ -178,6 +238,14 @@ enum Receipts {
             }
         }
         guard last == revision else { throw DuskError.incompatible }
+        if try db.tableExists("attempts") {
+            let attempts = try Row.fetchCursor(db, sql: "SELECT body FROM attempts")
+            while let row = try attempts.next() {
+                let state = try row.body(Attempt.self)
+                guard try latest.removeValue(forKey: state.id) == state.stateDigest else { throw DuskError.incompatible }
+            }
+        }
+        guard latest.isEmpty else { throw DuskError.incompatible }
     }
 
     static func insert(_ db: Database, caller: String, normalized: Data, reply: Reply) throws {

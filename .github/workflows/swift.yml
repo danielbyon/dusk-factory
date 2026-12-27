@@ -56,10 +56,15 @@ jobs:
           xcrun swift build -c "$CONFIGURATION" --force-resolved-versions
           git diff --exit-code -- Package.resolved
 
+      - name: Check the disposable harness without running a trial
+        run: |
+          set -euo pipefail
+          python3 -I -B Qualification/checks.py
+          plutil -lint Deployment/Info.plist
       - name: Run the controlled suites
         run: |
           set -euo pipefail
-          flags=(-c "$CONFIGURATION" --force-resolved-versions --xunit-output .build/results.xml)
+          flags=(-c "$CONFIGURATION" --force-resolved-versions --enable-testable-imports --xunit-output .build/results.xml)
           if [[ "$CONFIGURATION" = debug ]]; then
             flags+=(--enable-code-coverage)
           fi
@@ -73,10 +78,41 @@ jobs:
           groups = collections.Counter(c.get("classname", "").split(".")[-1] for c in cases)
           expected = {"StoreOpening", "IncompatiblePortfolio", "RepositoryIdentity", "Transactions",
                       "Permissions", "IssueChanges", "ProtocolChecks", "ReviewJourney", "ServiceFaults",
-                      "CLICompatibility", "Frameworks", "OperationalLogging"}
+                      "CLICompatibility", "Frameworks", "OperationalLogging",
+                      "DispatchMigration", "DispatchTransactions", "DispatchJourney", "DispatchWire",
+                      "LifecycleControls"}
           print("Swift Testing cases by suite", dict(groups))
           if expected.difference(groups):
               raise SystemExit(f"Missing suites {sorted(expected.difference(groups))}")
+          required = {
+              "DispatchMigration": {"upgradePreservesUnsentIdentityAndEntireReceiptHistory"},
+              "DispatchTransactions": {"claimRollbackAndCompetingDiscoveries",
+                                       "excludedRetryDoesNotRestoreTheOriginalAuthority",
+                                       "unrelatedPermissionDoesNotStrandAnAuthorizedRetry",
+                                       "excludedClaimRequiresFreshExplicitRetryAuthority",
+                                       "observationCancellationDoesNotReleaseAnActiveWriter"},
+              "DispatchJourney": {"controlsOrderAgainstTheFirstSend", "verificationIsCommittedBeforeCompletionReturns",
+                                  "stopDoesNotWaitForAnOutstandingObservation",
+                                  "retryPreflightChecksTheEarlierAmbiguityAcrossAnExcludedClaim",
+                                  "independentEvidenceBeforeAcceptance", "failingControlsCannotStarveLaterAttempts",
+                                  "inspectionBeforeClosureCannotReleaseTheWritersClaim",
+                                  "exclusionStillNeedsAnEffectCheck", "writerClearanceAfterPartialEffect",
+                                  "notificationCompetesWithAnInFlightRecoveryScan",
+                                  "lateInspectionIsRecordedWithoutReopeningTheStoppedTurn"},
+              "DispatchWire": {"outOfOrderStopIsEffectiveBeforeTheGapCloses",
+                               "missingTailAndObservationBeforeNumberingAreIndependent",
+                               "weakerObservationCannotRollBackAStop", "reconstructedHistoryCannotFinishALiveTurn"},
+              "LifecycleControls": {"registrationDoesNotStartOrStopAService",
+                                    "idleSleepNeedsAllThreeConditionsAndReleasesOnce",
+                                    "manualRestartKeepsThePausedRequestAndWaitsForExit",
+                                    "manualStopsAndRejectedStartsNeverRelaunch",
+                                    "foregroundInterruptDrainsTheOnlyOwnerAndPreservesPause"},
+          }
+          for group, names in required.items():
+              ran = {c.get("name", "").split("(")[0] for c in cases
+                     if c.get("classname", "").split(".")[-1] == group}
+              if names - ran:
+                  raise SystemExit(f"Missing {group} checks {sorted(names - ran)}")
           for suite in report.findall(".//testsuite"):
               if any(int(suite.get(key, "0")) for key in ("errors", "failures", "skipped")):
                   raise SystemExit("A required suite failed or skipped tests")

@@ -473,6 +473,7 @@ struct Prepared: Sendable {
     let time: Int64
     let newID: UUID
     let operation: UUID
+    var permittedScratch: ScratchScope?
 }
 
 extension RepositoryClient {
@@ -606,6 +607,8 @@ extension RepositoryClient {
                 pending = try facts.selection(permit.scope.selection)
             case .admit(let admission):
                 pending = try facts.selection(admission.selection)
+            case .replaceAssignment(let replacement):
+                pending = try facts.selection(facts.task(replacement.permission.scope.task).selection)
             case .authorizeAssignment(let permit):
                 pending = try facts.selection(facts.task(permit.scope.task).selection)
             case .recordAssessment(let relay):
@@ -625,7 +628,7 @@ extension RepositoryClient {
                         result.gaps[choice.id] = error as? DuskError ?? .observation
                     }
                 }
-            case .authorizeSelection, .pause, .revoke:
+            case .authorizeSelection, .pause, .revoke, .stop, .authorizeRetry:
                 break
             }
             if let selection = pending {

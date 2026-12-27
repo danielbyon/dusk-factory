@@ -59,6 +59,7 @@ final class Ownership: Sendable {
 final class Portfolio: Sendable {
     let reference: PortfolioReference
     let database: DatabaseQueue
+    let handoff = HandoffGate()
     private let ownership: Ownership
     private let identity: FileIdentity
 
@@ -78,18 +79,27 @@ final class Portfolio: Sendable {
         guard uri.hasPrefix("file:///") else { throw DuskError.unsafeOpen }
         var configuration = Configuration()
         configuration.readonly = true
-        let preflight = try DatabaseQueue(path: uri + "?mode=ro", configuration: configuration)
+        let journal = try Self.sidecar(path)
+        // A hot rollback journal makes a normal read-only query fail. In that
+        // case use the immutable handle only to prove URI handling. SQLite
+        // must recover the journal before we read any portfolio facts.
+        let mode = journal == nil ? "?mode=ro" : "?mode=ro&immutable=1"
+        let preflight = try DatabaseQueue(path: uri + mode, configuration: configuration)
         try preflight.read { db in
             try Self.verifyConnection(db, path: path, identity: identity, writable: false)
-            if request == nil { try Schema.validate(db, reference: reference) }
+            if request == nil && journal == nil {
+                try Schema.validate(db, reference: reference, allowUpgrade: true)
+            }
         }
         try preflight.close()
         try afterPreflight()
         try ownership.verify(root)
+        guard try FileIdentity.check(path) == identity, try Self.sidecar(path) == journal
+        else { throw DuskError.unsafeOpen }
         let database = try DatabaseQueue(path: uri + "?mode=rw")
         try database.read { db in
             try Self.verifyConnection(db, path: path, identity: identity, writable: true)
-            if request == nil { try Schema.validate(db, reference: reference) }
+            if request == nil { try Schema.validate(db, reference: reference, allowUpgrade: true) }
         }
         // Decode the existing portfolio before even a paused launch can mutate it.
         if request == nil {
@@ -97,17 +107,31 @@ final class Portfolio: Sendable {
                 let records = try Records(db)
                 do {
                     try Receipts.validateHistory(db, reference: reference, through: records.revision)
+                    try records.validateOperations(db)
                 } catch is DuskError {
                     throw DuskError.incompatible
                 }
             }
         }
         try Schema.migrator(reference: reference, initialization: request).migrate(database)
-        try database.read { db in try Schema.validate(db, reference: reference) }
+        try database.read { db in
+            try Schema.validate(db, reference: reference)
+            try Records(db).validateOperations(db)
+        }
         self.reference = reference
         self.ownership = ownership
         self.database = database
         self.identity = identity
+    }
+
+    private static func sidecar(_ path: String) throws -> FileIdentity? {
+        var info = stat()
+        for suffix in ["-wal", "-shm"] {
+            guard lstat(path + suffix, &info) != 0, errno == ENOENT else { throw DuskError.unsafePath }
+        }
+        if lstat(path + "-journal", &info) == 0 { return try FileIdentity.check(path + "-journal") }
+        guard errno == ENOENT else { throw DuskError.unsafePath }
+        return nil
     }
 
     deinit {
@@ -147,6 +171,12 @@ final class Portfolio: Sendable {
     /// Run before publishing a socket or scheduling startup reconciliation. A lost reply may
     /// refer to a pause the Owner has already lifted, so replay must leave the current state alone.
     func startPaused(request: UUID) throws -> Reply {
+        try handoff.serialized {
+            try pauseBeforeStartup(request)
+        }
+    }
+
+    private func pauseBeforeStartup(_ request: UUID) throws -> Reply {
         let normalized = try Wire.encode(Launch.paused(reference))
         return try database.write { db in
             try verifyOwnership(db)
@@ -157,6 +187,7 @@ final class Portfolio: Sendable {
                 UPDATE portfolio SET revision=revision+1, authorityRevision=authorityRevision+1,
                     paused=1 WHERE singleton=1 RETURNING revision
                 """)
+            try db.execute(sql: "UPDATE operations SET eligibleSince=NULL")
             let receipt = Reply(.committed, "Portfolio paused.", requestID: request, revision: revision)
             try Receipts.insert(db, caller: OwnerID.current, normalized: normalized, reply: receipt)
             return receipt

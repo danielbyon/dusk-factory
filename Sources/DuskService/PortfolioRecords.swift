@@ -19,6 +19,7 @@ struct Records: Equatable, Sendable {
     let grants: [Grant]
     let uses: [GrantUse]
     let intents: [Intent]
+    let dispatch: DispatchLedger
     let assessments: [AttributedAssessment]
 
     var expected: Preconditions {
@@ -57,7 +58,9 @@ struct Records: Equatable, Sendable {
         tasks = accepted
         obligations = try rows("SELECT body FROM obligations ORDER BY task, kind")
         grants = try rows("SELECT body FROM grants ORDER BY rowid")
-        uses = try rows("SELECT body FROM grantUses ORDER BY rowid")
+        dispatch = try DispatchLedger(db)
+        let initial: [GrantUse] = try rows("SELECT body FROM grantUses ORDER BY rowid")
+        uses = initial + dispatch.renewals
         intents = try rows("SELECT body FROM outbox ORDER BY rowid")
         assessments = try rows("SELECT body FROM assessments ORDER BY revision")
     }
@@ -290,6 +293,9 @@ struct Proposal: Sendable {
     var permission: Grant?
     var use: GrantUse?
     var intent: Intent?
+    var replaces: UUID?
+    var stop: StopOperation?
+    var retry: RetryPermission?
     var assessment: AttributedAssessment?
     var paused: Bool?
     var confirmations: [UUID: Evidence.Confirmation] = [:]
@@ -370,7 +376,20 @@ extension Portfolio {
     /// A stale internal observation never rewrites an Owner-supplied precondition.
     func commit(
         _ proposed: Proposal, now: @Sendable () -> Int64,
-        beforeCommit: () throws -> Void = {}
+        observer: DispatchObserver = DispatchObserver(), beforeCommit: () throws -> Void = {}
+    ) throws -> Commit {
+        try handoff.serialized(owner: proposed.input.instruction) {
+            let result = try write(proposed, now: now, observer: observer, beforeCommit: beforeCommit)
+            if case .recorded(let receipt, _) = result, let intent = proposed.intent,
+               receipt.kind == .committed, receipt.reference == intent.operation.uuidString {
+                try observer.reached(.committedIntent, intent.operation, nil)
+            }
+            return result
+        }
+    }
+
+    private func write(
+        _ proposed: Proposal, now: @Sendable () -> Int64, observer: DispatchObserver, beforeCommit: () throws -> Void
     ) throws -> Commit {
         let instruction = proposed.input.instruction
         return try database.write { db in
@@ -387,7 +406,7 @@ extension Portfolio {
                   proposed.input.current.owner == OwnerID.current else { throw DuskError.wrongHistory }
             var proposal = proposed
             switch instruction.change {
-            case .pause, .revoke:
+            case .pause, .revoke, .stop:
                 proposal = try Prepared(
                     instruction: instruction, current: Records(db), findings: Findings(), time: now(),
                     newID: proposed.input.newID, operation: proposed.input.operation).decide()
@@ -472,7 +491,9 @@ extension Portfolio {
             proposal.disputes = proposed.disputes
             let next = facts.revision + 1
             let reply = proposal.receipt(next)
+            if let retry = proposal.retry, retry.validUntil <= now() { return .stale }
             let updatedAuthority = proposal.permission != nil || proposal.use != nil || proposal.paused != nil
+                || proposal.stop != nil || proposal.retry != nil
             try db.execute(sql: """
                 UPDATE portfolio SET revision=?, settingsRevision=?, authorityRevision=?, paused=?
                 WHERE singleton=1
@@ -482,8 +503,23 @@ extension Portfolio {
                 ])
             try Receipts.insert(db, caller: instruction.caller, normalized: instruction.normalized, reply: reply)
             try Self.persist(proposal, revision: next, in: db)
+            if !facts.intents.isEmpty {
+                let after = try Records(db)
+                for intent in facts.intents {
+                    let id = intent.operation
+                    let eligible = after.dispatchAllowed(id, at: proposal.input.time)
+                    let since = facts.dispatch.eligibleSince[id]
+                    let renewed = proposal.use?.operation == id
+                    if eligible != (since != nil) || renewed {
+                        try db.execute(sql: "UPDATE operations SET eligibleSince=? WHERE operation=?",
+                                       arguments: [eligible ? proposal.input.time : nil, id.uuidString])
+                    }
+                }
+            }
+            let result = try Records(db)
             try beforeCommit()
-            return .recorded(reply, try Records(db))
+            if let intent = proposal.intent { try observer.reached(.writingIntent, intent.operation, nil) }
+            return .recorded(reply, result)
         }
     }
 
@@ -531,13 +567,35 @@ extension Portfolio {
                 """, arguments: [grant.id.uuidString, grant.project, try Wire.encode(grant)])
         }
         if let use = change.use {
-            try db.execute(sql: "INSERT INTO grantUses VALUES (?, ?, ?)",
-                           arguments: [use.grant.uuidString, use.operation.uuidString, try Wire.encode(use)])
+            if change.input.current.intents.contains(where: { $0.operation == use.operation }) {
+                try db.execute(sql: "INSERT INTO renewals VALUES (?, ?, ?, ?)",
+                               arguments: [use.grant.uuidString, use.operation.uuidString, revision, try Wire.encode(use)])
+            } else {
+                try db.execute(sql: "INSERT INTO grantUses VALUES (?, ?, ?)",
+                               arguments: [use.grant.uuidString, use.operation.uuidString, try Wire.encode(use)])
+            }
         }
         if let intent = change.intent {
             try db.execute(sql: "INSERT INTO outbox VALUES (?, ?, ?, ?)",
                            arguments: [intent.operation.uuidString, intent.scope.task.uuidString,
                                        intent.permission.uuidString, try Wire.encode(intent)])
+            if let prior = change.replaces {
+                try db.execute(sql: """
+                    UPDATE operations SET successor=? WHERE operation=? AND task=? AND successor IS NULL
+                        AND stopped IS NULL
+                    """, arguments: [intent.operation.uuidString, prior.uuidString, intent.scope.task.uuidString])
+                guard db.changesCount == 1 else { throw DuskError.stale }
+            }
+            try db.execute(sql: "INSERT INTO operations(operation, task, eligibleSince) VALUES (?, ?, ?)",
+                           arguments: [intent.operation.uuidString, intent.scope.task.uuidString, intent.preparedAt])
+        }
+        if let stop = change.stop {
+            try db.execute(sql: "UPDATE operations SET stopped=? WHERE operation=? AND stopped IS NULL",
+                           arguments: [revision, stop.operation.uuidString])
+        }
+        if let retry = change.retry {
+            try db.execute(sql: "INSERT INTO retries(predecessor, revision, body) VALUES (?, ?, ?)",
+                           arguments: [retry.attempt.uuidString, revision, try Wire.encode(retry)])
         }
         if let assessment = change.assessment {
             try db.execute(sql: "INSERT INTO assessments VALUES (?, ?, ?)",

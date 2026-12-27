@@ -23,6 +23,7 @@ struct Settings: Codable, Equatable, Sendable {
     var defaults: Routing?
     var orchestrator: Routing?
     let projects: [ProjectSettings]
+    var preventIdleSleep: Bool?
 }
 
 struct ProjectSettings: Codable, Equatable, Sendable {

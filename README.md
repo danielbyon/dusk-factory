@@ -1,6 +1,6 @@
 # dusk-factory
 
-Dusk records the terms of a bounded, read-only pull request review on a Mac. The Owner can select a pull request, see what still blocks admission, and inspect the accepted agreement after a restart. A separate permission can record an **unsent** assignment. Dusk has no worker launcher or GitHub write operation.
+Dusk records the terms of a bounded, read-only pull request review on a Mac. The Owner can select a pull request, see what blocks admission and inspect the agreement after a restart. Assignment requires separate permission. The standard service ships without a live worker adapter. Only the [controlled qualification host](Qualification/README.md) connects the dispatch path to a disposable worker.
 
 ## 1. Build and run
 
@@ -29,7 +29,7 @@ HISTORY='REPLACE-WITH-THE-RETAINED-HISTORY-UUID'
 "$DUSK" service start "$PORTFOLIO" "$HISTORY"
 ```
 
-Leave that process in the foreground. Stop it with Ctrl+C or SIGTERM. It stops accepting connections and waits for submitted operations. Closing a client leaves the service running. Only one process can own the portfolio.
+Leave the supervisor in the foreground. Its child alone owns the portfolio. Ctrl+C or SIGTERM tells the child to stop accepting connections and finish submitted operations. Closing a client leaves the service running. The supervisor can restart its child after a confirmed unexpected exit. It never replaces a process that might still be running.
 
 ## 2. Register a project
 
@@ -164,7 +164,7 @@ Each authorization command accepts its own document. Include `expected`, `scope`
 
 1. **Optional delegated selection.** Use `authorize-selection` with a scope containing `project`, an array of `candidates` and an array of `exclusions` (issue or PR references). Supply one to 32 candidates. The use limit cannot exceed their count. Give `select` the resulting grant UUID in `grant` instead of `candidate`. Dusk compares aliases before ranking candidates. Dusk skips a review if its aliases disagree on the target, native blockers or a shared delivery check. When Dusk compares blocker lists, it records which prerequisites GitHub listed for each alias, even if the caller also supplied them. When two blockers name the same delivery PR, Dusk compares its object ID, head and merge into the primary branch. A check that lacks one issue’s closing link can still reveal a conflict about the PR. A missing link alone affects only that issue. If a conflict about the PR rules out a candidate, Dusk records which two checks disagreed and why, even when another candidate wins. Dusk keeps different nominations and extra requirements separate. Among eligible candidates Dusk prefers lower explicit `order`, higher `priority`, older PR creation time and stable ID. The grant you name must remain valid through commit. Dusk records the use against the lowest stable ID among equivalent reusable grants. If that other grant expires first, Dusk can check the candidates again and make a fresh choice. A retry can skip a check or find the same disagreement again. For example, two aliases may still disagree about a delivery PR after a new blocker makes both ineligible. Dusk keeps each disagreement with its original observations for up to two earlier attempts. It drops the earlier comparison only when both aliases agree on the disputed fact. Only the current attempt can choose a review. An issue URL and a PR URL impose different constraints. A bare number can match a verified alias. Direct selection spends no delegated permission.
 2. **Admission.** Take `selection`, `revision` and `head` from the pending selection’s ID, revision and target head commit. Use `authorize-admission` with the reviewed agreement. Its receipt’s `reference` is the grant UUID. Then use `admit` with a fresh `expected`, the same `selection` and `revision`, and that UUID in `grant`. If a prerequisite changed, refresh and inspect the existing selection. Reassess the agreement against the new revision. A failed admission does not refund or repeat selection.
-3. **Optional assignment.** Only after separate authorization, use `authorize-assignment`. Its scope contains `task`, the task’s `revision`, `head`, `recipient` equal to the accepted `responsible` binding, `responsibility` set to `readOnlyReview` and the exact accepted `evidence` array. The receipt references the operation. The intent stays unsent. Any future dispatcher must recheck live authority and evidence before sending.
+3. **Optional assignment.** Only after separate authorization, use `authorize-assignment`. Its scope contains `task`, the task’s `revision`, `head`, `recipient` equal to the accepted `responsible` binding, `responsibility` set to `readOnlyReview` and the exact accepted `evidence` array. The receipt references the operation. Use `operation DIR HISTORY OPERATION` to inspect attempts, restrictions and independent evidence. See [Assignment and recovery](docs/execution.md) for the rules on expiry, replacement and retry.
 
 ```sh
 "$DUSK" authorize-admission "$PORTFOLIO" "$HISTORY" "$INPUTS/permission.json"
@@ -178,7 +178,7 @@ Set `TASK_ID` from the successful admission receipt’s `reference`. For any doc
 
 ### 3.2. Inspect changes and restrictions
 
-`status`, `task show`, `authority` and `receipt` read committed data without polling GitHub. Inspect the cutoff, settings, grant use, holds, obligations and next checks. `authority` accepts an optional task UUID. A recorded use remains in history after expiry or revocation. Large inspections travel in authenticated frames of at most 8 MiB. Every frame belongs to the same committed snapshot. The CLI verifies the sequence before displaying any part of it. Memory use grows with the complete view.
+`status`, `task show`, `authority`, `operation` and `receipt` read committed data without polling GitHub. Inspect the cutoff, settings, grant use, holds, obligations and next checks. `authority` accepts an optional task UUID. A recorded use remains in history after expiry or revocation. Large inspections travel in authenticated frames of at most 8 MiB. Every frame belongs to the same committed snapshot. The CLI verifies the sequence before displaying any part of it. Memory use grows with the complete view.
 
 1. `refresh` checks one selection. Startup checks every outstanding selection, including those awaiting assignment. Dusk records edits even when a duplicate selection is refused, another candidate wins or a later dependency read fails. Each observed title or body change needs reassessment, including a change back to the original text.
 2. `record-assessment` relays an existing Orchestrator assessment through the authenticated Owner connection. Check the original turn as described below. A material change holds the work. A current no-impact decision can restore the same unsent intent without spending the permission again.
@@ -233,7 +233,7 @@ The writer compares checks committed since the request took its snapshot. The mo
 
 If an issue changes and then reverts, Dusk displays the latest fingerprint even when the request that read it was refused. If a retry stops because permission expired or a lookup failed, Dusk keeps the last fingerprint it read for each affected review. An older read that saw no change leaves a later assessment intact. If the issue changes back after that assessment, the task needs a fresh assessment even if another refresh finds the assessed text again. Repeated reads of the same edit count once.
 
-Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. Before writing, the service verifies the handle and file identity again, checks that the receipt sequence reaches the current revision and decodes each historical request and disposition. Incompatible history stops startup, including a paused start. There is no background scheduler or automatic worker dispatch.
+Startup takes the exclusive lock, checks the original file and verifies SQLite’s URI handling before opening with `mode=rw`. This mode forbids creating a replacement. SQLite recovers a private rollback journal before Dusk reads portfolio facts. Dusk checks the history, schema, receipts and original intent bindings before applying the forward migration. An incompatible portfolio stops startup, including a paused start. A compatible review keeps its original operation and grant use.
 
 To check whether a service reached its listener, filter Console on the Mac by subsystem `dusk.service` and category `lifecycle`. Startup reconciliation can finish with work still on hold. A listening event means the local socket is ready. A drained event means the listener closed and the last client finished. macOS controls log retention. Use `status` and `receipt` for durable decisions.
 
@@ -250,7 +250,7 @@ Swift Testing and TCA's `TestStore` check decisions and publication order. The t
 
 Keep Foundation `Process` for Git and GitHub CLI. A move to Swift Subprocess would need to simplify the code while preserving executable checks, the restricted environment, output bounds and confirmed exit. Add other Point-Free packages only when a concrete use justifies them.
 
-Swift 6 diagnostics stay enabled. Opt-in strict memory checking flags the Darwin file, socket, process and buffer calls. Review those lifetimes before enforcing it. Authorization depends on validated values and durable grant uses across processes. A noncopyable value could protect a local handle but could not enforce that database rule. Startup remains explicit. A launchd job and a SwiftUI client sit outside this workflow.
+Swift 6 diagnostics stay enabled. Opt-in strict memory checking flags the Darwin file, socket, process and buffer calls. Review those lifetimes before enforcing it. Authorization depends on validated values and durable grant uses across processes. A noncopyable value could protect a local handle but could not enforce that database rule. Manual startup is the default. The [Mac setup instructions](docs/execution.md#4-mac-setup) explain login registration and optional idle sleep prevention.
 
 ## 6. Verify locally
 
@@ -267,7 +267,7 @@ The Swift Testing suites exercise file-backed portfolios, a real local Git check
 
 The tests use the executables beside the test bundle, including when you pass `--scratch-path`. Disposable evidence stays under `.build/runs` by default. Set `DUSK_TEST_RUN` to a short alphanumeric directory name to keep a run separate. To exercise the settings boundary, each process that needs a private settings repository creates a unique 0700 directory under `/private/tmp/dusk-settings-…`. Each fixture records its own path in `settings-location`. No test needs a real account, credentials or a live PR.
 
-The suites count observed linked-issue changes and record assessments. They cannot measure edits between reads, actual amendments, unnecessary reassessments, extra agent turns or work against obsolete terms. Live GitHub resolution, worker execution, power-loss recovery and Windows behavior require separate qualification.
+The suites count observed linked-issue changes and record assessments. They cannot measure edits between reads, actual amendments, unnecessary reassessments, extra agent turns or work against obsolete terms. Live GitHub resolution, worker execution, power-loss recovery and Windows behavior require separate qualification. The test suite never arms the [separate process trials](Qualification/README.md).
 
 ## 7. Architecture
 

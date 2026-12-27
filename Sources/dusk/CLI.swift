@@ -14,6 +14,8 @@ private struct Invocation: ParsableCommand {
             dusk service init DIR
             dusk service start DIR HISTORY [--paused]
             dusk service recover-launch DIR HISTORY REQUEST
+            dusk service login status|disable
+            dusk service login enable DIR HISTORY
             """,
         discussion: """
             DIR is the absolute portfolio directory. Keep the HISTORY UUID printed
@@ -25,6 +27,7 @@ private struct Invocation: ParsableCommand {
               authority DIR HISTORY [TASK]
               task [show] DIR HISTORY TASK
               receipt DIR HISTORY REQUEST
+              operation DIR HISTORY OPERATION
 
             Make a decision
               [project] register DIR HISTORY REVISION FILE
@@ -33,7 +36,8 @@ private struct Invocation: ParsableCommand {
 
             Decisions that take a JSON file
               authorize-selection, select, authorize-admission, admit, refresh,
-              authorize-assignment, record-assessment, revoke, resume
+              authorize-assignment, record-assessment, revoke, resume,
+              stop, authorize-retry, replace-assignment
 
             Use UUIDs for TASK and REQUEST, the current settings revision for
             REVISION and an absolute path for FILE. Pause leaves inspection available.
@@ -122,7 +126,7 @@ private struct Invocation: ParsableCommand {
         case .authority:
             let fields = try Authority.parse(values)
             return (command, fields.location.reference, try fields.task.map(Wire.encode) ?? Data())
-        case .task, .receipt:
+        case .task, .receipt, .operation:
             let fields = try Lookup.parse(values)
             return (command, fields.location.reference, try Wire.encode(fields.id))
         case .register:
@@ -133,7 +137,7 @@ private struct Invocation: ParsableCommand {
                 + Data(",\"settings\":".utf8) + document + Data("}".utf8)
             return (command, fields.location.reference, data)
         case .select, .admit, .refresh, .resume, .revoke, .authorizeSelection, .authorizeAdmission,
-             .authorizeAssignment, .recordAssessment:
+             .authorizeAssignment, .recordAssessment, .stop, .authorizeRetry, .replaceAssignment:
             let fields = try Document.parse(values)
             let document = try FileIdentity.document(fields.file)
             if command == .recordAssessment {
@@ -152,6 +156,7 @@ struct CLI {
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
             if arguments.first == "service" {
+                guard arguments.count > 1, arguments[1] != "own" else { throw DuskError.invalidInput }
                 guard let path = Bundle.main.executableURL?.resolvingSymlinksInPath()
                     .deletingLastPathComponent().appendingPathComponent("dusk-service").path
                 else { throw DuskError.unavailable }

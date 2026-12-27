@@ -8,8 +8,17 @@ import Testing
 /// directory and record custody beside the test outputs. Never reuse an existing path.
 private struct PrivateSettings {
     static let parent: Result<URL, any Error> = Result {
+        // A sandboxed runner can allow exactly one new directory in advance.
+        // Never accept a path or reuse an earlier run's settings.
+        let id: UUID
+        if let input = ProcessInfo.processInfo.environment["DUSK_TEST_SETTINGS_ID"] {
+            guard let parsed = UUID(uuidString: input), parsed.uuidString == input else { throw DuskError.unsafePath }
+            id = parsed
+        } else {
+            id = UUID()
+        }
         let root = URL(fileURLWithPath: "/private/tmp")
-            .appendingPathComponent("dusk-settings-" + UUID().uuidString)
+            .appendingPathComponent("dusk-settings-" + id.uuidString)
         guard mkdir(root.path, 0o700) == 0 else { throw DuskError.unsafePath }
         try FileIdentity.directory(root.path)
         print("Private settings fixture root", root.path)

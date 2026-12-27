@@ -41,13 +41,27 @@ struct AdmissionScope: Codable, Equatable, Sendable {
 }
 
 struct AssignmentScope: Codable, Equatable, Sendable {
-    enum Responsibility: String, Codable, Sendable { case readOnlyReview }
+    enum Responsibility: String, Codable, Sendable { case readOnlyReview, controlledAppend }
     let task: UUID
     let revision: Int
     let head: String
     let recipient: RoleBinding
     let responsibility: Responsibility
     let evidence: [String]
+    var scratch: ScratchScope?
+
+    func sameEffect(as other: Self) -> Bool {
+        task == other.task && head == other.head && recipient == other.recipient
+            && responsibility == other.responsibility && evidence == other.evidence && scratch == other.scratch
+    }
+}
+
+/// A disposable receiver maps these identities to its own private directory.
+/// No assignment carries a caller-selected file name or grants access to the checkout.
+struct ScratchScope: Codable, Equatable, Sendable {
+    let run: UUID
+    let resource: UUID
+    let maximumBytes: Int
 }
 
 enum Scope: Codable, Equatable, Sendable {
@@ -105,7 +119,7 @@ struct Intent: Codable, Equatable, Sendable {
     let target: Target
     let agreementRevision: Int
     let preparedAt: Int64
-    // This service has no dispatch adapter. A future dispatcher must revalidate before sending.
+    // This is the immutable disposition at preparation. Attempts have their own delivery evidence.
     let delivery: Delivery
     enum Delivery: String, Codable, Sendable { case unsent }
 }
@@ -205,16 +219,23 @@ extension Records {
         return grant
     }
 
+    func binding(_ intent: Intent) -> Grant? {
+        let permission = dispatch.renewals.last { $0.operation == intent.operation }?.grant ?? intent.permission
+        return grants.first { $0.id == permission }
+    }
+
     func assignmentGate(_ task: ReviewTask, selection: Selection, at time: Int64) -> Check {
-        let operation = intents.first { $0.scope.task == task.id }
-        let grant = grants.first { $0.id == operation?.permission }
+        let operation = currentIntent(for: task.id)
+        let grant = operation.flatMap(binding)
         let evidence: String
         if paused {
             evidence = "The portfolio is paused."
         } else if !selection.ready || task.needsAssessment(selection) {
             evidence = "Reconcile the selection, its prerequisites or the linked issue."
-        } else if let operation, let grant {
-            let valid = grant.scope == .assignment(operation.scope)
+        } else if let operation, dispatch.stopped.contains(operation.operation) {
+            evidence = "The operation was stopped."
+        } else if let operation, let grant, case .assignment(let bound) = grant.scope {
+            let valid = bound.sameEffect(as: operation.scope) && bound.revision <= task.revision
                 && grant.issuer == owner && grant.revokedAt == nil && grant.issuedAt <= time && time < grant.validUntil
                 && grant.expected.history == history && grant.project == selection.project
                 // An assessment can change the task revision without changing the requested work.
@@ -227,6 +248,11 @@ extension Records {
                 && uses.filter { $0.grant == grant.id }.count == 1
                 && uses.contains { $0.operation == operation.operation && $0.grant == grant.id }
             if valid {
+                if !dispatch.provenUnsent(operation.operation) {
+                    return Check(
+                        requirement: "Assignment permission", result: "Recorded assignment", verified: true,
+                        evidence: grant.id.uuidString, next: "Inspect the operation for dispatch and outcome evidence.")
+                }
                 return Check(
                     requirement: "Assignment permission", result: "Authorized intent, unsent",
                     verified: true, evidence: grant.id.uuidString,

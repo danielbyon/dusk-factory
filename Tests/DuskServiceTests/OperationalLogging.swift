@@ -182,6 +182,8 @@ private struct RecordingHandler: LogHandler {
                 try await withDependencies {
                     $0.makeOperationalLog = { OperationalLog(handler: capture) }
                     $0.uuid = .incrementing
+                    // The listener's monitor sleeps until the next scan or shutdown.
+                    $0.continuousClock = ContinuousClock()
                     $0.date = .constant(Date(timeIntervalSince1970: 120))
                     $0.repositoryClient = AdmissionFixture.stub(title: "SensitiveTitle", body: "SecretIssueBody")
                 } operation: {

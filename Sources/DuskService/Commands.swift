@@ -42,6 +42,24 @@ struct Refresh: Codable, Sendable {
     var requirements: [Requirement]?
 }
 
+struct Replacement: Codable, Sendable {
+    let predecessor: UUID
+    let permission: Permission<AssignmentScope>
+}
+
+struct StopOperation: Codable, Sendable {
+    let operation: UUID
+    var attempt: UUID?
+}
+
+struct RetryPermission: Codable, Equatable, Sendable {
+    let expected: Preconditions
+    let operation: UUID
+    let attempt: UUID
+    let validUntil: Int64
+    let acknowledgeDuplicate: Bool
+}
+
 struct Revocation: Codable, Sendable { let grant: UUID }
 
 /// Decode only the fields of the named operation. Transport credentials and caller-supplied
@@ -56,6 +74,9 @@ enum Change: Codable, Sendable {
     case recordAssessment(AssessmentRelay)
     case refresh(Refresh)
     case revoke(Revocation)
+    case replaceAssignment(Replacement)
+    case stop(StopOperation)
+    case authorizeRetry(RetryPermission)
     case pause
     case resume(Preconditions)
 
@@ -74,11 +95,14 @@ enum Change: Codable, Sendable {
         case .recordAssessment: self = .recordAssessment(try Wire.decode(AssessmentRelay.self, from: input))
         case .refresh: self = .refresh(try Wire.decode(Refresh.self, from: input))
         case .revoke: self = .revoke(try Wire.decode(Revocation.self, from: input))
+        case .replaceAssignment: self = .replaceAssignment(try Wire.decode(Replacement.self, from: input))
+        case .stop: self = .stop(try Wire.decode(StopOperation.self, from: input))
+        case .authorizeRetry: self = .authorizeRetry(try Wire.decode(RetryPermission.self, from: input))
         case .pause:
             guard input.isEmpty else { throw DuskError.invalidInput }
             self = .pause
         case .resume: self = .resume(try Wire.decode(Preconditions.self, from: input))
-        case .status, .authority, .task, .receipt: throw DuskError.invalidInput
+        case .status, .authority, .task, .receipt, .operation: throw DuskError.invalidInput
         }
     }
 
@@ -90,7 +114,9 @@ enum Change: Codable, Sendable {
         case .admit(let item): item.expected
         case .authorizeAssignment(let item): item.expected
         case .resume(let expected): expected
-        case .pause, .refresh, .register, .revoke, .recordAssessment: nil
+        case .replaceAssignment(let change): change.permission.expected
+        case .authorizeRetry(let permit): permit.expected
+        case .pause, .stop, .refresh, .register, .revoke, .recordAssessment: nil
         }
     }
 }

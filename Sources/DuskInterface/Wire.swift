@@ -15,6 +15,7 @@ package struct PortfolioReference: Codable, Sendable, Equatable {
 }
 
 package enum DuskError: String, Error, Codable, Sendable {
+    case loginUnavailable = "Login startup unavailable. Use the signed Dusk Factory app and check Login Items in System Settings."
     case invalidInput = "Invalid or unsupported input. Check the command and its fields."
     case unsafePath = "Check the canonical path, file type, owner and private permissions."
     case busy = "Another service owns this portfolio. Inspect that service before retrying."
@@ -42,11 +43,13 @@ package enum OwnerCommand: String, Codable, Sendable {
     case authorizeAdmission = "authorize-admission"
     case authorizeAssignment = "authorize-assignment"
     case recordAssessment = "record-assessment"
-    case status, task, authority, receipt
+    case status, task, authority, receipt, operation, stop
+    case replaceAssignment = "replace-assignment"
+    case authorizeRetry = "authorize-retry"
 
     package var readsOnly: Bool {
         switch self {
-        case .status, .task, .authority, .receipt: true
+        case .status, .task, .authority, .receipt, .operation: true
         default: false
         }
     }
