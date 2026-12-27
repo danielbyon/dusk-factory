@@ -1971,6 +1971,216 @@ extension RepositoryIdentity {
         }
     }
 
+    // A retry can read both nominations without comparing them. A new blocker
+    // can make both pending, or a changed issue can stop comparison at the target.
+    @Test(arguments: ["target", "listing", "closure", "link", "nomination",
+                      "object", "head", "base", "notMerged", "missingMerge", "merge"], [false, true])
+    func retryNeedsAgreementOnTheDisputedFact(_ fact: String, _ agrees: Bool) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let original: Prepared
+        let current: Prepared
+        let receipt: Reply
+        let saved: Records
+        let delivery = DeliveryConflict.Fact(rawValue: fact)
+        let masks: [UInt32?]? = fact == "target" ? nil : [fact == "listing" ? 1 : 0, 0, nil]
+        do {
+            var fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let aliases = try deliveryAliases(source, listing: false)
+            let other = String(repeating: "b", count: source.head.count)
+            var terms = aliases[delivery == nil ? 0 : 1].requirements
+            if fact == "nomination" { terms[0].head = other }
+            let peer = Candidate(item: aliases[1].item, requirements: terms)
+            let fallback = try unlinked(6, in: source)
+            let options = [aliases[0], peer, fallback]
+            let grant = try fixture.delegate(options, until: 101)
+            let client = fixture.repository
+            let merged = try source.read("pull8")
+            let pending: String
+            switch delivery {
+            case .object: pending = merged.replacingOccurrences(of: "PR8", with: "other")
+            case .head: pending = merged.replacingOccurrences(of: source.head, with: other)
+            case .base: pending = merged.replacingOccurrences(of: #""main""#, with: #""other""#)
+            case .missingMerge, .merge:
+                let oid = delivery == .missingMerge ? "" : other
+                pending = merged.replacingOccurrences(of: #""merge_commit_sha":"\#(source.head)""#,
+                                                       with: #""merge_commit_sha":"\#(oid)""#)
+            default: pending = try source.read("issue23-pull8")
+            }
+            let listed = try "[[\(source.read("issue22"))]]"
+            let additional = try "[[\(source.read("issue23"))]]"
+
+            func responses(retry: Bool) -> RepositoryClient {
+                RepositoryClient(register: client.register, observe: { project, candidate, projects, progress in
+                    if candidate == fallback {
+                        return try client.observe(project, candidate, projects, &progress)
+                    }
+                    let second = candidate == peer
+                    let differs = second && !(retry && agrees)
+                    if delivery != nil {
+                        try source.write("issue23-pull8", differs ? pending : merged)
+                        if delivery == .object {
+                            try source.updateLinks(number: 8)
+                            if differs {
+                                let link = try source.read("links8").replacingOccurrences(of: "PR8", with: "other")
+                                try source.write("links8", link)
+                            }
+                        }
+                    } else if fact == "listing" {
+                        try source.write("blockers", differs ? "[[]]" : listed)
+                    } else if fact == "closure" {
+                        try source.updateIssue(number: 22, state: differs ? "open" : "closed")
+                    } else if fact == "nomination" {
+                        // The peer's requested head misses, so it has a PR read but no link read.
+                        // On retry, a reopened issue can skip even that PR read.
+                        try source.updateIssue(number: 22, state: retry && differs ? "open" : "closed")
+                        try source.updateLinks(number: 8, count: retry ? 0 : 1)
+                    } else if fact == "link" {
+                        try source.updateLinks(number: 8, count: differs ? 0 : 1)
+                    }
+                    if retry && (delivery != nil || fact == "target") { try source.write("blockers", additional) }
+                    if delivery == nil {
+                        let changed = fact == "target" ? differs : (retry && second)
+                        if changed { try source.updateIssue(title: "Temporary edit") }
+                        else { try source.updateIssue() }
+                    }
+                    return try client.observe(project, candidate, projects, &progress)
+                })
+            }
+
+            fixture.repository = responses(retry: false)
+            let (retry, first) = try interruptChoice(choiceJob(fixture, named: grant), in: fixture)
+            original = first.input
+            try #require(first.selection?.target.number == 6 && first.use?.grant == grant)
+            try #require(first.evidence.nativeBlockers == masks)
+            try #require(first.evidence.deliveryConflicts?.first?.fact == delivery)
+            let conflict = try #require(first.disputes.first)
+            switch conflict.fact {
+            case .target: try #require(fact == "target")
+            case .listing: try #require(fact == "listing")
+            case .delivery(let recorded): try #require(recorded.fact == delivery)
+            case .checks: try #require(["closure", "link", "nomination"].contains(fact))
+            }
+
+            fixture.repository = responses(retry: true)
+            let before = try fixture.records
+            let effects = try expiringDuringDiscovery(fixture)
+            guard case .observed(let input) = try effects.prepare(retry) else { throw DuskError.storage }
+            current = input
+            let reads = input.findings.observed
+            try #require(input.findings.rejection == nil && input.findings.gap == nil)
+            try #require(reads.map(\.candidate) == options)
+            let a = reads[0], b = reads[1]
+            if let delivery {
+                try #require(!a.value.ready && !b.value.ready)
+                try #require(a.progress.blockers == ["example/review#23": "I23"])
+                try #require(b.progress.blockers == a.progress.blockers)
+                let pin = try #require(a.value.prerequisites.first?.delivery)
+                let detail = try #require(b.progress.dependencies["example/review#23"])
+                try #require(detail.pullReadOrder != nil && detail.delivery != nil)
+                #expect(detail.disagreement(with: pin) == (agrees ? nil : delivery))
+                #expect(b.value.prerequisites.first?.verified == false)
+            } else if fact == "target" {
+                try #require(!a.value.ready && !b.value.ready)
+                #expect((a.value.issue == b.value.issue) == agrees)
+            } else {
+                try #require(a.value.issue != b.value.issue)
+                if fact == "nomination" {
+                    let prior = try #require(original.findings.observed[1].progress.dependencies["example/review#22"])
+                    try #require(prior.pullReadOrder != nil && prior.linkReadOrder == nil)
+                    try #require(!a.value.ready && !b.value.ready)
+                    #expect((b.progress.dependencies["example/review#22"]?.pullReadOrder != nil) == agrees)
+                } else if fact == "listing" {
+                    try #require(a.value.ready && b.value.ready)
+                    #expect((a.progress.blockers == b.progress.blockers) == agrees)
+                } else {
+                    let detail = try #require(b.progress.dependencies["example/review#22"])
+                    #expect(detail.closed == (fact == "link" || agrees))
+                    #expect(b.value.ready == agrees)
+                }
+            }
+            let proposal = retry.decide(input)
+            try #require(proposal.evidence.deliveryConflicts == nil && proposal.evidence.nativeBlockers == nil)
+            guard case .recorded(let reply, let after) = try effects.persist(proposal) else {
+                throw DuskError.storage
+            }
+            receipt = reply
+            saved = after
+            #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
+            #expect(after.authorityRevision == before.authorityRevision && after.grants == before.grants)
+            #expect(after.uses.isEmpty && after.selections.isEmpty && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        let reads = try source.read("reads")
+        let body = try replayChoice(disk, original.instruction, receipt, saved)
+        #expect(try source.read("reads") == reads)
+        let evidence = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(evidence.sourceRevision == current.current.revision && evidence.observedAt == current.time)
+        #expect(evidence.observations == current.findings.observed.map(\.value))
+        #expect(evidence.deliveryConflicts == nil && evidence.nativeBlockers == nil && evidence.earlierComparison == nil)
+        if agrees {
+            #expect(evidence.priorComparison == nil)
+        } else {
+            let prior = try #require(evidence.priorComparison)
+            checkAttempt(prior, original, positions: [0, 1])
+            #expect(prior.nativeBlockers == masks)
+            #expect(prior.deliveryConflicts?.first?.fact == delivery)
+        }
+    }
+
+    @Test func laterTargetConflictKeepsTheEarlierListing() throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let first: Prepared
+        let second: Prepared
+        let saved: Records
+        let receipt: Reply
+        do {
+            var fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let aliases = try deliveryAliases(source, listing: true)
+            let peer = Candidate(item: "example/review#7", requirements: aliases[0].requirements)
+            let options = try [aliases[0], peer, unlinked(6, in: source)]
+            let grant = try fixture.delegate(options, until: 101)
+            let (retry, original) = try interruptChoice(choiceJob(fixture, named: grant), in: fixture)
+            first = original.input
+            try #require(original.evidence.nativeBlockers == [1, 0, nil])
+            let client = fixture.repository
+            let blocked = try source.read("blockers")
+            fixture.repository = RepositoryClient(register: client.register, observe: { project, item, projects, progress in
+                try source.write("next", item == peer ? "[[]]" : blocked)
+                if item == peer { try source.updateIssue(title: "Temporary edit") }
+                return try client.observe(project, item, projects, &progress)
+            })
+            let (last, newer) = try interruptChoice(retry, in: fixture)
+            second = newer.input
+            let pair = second.findings.observed
+            try #require(pair[0].value.issue != pair[1].value.issue)
+            try #require(pair[0].progress.blockers != pair[1].progress.blockers)
+            try #require(newer.evidence.nativeBlockers == nil)
+            let before = try fixture.records
+            fixture.time = 101
+            let effects = try fixture.environment
+            guard case .observed(let input) = try effects.prepare(last),
+                  case .recorded(let reply, let after) = try effects.persist(last.decide(input))
+            else { throw DuskError.storage }
+            saved = after
+            receipt = reply
+            #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
+            #expect(after.authorityRevision == before.authorityRevision && after.grants == before.grants)
+            #expect(after.uses.isEmpty && after.selections.isEmpty && after.tasks.isEmpty && after.intents.isEmpty)
+        }
+        let body = try replayChoice(disk, first.instruction, receipt, saved)
+        let evidence = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(evidence.observations.isEmpty && evidence.nativeBlockers == nil)
+        let target = try #require(evidence.priorComparison)
+        checkAttempt(target, second, positions: [0, 1])
+        #expect(target.nativeBlockers == nil)
+        let listing = try #require(evidence.earlierComparison)
+        checkAttempt(listing, first, positions: [0, 1])
+        #expect(listing.nativeBlockers == [1, 0, nil])
+    }
+
     @Test func bothGrantsUseOneWriterCutoff() throws {
         let source = try RepositoryFixture()
         let fixture = try registeredReview(source)

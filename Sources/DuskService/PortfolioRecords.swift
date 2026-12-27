@@ -255,7 +255,7 @@ struct RankingAttempt: Sendable {
 
     func remaining(after input: Prepared) -> Self? {
         var copy = self
-        copy.disputes.removeAll { $0.repeated(in: input.findings.observed) }
+        copy.disputes.removeAll { $0.settled(by: input.findings.observed) }
         return copy.disputes.isEmpty ? nil : copy
     }
 

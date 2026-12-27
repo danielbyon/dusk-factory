@@ -220,7 +220,9 @@ struct RankingDispute: Sendable {
         return nil
     }
 
-    func repeated(in observations: [Observed]) -> Bool {
+    /// Ranking can skip a pending pair or stop at a different disagreement.
+    /// Check the original fact directly, even when both aliases were read again.
+    func settled(by observations: [Observed]) -> Bool {
         // The two reads belong to one job in one service run. A later
         // attempt can have the same wall clock and portfolio revision.
         let cutoff = max(left.progress.checkoutReadOrder ?? left.fetchStarted,
@@ -239,37 +241,51 @@ struct RankingDispute: Sendable {
         else { return false }
         switch fact {
         case .target:
-            return true
+            return a.agreesOnTarget(with: b)
         case .listing:
-            return a.hasListing && b.hasListing
+            return a.hasListing && b.hasListing && a.progress.blockers == b.progress.blockers
         case .delivery(let conflict):
             let (proof, peer) = conflict.proof == left.position ? (left, right) : (right, left)
             let (fresh, other) = conflict.proof == left.position ? (a, b) : (b, a)
             let check = proof.value.prerequisites[conflict.proofCheck]
             let compared = peer.value.prerequisites[conflict.peerCheck]
             guard let pin = check.delivery else { return false }
-            func checked(_ original: Check, by read: Observed) -> Bool {
+            func sample(_ original: Check, from read: Observed) -> ObservationProgress.Dependency? {
                 guard let detail = read.progress.dependencies[original.requirement],
                       detail.issueID == original.issueID, detail.pullReadOrder != nil,
                       let pull = detail.delivery, pull.item == pin.item,
-                      pull.id == pin.id || pull.id == original.delivery?.id else { return false }
-                switch conflict.fact {
-                case .object: return true
-                case .head: return detail.observedHead != nil
-                case .base: return detail.observedHead == pin.head
-                case .notMerged: return detail.observedHead == pin.head && detail.mergeFailure != .base
-                case .missingMerge, .merge: return detail.observedHead == pin.head && detail.merge != nil
-                }
+                      pull.id == pin.id || pull.id == original.delivery?.id else { return nil }
+                return detail
             }
-            return checked(check, by: fresh) && checked(compared, by: other)
+            guard let x = sample(check, from: fresh), let y = sample(compared, from: other) else { return false }
+            // A different base stops the check before merge status. An open PR
+            // stops it before the merge commit. Missing values cannot agree.
+            let pinned = x.observedHead == pin.head && y.observedHead == pin.head
+            switch conflict.fact {
+            case .object: return x.delivery?.id == y.delivery?.id
+            case .head: return x.observedHead != nil && x.observedHead == y.observedHead
+            case .base: return pinned && (x.mergeFailure == .base) == (y.mergeFailure == .base)
+            case .notMerged:
+                return pinned && x.mergeFailure != .base && y.mergeFailure != .base
+                    && (x.mergeFailure == .notMerged) == (y.mergeFailure == .notMerged)
+            case .missingMerge, .merge: return pinned && x.merge != nil && x.merge == y.merge
+            }
         case .checks(let lhs, let rhs):
-            func checked(_ requirement: String, from old: Observed, by read: Observed) -> Bool {
-                guard let previous = old.progress.dependencies[requirement],
-                      let next = read.progress.dependencies[requirement], next.issueID == previous.issueID
-                else { return false }
-                return previous.linkReadOrder == nil || (next.linkReadOrder != nil && next.delivery == previous.delivery)
+            guard let oldA = left.progress.dependencies[lhs], let oldB = right.progress.dependencies[rhs],
+                  let x = a.progress.dependencies[lhs], let y = b.progress.dependencies[rhs],
+                  x.issueID == oldA.issueID, y.issueID == oldB.issueID, x.issueID == y.issueID
+            else { return false }
+            if oldA.closed != oldB.closed { return x.closed == y.closed }
+            // A head mismatch can stop the original check before the link read.
+            // A retry must still identify the same delivery PR in that case.
+            func rechecked(_ old: ObservationProgress.Dependency, _ next: ObservationProgress.Dependency) -> Bool {
+                old.delivery == next.delivery && (old.linkReadOrder == nil || next.linkReadOrder != nil)
             }
-            return checked(lhs, from: left, by: a) && checked(rhs, from: right, by: b)
+            guard rechecked(oldA, x), rechecked(oldB, y),
+                  let first = a.value.prerequisites.first(where: { $0.requirement == lhs }),
+                  let second = b.value.prerequisites.first(where: { $0.requirement == rhs })
+            else { return false }
+            return first.verified == second.verified
         }
     }
 }
@@ -298,6 +314,10 @@ struct Observed: Sendable {
         return nil
     }
 
+    fileprivate func agreesOnTarget(with other: Self) -> Bool {
+        value.target == other.value.target && value.issue == other.value.issue && value.created == other.value.created
+    }
+
     fileprivate var hasListing: Bool { progress.listingReadOrder != nil && !progress.listingFailed }
 
     /// Every listed blocker has a check, even when the caller supplied it by URL.
@@ -321,9 +341,7 @@ struct Observed: Sendable {
         }
         let rhs = other.value
         guard value.overlaps(rhs) else { return false }
-        guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created else {
-            return reject(.target)
-        }
+        guard agreesOnTarget(with: other) else { return reject(.target) }
         if position != other.position, hasListing, other.hasListing { comparedListings() }
         guard progress.blockers == other.progress.blockers else { return reject(.listing) }
         if let conflict = other.deliveryConflict(in: value, at: position)
