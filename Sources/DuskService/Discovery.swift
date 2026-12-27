@@ -17,6 +17,14 @@ struct IssueRead: Sendable {
     let order: UInt64
     var blockers: [String: String] = [:]
 
+    struct Batch: Sendable {
+        let target: Target
+        let baseline: IssueDigest
+        let revision: Int
+        let time: Int64
+        let samples: [IssueRead]
+    }
+
     func matches(_ selection: Selection) -> Bool {
         repository == selection.target.repository && issue.id == selection.target.issueID
             && issue.number == selection.observation.issue?.number
@@ -38,41 +46,22 @@ struct ObservationProgress: Codable, Sendable {
         var rejectedHead: String?
         var merge: String?
 
-        /// Compare the issue, delivery and backlink only to the matching
-        /// successful read. They can be separated by other clients' requests.
-        func conflict(with proof: Check, since prior: Evidence.Confirmation.Proof?) -> Findings.TargetConflict {
-            let sameProof = prior?.issueID == proof.issueID && prior?.delivery == proof.delivery
-            func compare(_ failure: UInt64?, _ success: UInt64?) -> Findings.TargetConflict {
-                guard sameProof, let failure, let success, success > failure else { return .unresolved }
-                return .superseded
-            }
+        // Compare the observed head in memory. A pending check still stores
+        // only the PR identity, leaving the proposed head open to correction.
+        var observedHead: String?
+        enum CodingKeys: CodingKey {
+            case issueID, closed, readOrder, pullReadOrder, linkReadOrder, delivery, failedItem, rejectedHead, merge
+        }
 
-            var result = Findings.TargetConflict.none
-            if !closed || issueID != proof.issueID {
-                result = compare(readOrder, prior?.issue)
-                if case .unresolved = result { return result }
-            }
-            // A later issue read can settle the issue conflict while the nominated
-            // PR still has a separate, more recent disagreement.
-            guard let current = proof.delivery else { return result }
-            if failedItem == current.item, let rejectedHead, rejectedHead == current.head {
-                return compare(pullReadOrder, prior?.pull)
-            }
-            guard let delivery, delivery.item == current.item else { return result }
-            // A link read on a different PR object cannot contradict this one.
-            if delivery.id != current.id { return compare(pullReadOrder, prior?.pull) }
-
-            if let merge, let established = current.merge, merge != established {
-                result = compare(pullReadOrder, prior?.pull)
-                if case .unresolved = result { return result }
-            }
-            // A newer merge check may still predate a failed backlink check.
-            guard let rejectedHead, rejectedHead == current.head else { return result }
-            if let linkReadOrder {
-                guard issueID == proof.issueID else { return result }
-                return compare(linkReadOrder, prior?.link)
-            }
-            return compare(pullReadOrder, prior?.pull)
+        func contradictsPull(_ pin: Check.Delivery) -> Bool {
+            if failedItem == pin.item { return rejectedHead != nil && rejectedHead == pin.head }
+            guard let delivery, delivery.item == pin.item else { return false }
+            if delivery.id != pin.id { return true }
+            // Once the PR is identified, compare its actual head and merge into
+            // the primary branch, even if the caller requested a different head.
+            guard let observedHead, let head = pin.head else { return false }
+            guard observedHead == head, let merge else { return true }
+            return pin.merge.map { $0 != merge } ?? false
         }
     }
 
@@ -136,14 +125,44 @@ struct ObservationProgress: Codable, Sendable {
             && pull?.base.commit == target.base.commit && pull?.head.commit == target.head.commit
     }
 
-    func dependencyConflict(with proof: Check, since prior: Evidence.Confirmation.Proof?) -> Findings.TargetConflict? {
-        if let failed = failedDetails[proof.requirement] {
-            guard let prior, prior.issueID == proof.issueID, prior.delivery == proof.delivery,
-                  failed.issueID == nil || failed.issueID == proof.issueID,
-                  prior.issue > failed.order else { return .unresolved }
-            return .superseded
+    /// Issue state and closing links belong to one requirement. A PR's identity,
+    /// head and merge must agree wherever this selection uses the same delivery.
+    func dependencyConflict(
+        with proof: Check, since confirmations: [String: Evidence.Confirmation.Proof]?
+    ) -> Findings.TargetConflict {
+        let key = proof.requirement
+        let prior = confirmations?[key]
+        let matching = prior?.issueID == proof.issueID && prior?.delivery == proof.delivery ? prior : nil
+        var result = Findings.TargetConflict.none
+        func compare(_ failure: UInt64?, with success: UInt64?) {
+            guard let failure, let success, success > failure else {
+                result = .unresolved
+                return
+            }
+            if case .none = result { result = .superseded }
         }
-        return dependencies[proof.requirement]?.conflict(with: proof, since: prior)
+
+        if let failed = failedDetails[key] {
+            guard failed.issueID == nil || failed.issueID == proof.issueID else { return .unresolved }
+            compare(failed.order, with: matching?.issue)
+        }
+        if let detail = dependencies[key] {
+            if !detail.closed || detail.issueID != proof.issueID {
+                compare(detail.readOrder, with: matching?.issue)
+            }
+            if let pin = proof.delivery, detail.issueID == proof.issueID,
+               detail.delivery?.item == pin.item, detail.delivery?.id == pin.id,
+               let head = detail.rejectedHead, head == pin.head, let link = detail.linkReadOrder {
+                compare(link, with: matching?.link)
+            }
+        }
+        if let pin = proof.delivery {
+            let latest = confirmations?.values.filter { $0.delivery == pin }.map(\.pull).max()
+            for detail in dependencies.values where detail.contradictsPull(pin) {
+                compare(detail.pullReadOrder, with: latest)
+            }
+        }
+        return result
     }
 
     func matchesPull(_ target: Target) -> Bool {

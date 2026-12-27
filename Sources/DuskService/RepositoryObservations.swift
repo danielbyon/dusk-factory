@@ -536,10 +536,12 @@ private struct GitHub {
             throw error
         }
         read.dependencies[item.key]?.delivery = .init(item: link.key, id: pull.node_id, head: nil)
+        read.dependencies[item.key]?.observedHead = pull.head.sha
         guard pull.base.ref == project.primaryBranch,
-              pull.state == "closed", pull.merged, let merge = pull.merge_commit_sha, merge.isObjectID,
-              pull.head.sha == expected else { return pending("The expected linked delivery is unverified.") }
+              pull.state == "closed", pull.merged, let merge = pull.merge_commit_sha, merge.isObjectID
+        else { return pending("The expected linked delivery is unverified.") }
         read.dependencies[item.key]?.merge = merge
+        guard pull.head.sha == expected else { return pending("The expected linked delivery is unverified.") }
         let links: [LinkResult.Link]
         do {
             defer { read.dependencies[item.key]?.linkReadOrder = DispatchTime.now().uptimeNanoseconds }

@@ -201,9 +201,8 @@ struct Evidence: Codable, Sendable {
     /// The only comparable samples are those committed by this writer while the
     /// request was in flight. Never compare uptime against a previous service run.
     static func confirmations(
-        in db: Database, since revision: Int, comparing pending: [UUID: Confirmation] = [:]
+        in db: Database, since revision: Int, around orders: [UUID: [UInt64]] = [:]
     ) throws -> [UUID: Confirmation] {
-        let orders = pending.compactMapValues { $0.samples?.map(\.order).sorted() }
         struct Samples: Decodable { let confirmations: [UUID: Confirmation]? }
         let rows = try Data.fetchCursor(db, sql: "SELECT body FROM evidence WHERE revision > ? ORDER BY revision",
                                         arguments: [revision])
@@ -241,6 +240,7 @@ struct Proposal: Sendable {
     var assessment: AttributedAssessment?
     var paused: Bool?
     var confirmations: [UUID: Evidence.Confirmation] = [:]
+    var retryReads: [UUID: IssueRead.Batch] = [:]
 
     var evidence: Evidence {
         Evidence(
@@ -323,9 +323,10 @@ extension Portfolio {
                 guard facts.history == reference.history, facts.owner == OwnerID.current else {
                     throw DuskError.wrongHistory
                 }
-                guard proposed.selection != nil || !proposed.rechecked.isEmpty else { return .stale }
-                let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision,
-                                                   comparing: proposed.confirmations)
+                guard proposed.selection != nil || !proposed.rechecked.isEmpty || !proposed.retryReads.isEmpty
+                else { return .stale }
+                let orders = proposed.confirmations.compactMapValues { $0.samples?.map(\.order).sorted() }
+                let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision, around: orders)
                 guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer, now: now)
                 else { return .stale }
                 proposal = refusal
@@ -353,6 +354,15 @@ extension Portfolio {
                       permission.validUntil <= now() {
                 proposal = proposal.refusingStaleDecision(in: facts, confirmations: [:], reason: .authority, now: now)
                     ?? Proposal(input: proposal.input, message: "", refusal: .authority)
+            }
+            // The retry's own validation determines the receipt. Recover only
+            // missing issue reads, including overlaps on either side of its load.
+            for (revision, batch) in Dictionary(grouping: proposed.retryReads, by: { $0.value.revision }) {
+                let orders = Dictionary(uniqueKeysWithValues: batch.map { ($0.key, $0.value.samples.map(\.order).sorted()) })
+                let newer = try Evidence.confirmations(in: db, since: revision, around: orders)
+                for (id, read) in batch {
+                    proposal.reconcileRetry(read, for: id, in: facts, since: newer[id])
+                }
             }
             let next = facts.revision + 1
             let reply = proposal.receipt(next)

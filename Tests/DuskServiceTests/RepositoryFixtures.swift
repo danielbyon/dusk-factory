@@ -219,6 +219,9 @@ struct RepositoryFixture: Sendable {
         if test "$file" = pull8 && test -f "$HOME/second-pull8" && /usr/bin/grep -qx pull8 "$HOME/reads"; then
           file=second-pull8
         fi
+        if test "$file" = pull8 && test -f "$HOME/issue23-pull8" && test "$(/usr/bin/tail -n 1 "$HOME/reads")" = issue23; then
+          file=issue23-pull8
+        fi
         printf '%s\n' "$file" >> "$HOME/reads"
         exec /bin/cat "$HOME/$file"
         """#

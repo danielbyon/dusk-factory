@@ -10,30 +10,29 @@ struct Job: Sendable {
     let caller: String
     let request: OwnerRequest
     let reply: @Sendable (Reply) -> Void
-    private(set) var retryReads: (snapshot: Records, time: Int64, issues: [IssueRead])?
+    private(set) var retryReads: [UUID: IssueRead.Batch] = [:]
 
-    /// A retry can stop at a stale precondition before reaching the repository.
-    /// Keep the last observation's snapshot and fingerprint samples together.
+    /// A retry may stop at a precondition or reach only some of the original
+    /// issues. Keep each selection's last batch with its own comparison baseline.
     func retrying(_ proposal: Proposal) -> Self {
         var next = self
         let input = proposal.input
-        if proposal.confirmations.values.contains(where: { $0.samples != nil }) {
-            let issues = input.findings.issueReads.map {
+        for selection in input.current.selections where proposal.confirmations[selection.id]?.samples != nil {
+            guard let baseline = selection.observation.issue else { continue }
+            let samples = input.findings.issueReads.filter { $0.matches(selection) }.map {
                 IssueRead(repository: $0.repository, issue: $0.issue, order: $0.order)
             }
-            next.retryReads = (input.current, input.time, issues)
+            next.retryReads[selection.id] = .init(
+                target: selection.target, baseline: baseline, revision: input.current.revision,
+                time: input.time, samples: samples)
         }
         return next
     }
 
     func decide(_ input: Prepared) -> Proposal {
-        guard input.findings.rejection == .stale, let prior = retryReads else { return input.decide() }
-        // Compare against every commit since the original read, including writes
-        // on either side of the retry's load. Never retry proof or authority.
-        return Prepared(
-            instruction: input.instruction, current: prior.snapshot,
-            findings: Findings(issueReads: prior.issues, rejection: .stale), time: prior.time,
-            newID: input.newID, operation: input.operation).decide()
+        var proposal = input.decide()
+        proposal.retryReads = retryReads.filter { proposal.confirmations[$0.key]?.samples == nil }
+        return proposal
     }
 }
 

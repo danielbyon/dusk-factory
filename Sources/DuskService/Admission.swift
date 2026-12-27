@@ -350,6 +350,75 @@ private extension ReviewObservation {
 }
 
 extension Proposal {
+    /// A carried read cannot authorize a request or supply a delivery. Keep
+    /// any hold from the fresh attempt when updating the same selection.
+    mutating func reconcileRetry(
+        _ batch: IssueRead.Batch, for id: UUID, in current: Records, since newer: Evidence.Confirmation?
+    ) {
+        guard let live = current.selections.first(where: { $0.id == id }), live.target == batch.target,
+              let active = current.tasks.first(where: { $0.selection == id }) else { return }
+        let index = rechecked.firstIndex { $0.selection.id == id }
+        let direct = selection?.id == id
+        let updated = direct ? selection : index.map { rechecked[$0].selection }
+        var state = Reconciled(selection: updated ?? live)
+        _ = reconcileIssueReads(batch.samples, at: batch.time, from: batch.baseline,
+                                since: newer, task: active, state: &state)
+        guard let edited = state.task else { return }
+        if state.selection.revision == live.revision { state.selection.revision += 1 }
+        if direct {
+            selection = state.selection
+            task = edited
+            if let required = state.reassessment { obligations = [required] }
+        } else if let index {
+            rechecked[index] = state
+        } else {
+            rechecked.append(state)
+        }
+    }
+
+    private mutating func reconcileIssueReads(
+        _ reads: [IssueRead], at time: Int64, from baseline: IssueDigest?, since newer: Evidence.Confirmation?,
+        task: ReviewTask?, state: inout Reconciled
+    ) -> (changed: Bool, superseded: Bool) {
+        let live = state.selection
+        var active = task
+        var sawChange = false
+        var superseded = false
+        var previous = baseline?.digest
+        var intervening = (newer?.samples ?? [])[...]
+        for sample in reads where sample.matches(live) {
+            let issue = sample.issue
+            let order = sample.order
+            // An edit or assessment can change the baseline after the snapshot.
+            // A delayed repeat on either side belongs to the same change.
+            while let read = intervening.first, read.order < order {
+                intervening.removeFirst()
+                if let end = read.supersededAt, end < order { continue }
+                previous = read.digest
+            }
+            let transition = issue.digest != previous && issue.digest != intervening.first?.digest
+            previous = issue.digest
+            superseded = newer?.assessment.map { $0 > order } ?? false
+            if issue != baseline || issue != live.observation.issue { sawChange = true }
+            guard !superseded, var task = active else { continue }
+            let changed = issue != state.selection.observation.issue
+            // A later read tells us which fingerprint to display. Only
+            // a later assessment can settle the intervening edit.
+            let older = newer?.fingerprint.map { $0 > order } ?? false
+            if !older { state.selection.observation.issue = issue }
+            confirmations[live.id, default: .init()].record(
+                sample, supersededAt: older ? newer?.fingerprint : nil)
+            // An older repeat leaves the task revision alone. A genuine
+            // reversion after an assessment reopens the obligation.
+            guard changed && (!older || transition) else { continue }
+            recordEdit(&task, order: order, at: time)
+            active = task
+            state.task = task
+            state.reassessment = assessmentObligation(task, selection: state.selection)
+        }
+        return (sawChange, superseded)
+    }
+
     /// A retry can fail its authority precondition before reading GitHub again.
     /// Refuse the stale decision and keep only attributable changes and holds.
     /// Never transfer permission, proof or an assessment from the old proposal.
@@ -357,7 +426,10 @@ extension Proposal {
         in current: Records, confirmations: [UUID: Evidence.Confirmation], reason: DuskError = .stale,
         now: () -> Int64
     ) -> Proposal? {
-        var refusal = Proposal(input: input, message: "", refusal: reason)
+        // A retry may have failed before reaching an issue it read earlier.
+        // A concurrent write cannot turn that rejection into a generic stale reply.
+        let stopped = retryReads.isEmpty ? nil : input.findings.rejection ?? input.findings.gap
+        var refusal = Proposal(input: input, message: "", refusal: stopped ?? reason)
         var sawChange = false
         var reads = rechecked
         if let selection { reads.append(Reconciled(selection: selection, task: task)) }
@@ -368,43 +440,15 @@ extension Proposal {
                   live.target == observed.target else { continue }
             var state = Reconciled(selection: live)
             let selectionID = prior.id
-            var active = current.tasks.first { $0.selection == selectionID }
+            let active = current.tasks.first { $0.selection == selectionID }
             let newer = confirmations[selectionID]
             var evidence = input.findings.observed.map(\.progress)
             if let partial = input.findings.interruptedIssues[selectionID] { evidence.append(partial) }
-            var superseded = false
-            var previous = prior.observation.issue?.digest
-            var intervening = (newer?.samples ?? [])[...]
-            for sample in input.findings.issueReads where sample.matches(live) {
-                let issue = sample.issue
-                let order = sample.order
-                // An edit or assessment can change the baseline after the snapshot.
-                // A delayed repeat on either side belongs to the same change.
-                while let read = intervening.first, read.order < order {
-                    intervening.removeFirst()
-                    if let end = read.supersededAt, end < order { continue }
-                    previous = read.digest
-                }
-                let transition = issue.digest != previous && issue.digest != intervening.first?.digest
-                previous = issue.digest
-                superseded = newer?.assessment.map { $0 > order } ?? false
-                if issue != prior.observation.issue || issue != live.observation.issue { sawChange = true }
-                guard !superseded, var task = active else { continue }
-                let changed = issue != state.selection.observation.issue
-                // A later read tells us which fingerprint to display. Only
-                // a later assessment can settle the intervening edit.
-                let older = newer?.fingerprint.map { $0 > order } ?? false
-                if !older { state.selection.observation.issue = issue }
-                refusal.confirmations[selectionID, default: .init()].record(
-                    sample, supersededAt: older ? newer?.fingerprint : nil)
-                // An older repeat leaves the task revision alone. A genuine
-                // reversion after an assessment reopens the obligation.
-                guard changed && (!older || transition) else { continue }
-                recordEdit(&task, order: order)
-                active = task
-                state.task = task
-                state.reassessment = assessmentObligation(task, selection: state.selection)
-            }
+            let issue = refusal.reconcileIssueReads(
+                input.findings.issueReads, at: input.time, from: prior.observation.issue,
+                since: newer, task: active, state: &state)
+            if issue.changed { sawChange = true }
+            var superseded = issue.superseded
             // A valid refresh can introduce a nomination without amending the
             // accepted terms. Bind only its object, never its head or proof.
             var supplied: [Requirement] = []
@@ -420,10 +464,8 @@ extension Proposal {
             for proof in proofs {
                 let key = proof.requirement
                 for sample in evidence where sample.samePull(as: live) {
-                    guard let conflict = sample.dependencyConflict(with: proof, since: newer?.deliveries?[key])
-                    else { continue }
-                    checked.insert(key)
-                    switch conflict {
+                    if sample.dependencies[key] != nil || sample.failedDetails[key] != nil { checked.insert(key) }
+                    switch sample.dependencyConflict(with: proof, since: newer?.deliveries) {
                     case .none: continue
                     case .superseded: superseded = true
                     case .unresolved: state.selection.gap = state.selection.gap ?? .observation
@@ -459,7 +501,7 @@ extension Proposal {
                 refusal.rechecked.append(state)
             }
         }
-        if sawChange || input.findings.rejection == .stale { return refusal }
+        if sawChange || stopped != nil || input.findings.rejection == .stale { return refusal }
         // A competing first admission must retry against the winning task.
         // Its job carries the fingerprint into a possible precondition refusal.
         guard facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil }) else { return nil }
@@ -628,10 +670,10 @@ private extension Proposal {
         }
     }
 
-    func recordEdit(_ task: inout ReviewTask, order: UInt64?) {
+    func recordEdit(_ task: inout ReviewTask, order: UInt64?, at time: Int64? = nil) {
         task.revision += 1
         task.baseline?.changes += 1
-        task.baseline?.lastChangeAt = input.time
+        task.baseline?.lastChangeAt = time ?? input.time
         task.baseline?.issueReadOrder = order
     }
 
