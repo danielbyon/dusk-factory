@@ -372,8 +372,11 @@ extension Proposal {
             var evidence = input.findings.observed.map(\.progress)
             if let partial = input.findings.interruptedIssues[selectionID] { evidence.append(partial) }
             var superseded = false
+            var previous = prior.observation.issue
             for sample in input.findings.issueReads where sample.matches(live) {
                 let issue = sample.issue
+                let transition = issue != previous
+                previous = issue
                 let order = sample.order
                 superseded = newer?.assessment.map { $0 > order } ?? false
                 if issue != prior.observation.issue || issue != live.observation.issue { sawChange = true }
@@ -381,11 +384,14 @@ extension Proposal {
                 let changed = issue != state.selection.observation.issue
                 // A later read tells us which fingerprint to display. Only
                 // a later assessment can settle the intervening edit.
-                if newer?.fingerprint.map({ $0 > order }) != true {
+                let older = newer?.fingerprint.map { $0 > order } ?? false
+                if !older {
                     state.selection.observation.issue = issue
                     refusal.confirmations[selectionID, default: .init()].fingerprint = order
                 }
-                guard changed else { continue }
+                // An older repeat of the snapshot did not edit the issue back.
+                // A real intervening change still needs assessment after a revert.
+                guard changed && (!older || transition) else { continue }
                 recordEdit(&task, order: order)
                 active = task
                 state.task = task
@@ -406,9 +412,10 @@ extension Proposal {
             for proof in proofs {
                 let key = proof.requirement
                 for sample in evidence where sample.samePull(as: live) {
-                    guard let detail = sample.dependencies[key] else { continue }
+                    guard let conflict = sample.dependencyConflict(with: proof, since: newer?.deliveries?[key])
+                    else { continue }
                     checked.insert(key)
-                    switch detail.conflict(with: proof, since: newer?.deliveries?[key]) {
+                    switch conflict {
                     case .none: continue
                     case .superseded: superseded = true
                     case .unresolved: state.selection.gap = state.selection.gap ?? .observation
@@ -419,7 +426,7 @@ extension Proposal {
             let pending = observed.observation.prerequisites.filter {
                 !$0.verified && !prior.observation.prerequisites.contains($0)
             }
-            if !pending.isEmpty || observed.gap != nil {
+            if !pending.isEmpty || observed.gap != nil || input.findings.unresolvedLinks[selectionID] != nil {
                 sawChange = true
                 let verified = Set(proofs.map(\.requirement))
                 state.selection.retainBlockers(pending.filter { !verified.contains($0.requirement) })
@@ -443,6 +450,9 @@ extension Proposal {
                 refusal.rechecked.append(state)
             }
         }
+        // An expiry refusal is final. Keep its fingerprint samples even
+        // when nothing changed. Ordinary stale proposals can still retry.
+        if reason == .authority && !refusal.confirmations.isEmpty { return refusal }
         return sawChange ? refusal : nil
     }
 }
@@ -526,6 +536,11 @@ private extension Proposal {
                 guard choice.candidate.requirements == result.candidate.requirements else { throw DuskError.identity }
             }
             choice.gap = gap
+            // Re-selecting a PR directly cannot settle an issue-only selection's
+            // hold. Refresh its original designation to verify the reverse link.
+            if let hold = prior.gap, prior.reverseIssueNumber != nil, progress?.resolvedPull == nil {
+                choice.gap = hold
+            }
             choice.observation = observed
         } catch {
             choice = prior

@@ -108,6 +108,7 @@ struct Evidence: Codable, Sendable {
         var pull: UInt64?
         var link: UInt64?
         var issue: UInt64?
+        var listing: UInt64?
         var checkout: UInt64?
         var fingerprint: UInt64?
         var assessment: UInt64?
@@ -118,10 +119,11 @@ struct Evidence: Codable, Sendable {
         init(_ read: Observed) {
             repository = read.progress.repositoryReadOrder
             branch = read.progress.branchReadOrder
-            reverse = read.progress.reverseReadOrder
+            reverse = read.progress.resolvedPull == nil ? nil : read.progress.reverseReadOrder
             pull = read.progress.pullReadOrder
             link = read.progress.linkReadOrder
             issue = read.progress.issueReadOrder
+            listing = read.progress.listingReadOrder
             checkout = read.progress.checkoutReadOrder
             var proofs: [String: Proof] = [:]
             for check in read.value.prerequisites where check.verified {
@@ -147,6 +149,7 @@ struct Evidence: Codable, Sendable {
             pull = latest(pull, next.pull)
             link = latest(link, next.link)
             issue = latest(issue, next.issue)
+            listing = latest(listing, next.listing)
             checkout = latest(checkout, next.checkout)
             fingerprint = latest(fingerprint, next.fingerprint)
             assessment = latest(assessment, next.assessment)

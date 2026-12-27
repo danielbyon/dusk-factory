@@ -69,13 +69,15 @@ struct ObservationProgress: Codable, Sendable {
     }
 
     let repository: Int64
-    // A complete issue lookup can fail to identify a unique PR.
     var pullID: String?
     var number: Int?
     var issue: IssueDigest?
     var issueReadOrder: UInt64?
     var blockers: [String: String] = [:]
     var dependencies: [String: Dependency] = [:]
+    // A failed detail lookup says nothing about closure. The listing
+    // may already have established the issue ID for this request key.
+    var failedDetails: [String: (issueID: String?, order: UInt64)] = [:]
 
     // Route dependency reads within this decision. Only a matching selection needs
     // its fingerprint retained. Do not copy other issue digests into partial evidence.
@@ -87,7 +89,12 @@ struct ObservationProgress: Codable, Sendable {
     var pull: (base: Reference, head: Reference, state: Target.State)?
     var linkResolved = false
     var ineligibleIssue = false
-    var reverseIssue: (id: String, number: Int)?
+    var failedIssue: (id: String, number: Int, order: UInt64)?
+    var listingReadOrder: UInt64?
+    var listingFailed = false
+    // An incomplete response identifies the requested number but may
+    // provide no trustworthy issue ID or closing PR.
+    var reverseIssue: (id: String?, number: Int)?
     var resolvedPull: (id: String, number: Int)?
     // These reads can fail before GitHub has returned a pull request.
     enum MappingFailure { case repository, branch }
@@ -111,6 +118,23 @@ struct ObservationProgress: Codable, Sendable {
     func samePull(as selection: Selection) -> Bool {
         let target = selection.target
         return repository == target.repository && pullID == target.pullID && number == target.number
+    }
+
+    /// The link query verifies the PR object and both commits. It does
+    /// not check the branch names or whether the PR is still open.
+    func matchesLinkSource(_ target: Target) -> Bool {
+        repository == target.repository && number == target.number && pullID == target.pullID
+            && pull?.base.commit == target.base.commit && pull?.head.commit == target.head.commit
+    }
+
+    func dependencyConflict(with proof: Check, since prior: Evidence.Confirmation.Proof?) -> Findings.TargetConflict? {
+        if let failed = failedDetails[proof.requirement] {
+            guard let prior, prior.issueID == proof.issueID, prior.delivery == proof.delivery,
+                  failed.issueID == nil || failed.issueID == proof.issueID,
+                  prior.issue > failed.order else { return .unresolved }
+            return .superseded
+        }
+        return dependencies[proof.requirement]?.conflict(with: proof, since: prior)
     }
 
     func matchesPull(_ target: Target) -> Bool {
@@ -205,9 +229,19 @@ struct Findings: Sendable {
                 guard let order = newer?.pull, order > failed else { return .unresolved }
                 found = true
             }
-            if read.matchesPull(target), let failed = read.linkReadOrder,
-               !read.linkResolved || read.issue?.id != target.issueID {
+            if read.matchesLinkSource(target), let failed = read.linkReadOrder,
+               !read.linkResolved || (read.issue?.id ?? read.failedIssue?.id) != target.issueID {
                 guard let order = newer?.link, order > failed else { return .unresolved }
+                found = true
+            }
+            if let failed = read.failedIssue, read.matchesLinkSource(target),
+               failed.id == target.issueID, failed.number == selection.observation.issue?.number {
+                guard let order = newer?.issue, order > failed.order else { return .unresolved }
+                found = true
+            }
+            if read.listingFailed, read.sameIssue(as: selection) {
+                guard let failed = read.listingReadOrder, let order = newer?.listing, order > failed
+                else { return .unresolved }
                 found = true
             }
             if read.ineligibleIssue, read.sameIssue(as: selection), let failed = read.issueReadOrder {
@@ -223,7 +257,7 @@ struct Findings: Sendable {
             let other = read.value.target
             guard other != target else { continue }
             found = true
-            if other.issueID != target.issueID {
+            if other.issueID != target.issueID, read.progress.matchesLinkSource(target) {
                 guard let failed = read.progress.linkReadOrder, let order = newer?.link,
                       order > failed else { return .unresolved }
             }
@@ -269,10 +303,8 @@ extension RepositoryClient {
                     // A different closing PR is a conflict even if its own reads fail.
                     if let issue = progress.reverseIssue, let order = progress.reverseReadOrder {
                         for choice in facts.selections where choice.project == project.id
-                            && choice.target.repository == progress.repository && choice.target.issueID == issue.id
-                            && choice.observation.issue?.number == issue.number && choice.candidate.pullRequest == nil
-                            && (try? GitHubItem(choice.candidate.item).number) == issue.number {
-                            if progress.resolvedPull?.id != choice.target.pullID
+                            && choice.target.repository == progress.repository && choice.reverseIssueNumber == issue.number {
+                            if issue.id != choice.target.issueID || progress.resolvedPull?.id != choice.target.pullID
                                 || progress.resolvedPull?.number != choice.target.number {
                                 result.unresolvedLinks[choice.id] = order
                             }

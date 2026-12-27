@@ -127,7 +127,7 @@ A routine `refresh` takes only `selection`. To supply proof, include the selecti
 
 Dusk remembers the identity of a dependency issue or nominated delivery PR once it verifies the object. A different object at the same number cannot take its place. If a concurrent decision makes your proof request stale, inspect the current revision and submit fresh proof for the same object. Dusk keeps the verified merge identity even if the blocker later reopens. A conflicting merge puts the selection on hold. A refresh spends no grant and starts no worker.
 
-An older portfolio may show a reopened blocker with its delivery head but no merge ID. Dusk can recover the merge ID from the verified prerequisite accepted for that selection, issue and delivery. The blocker stays pending until a fresh check verifies the same merge and closing link. If Dusk cannot establish the original merge, the hold remains. You can still correct a proposed head that never passed verification.
+When Dusk opens an older portfolio, it compares the selection’s delivery proof with the prerequisite accepted for that task. The selection, issue, delivery PR and head must match. If the recorded merges disagree, or if a reopened blocker lost its merge ID, Dusk keeps the blocker pending. Refresh to verify the accepted merge and closing link. If Dusk cannot establish the original merge, the hold remains. You can still correct a proposed head that never passed verification.
 
 ### 3.1. Permission documents
 
@@ -225,11 +225,13 @@ The CLI has no database connection. A private Unix socket checks the peer’s ef
 
 One Swift 6 Composable Architecture store owns the service’s decisions. Effects collect Git and GitHub observations outside SQLite. The reducer proposes changes against a committed revision. A GRDB transaction checks the caller’s receipt first. It rechecks the relevant state and grant, then saves the facts, evidence, uses, obligations and intent together. If a request depends on a permission revision that changed during discovery, the writer refuses it.
 
-Two clients can start from the same snapshot and read GitHub in a different order. Dusk records when it checked each fact, including a failed lookup of a known PR. A direct PR lookup says nothing about which PR closes an issue. For a delivery, Dusk checks the blocker, the nominated PR and the closing link separately. Confirming a merge cannot clear a later failure to verify the closing link. Rechecking unchanged proof leaves the selection revision alone.
+Two clients can start from the same snapshot and finish their GitHub checks in a different order. Dusk compares each failed check with the last successful check of that same fact. If you selected an issue and Dusk can no longer confirm which PR closes it, refresh the original selection. Selecting the PR directly cannot clear that hold.
+
+A successful link check does not confirm the linked issue’s current details or its blocker list. For a delivery, Dusk checks the blocker, nominated PR and closing link separately. A later PR check cannot settle a failed blocker lookup. A branch change and a missing link can each hold the review, even when they arrive in the same refresh. Rechecking unchanged proof leaves the selection revision alone.
 
 The writer compares checks committed since the request took its snapshot. The monotonic times apply within one service run. A later check of the same fact can settle a conflict. A stale request or an expired grant cannot authorize work or prove a delivery. Either can reveal a reason to keep work on hold.
 
-If an issue changes and then reverts, Dusk displays the latest fingerprint even when the request that read it was refused. The intervening edit still needs assessment.
+If an issue changes and then reverts, Dusk displays the latest fingerprint even when the request that read it was refused. The intervening edit still needs assessment. An older read that saw no change does not invalidate an assessment of a later edit.
 
 Startup takes an exclusive lock and opens the existing SQLite file read-only first. It checks the retained history, initialization receipt, schema and actual URI behavior before requesting `mode=rw`. That mode forbids replacement creation. Before writing, the service verifies the handle and file identity again, checks that the receipt sequence reaches the current revision and decodes each historical request and disposition. Incompatible history stops startup, including a paused start. There is no background scheduler or automatic worker dispatch.
 

@@ -187,30 +187,38 @@ struct ReviewObservation: Codable, Equatable, Sendable {
 
     var ready: Bool { prerequisites.allSatisfy(\.verified) }
 
-    /// Earlier writers kept the merge in the verified check's evidence. Once
-    /// a blocker reopened, only a matching accepted check can supply that pin.
-    /// Restoring the pin leaves the pending check unverified.
+    /// A selection can have been refreshed by an earlier writer after admission.
+    /// Compare its proof with the accepted task before trusting either a stored
+    /// merge field or the earlier format's canonical delivery evidence.
     mutating func restoreVerifiedMerges(for selection: UUID, tasks: [ReviewTask]) throws {
+        let task = tasks.first { $0.selection == selection && $0.target == target }
         for index in prerequisites.indices {
             let check = prerequisites[index]
-            guard check.outcome == .mergedDelivery, let delivery = check.delivery,
-                  delivery.merge == nil, let head = delivery.head else { continue }
-            let proof: Check?
-            if check.verified {
-                proof = check
-            } else {
-                let task = tasks.first { $0.selection == selection && $0.target == target }
-                proof = task?.prerequisites.first {
-                    $0.verified && $0.outcome == .mergedDelivery && $0.requirement == check.requirement
-                        && check.issueID != nil && $0.issueID == check.issueID && $0.delivery == delivery
-                }
+            guard check.outcome == .mergedDelivery, var delivery = check.delivery,
+                  let head = delivery.head else { continue }
+            let accepted = task?.prerequisites.first {
+                $0.verified && $0.outcome == .mergedDelivery && $0.requirement == check.requirement
+                    && check.issueID != nil && $0.issueID == check.issueID
+                    && $0.delivery?.item == delivery.item && $0.delivery?.id == delivery.id
+                    && $0.delivery?.head == head
             }
-            guard let proof else { continue }
-            let merge = proof.evidence.split(separator: " ").last.map(String.init) ?? ""
-            guard merge.isObjectID,
-                  proof.evidence == Check.Delivery.evidence(item: delivery.item, head: head, merge: merge)
-            else { throw DuskError.incompatible }
-            prerequisites[index].delivery?.merge = merge
+            func verifiedMerge(_ proof: Check) throws -> String {
+                let merge = proof.evidence.split(separator: " ").last.map(String.init) ?? ""
+                guard merge.isObjectID,
+                      proof.evidence == Check.Delivery.evidence(item: delivery.item, head: head, merge: merge)
+                else { throw DuskError.incompatible }
+                return merge
+            }
+            let observed = try check.verified ? verifiedMerge(check) : nil
+            let pin = try accepted.map(verifiedMerge)
+            if let pin, [observed, delivery.merge].compactMap({ $0 }).contains(where: { $0 != pin }) {
+                // The accepted merge constrains a fresh check. It cannot turn
+                // contradictory or pending evidence into a verified delivery.
+                prerequisites[index] = .pendingDelivery(check.requirement, issueID: check.issueID,
+                    reason: "The recorded delivery conflicts with the accepted merge.")
+            }
+            delivery.merge = pin ?? delivery.merge ?? observed
+            prerequisites[index].delivery = delivery
         }
     }
 }
@@ -225,6 +233,12 @@ struct Selection: Codable, Equatable, Sendable {
     var revision: Int
     var observation: ReviewObservation
     var gap: DuskError?
+
+    var reverseIssueNumber: Int? {
+        guard candidate.pullRequest == nil, let number = observation.issue?.number,
+              (try? GitHubItem(candidate.item).number) == number else { return nil }
+        return number
+    }
 
     var ready: Bool { gap == nil && observation.ready && observation.target == target }
 }

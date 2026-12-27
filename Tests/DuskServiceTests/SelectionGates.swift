@@ -792,7 +792,9 @@ extension RepositoryIdentity {
                                      "two reverse", "repeat two reverse", "new reverse", "repeat new reverse",
                                      "default", "repeat default", "branch", "repeat branch",
                                      "wrong base", "repeat wrong base", "forward head", "repeat forward head",
-                                     "pull response", "links response"])
+                                     "pull response", "links response", "partial reverse", "repeat partial reverse",
+                                     "missing reverse", "wrong reverse", "missing blocker", "wrong blocker",
+                                     "repeat missing blocker", "repeat wrong blocker"])
     func orderBlockerDetailAgainstDelivery(_ later: Bool, _ failureMode: String) throws {
         let interrupted = failureMode.hasSuffix("interrupted")
         let repeated = failureMode.hasPrefix("repeat")
@@ -805,11 +807,14 @@ extension RepositoryIdentity {
         let failedDetail = failureMode.hasSuffix("detail")
         let issueState = failureMode.hasSuffix("issue state")
         let reverse = failureMode.hasSuffix("reverse")
+        let blockerLookup = failureMode.hasSuffix("blocker")
         let moved = failureMode.hasSuffix("default") || failureMode.hasSuffix("branch")
         let mapping = failureMode.hasSuffix("branch") ? "branch" : "repository"
         let wrongBase = failureMode.hasSuffix("wrong base")
         let badResponse = failureMode.hasSuffix("forward head") || failureMode.hasSuffix("response")
-        let refusedTarget = paired || ambiguous || closed || issueState || reverse || moved || wrongBase || badResponse
+            || failureMode == "missing reverse" || failureMode.hasSuffix("missing blocker")
+        let refusedTarget = paired || ambiguous || closed || issueState || reverse || moved
+            || wrongBase || badResponse || blockerLookup
         let target = refusedTarget || unlinked || failedDetail || failureMode.hasSuffix("target")
         let source = try RepositoryFixture()
         let originalLinks = try source.read("item17")
@@ -821,7 +826,7 @@ extension RepositoryIdentity {
         do {
             var reader = try registeredReview(source)
             disk = reader.fixture
-            let item = failureMode.hasSuffix("no reverse")
+            let item = failureMode.hasSuffix("no reverse") || failureMode == "missing reverse"
                 ? "example/review#17" : "https://github.com/example/review/issues/17"
             let candidate = paired || issueState || reverse
                 ? Candidate(item: item, pullRequest: reverse ? nil : source.candidate.item, requirements: [])
@@ -885,6 +890,12 @@ extension RepositoryIdentity {
                     try source.updateLinks(incomplete: true)
                 } else if moved {
                     try source.write(mapping, originalRepo.replacingOccurrences(of: "main", with: "new-default"))
+                } else if failureMode.hasSuffix("partial reverse") {
+                    try source.write("item17", originalLinks.replacingOccurrences(of: "false", with: "true"))
+                } else if failureMode == "missing reverse" {
+                    try source.write("item17", "")
+                } else if failureMode == "wrong reverse" {
+                    try source.write("item17", originalLinks.replacingOccurrences(of: "I17", with: "other-I17"))
                 } else if failureMode.hasSuffix("new reverse") {
                     try source.updatePull(number: 9)
                     try source.updateLinks(number: 9, count: 0)
@@ -906,7 +917,7 @@ extension RepositoryIdentity {
                     try source.updateLinks(count: 2)
                 } else if closed || failureMode == "merged detail" {
                     try source.updatePull(merged: failureMode == "merged detail", state: "closed")
-                } else if target {
+                } else if target && !blockerLookup {
                     try source.write("pull7", source.read("pull7").replacingOccurrences(of: "topic", with: "retargeted"))
                 }
                 if checkout {
@@ -918,7 +929,12 @@ extension RepositoryIdentity {
                 }
                 try source.write("blockers", "[[\(source.read("issue22"))]]")
                 if interrupted { try source.write("commit", "") }
-                if failedDetail { try source.write("issue22", "") }
+                if failedDetail || failureMode.hasSuffix("missing blocker") {
+                    try source.write("issue22", "")
+                } else if blockerLookup {
+                    // The listing identifies I22. The detail response contradicts it.
+                    try source.write("issue22", source.read("issue22").replacingOccurrences(of: "I22", with: "other-I22"))
+                }
                 let response = Result { try repository.observe(project, candidate, projects, &progress) }
                 if !later { try supplyDelivery() }
                 return try response.get()
@@ -965,7 +981,12 @@ extension RepositoryIdentity {
             #expect(currentReview.intents == original.intents)
             let current = try reader.selection
             #expect(current.ready == !later)
-            if (checkout || target) && later { #expect(current.gap == (expectedGap ?? .identity)) }
+            if blockerLookup && later {
+                #expect(current.gap != nil)
+                #expect(current.observation.prerequisites.first?.issueID == "I22")
+            } else if (checkout || target) && later {
+                #expect(current.gap == (expectedGap ?? .identity))
+            }
             #expect(current.observation.prerequisites.first?.delivery == proven.observation.prerequisites.first?.delivery)
             if !later { #expect(current == proven) }
             #expect(records.tasks == original.tasks && records.intents == original.intents && records.uses == original.uses)
@@ -983,10 +1004,18 @@ extension RepositoryIdentity {
         #expect(try reopened.gate().verified == !later)
         try source.write("commit", #"{"sha":"\#(source.head)","tree":{"sha":"\#(source.tree)"}}"#)
         try source.write("blockers", "[[]]")
-        if failedDetail { try source.updateIssue(number: 22, state: "closed") }
+        if failedDetail || blockerLookup { try source.updateIssue(number: 22, state: "closed") }
         if moved { try source.write(mapping, originalRepo) }
         if issueState { try source.updateIssue() }
-        if reverse { try source.write("item17", originalLinks) }
+        if reverse {
+            // A PR-only alias cannot tell us whether the issue still resolves uniquely.
+            let other = try Choice(expected: reopened.expected, project: "review", candidate: source.candidate)
+            let alias = try reopened.submit(.select(other))
+            #expect(alias.kind == (later ? .refused : .committed))
+            #expect(try reopened.gate().verified == !later)
+            #expect(try reopened.selection == saved.selections.first)
+            try source.write("item17", originalLinks)
+        }
         try source.updatePull()
         try source.updateLinks()
         try reopened.refresh()
@@ -1246,6 +1275,15 @@ extension RepositoryIdentity {
 
     @Test(arguments: ["grant", "use"])
     func expiryRetainsRelatedHoldsWithoutNewAuthority(_ path: String) throws {
+        try checkExpiry(path, edit: "during")
+    }
+
+    @Test(arguments: ["grant", "use"], ["before", "after"])
+    func expiryPreservesUnchangedReads(_ path: String, _ edit: String) throws {
+        try checkExpiry(path, edit: edit)
+    }
+
+    private func checkExpiry(_ path: String, edit: String) throws {
         let source = try RepositoryFixture()
         let disk: Fixture
         let saved: Records
@@ -1280,11 +1318,22 @@ extension RepositoryIdentity {
                                                revision: other.revision, grant: id))
             }
             let before = try fixture.records
-            try source.updateIssue(body: "Temporary update", state: state)
+            let refresh = try Change.refresh(Refresh(selection: fixture.selection.id))
+            func transient() throws -> Prepared {
+                try source.updateIssue(body: "Temporary update", state: state)
+                return try fixture.prepare(refresh)
+            }
+            // PR8 reads PR7's issue as a prerequisite. Vary whether the edit
+            // appears on that read or a separate refresh on either side of it.
+            let early = try edit == "before" ? transient() : nil
+            if edit == "during" { try source.updateIssue(body: "Temporary update", state: state) }
+            else { try source.updateIssue(state: state) }
             let proposal = try fixture.prepare(command).decide()
+            let delayed = try edit == "after" ? transient() : early
             instruction = proposal.input.instruction
             try #require(proposal.refusal == nil && (use ? proposal.use != nil : proposal.permission != nil))
-            try #require(proposal.rechecked.first?.reassessment?.disposition == .required)
+            let changed = proposal.rechecked.first?.reassessment?.disposition == .required
+            try #require(changed == (edit == "during"))
             guard case .recorded(let reply, let records) = try fixture.portfolio.commit(proposal, now: { 101 }) else {
                 Issue.record("A grant expiring at the writer lost a related hold.")
                 return
@@ -1294,10 +1343,28 @@ extension RepositoryIdentity {
             #expect(records.grants == before.grants && records.uses == before.uses)
             #expect(records.intents == before.intents && records.authorityRevision == before.authorityRevision)
             #expect(records.tasks.count == 1 && records.selections.last == other)
-            #expect(try !fixture.gate().verified)
-            try source.updateIssue(state: state)
-            try fixture.refresh()
-            #expect(try fixture.task.baseline?.changes == 2)
+            if let delayed {
+                #expect(records.tasks == before.tasks && records.selections == before.selections)
+                let prior = try #require(before.selections.first)
+                let confirmation = try #require(proposal.input.findings.issueReads.first { $0.matches(prior) })
+                let sample = try #require(delayed.findings.issueReads.first)
+                try #require(confirmation.issue == prior.observation.issue && sample.issue != confirmation.issue)
+                try #require((sample.order < confirmation.order) == (edit == "before"))
+                guard case .recorded(let stale, let held) = try fixture.environment.persist(delayed.decide()) else {
+                    Issue.record("The delayed edit lost its receipt.")
+                    return
+                }
+                #expect(stale.kind == .refused && stale.message == DuskError.stale.rawValue)
+                #expect(try fixture.selection.observation.issue == (edit == "before" ? confirmation.issue : sample.issue))
+                #expect(try fixture.task.baseline?.changes == 1)
+                #expect(held.uses == before.uses && held.intents == before.intents && held.grants == before.grants)
+                #expect(try fixture.submit(refresh, id: delayed.instruction.request) == stale)
+                #expect(try fixture.records == held)
+            } else {
+                try source.updateIssue(state: state)
+                try fixture.refresh()
+                #expect(try fixture.task.baseline?.changes == 2)
+            }
             #expect(try !fixture.gate().verified)
             saved = try fixture.records
             #expect(try fixture.submit(command, id: instruction.request) == reply)
@@ -1605,22 +1672,98 @@ extension RepositoryIdentity {
         #expect(try !reopened.gate().verified)
     }
 
+    private func admittedDelivery(_ source: RepositoryFixture) throws -> AdmissionFixture {
+        let fixture = try registeredReview(source)
+        try source.updateIssue(number: 22, state: "closed")
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try source.updateLinks(number: 8)
+        let proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                                delivery: "example/review#8", head: source.head)
+        try fixture.select(Candidate(item: source.candidate.item, requirements: [proof]))
+        try #require(fixture.submit(.admit(fixture.allowAdmission())).kind == .committed)
+        try #require(fixture.submit(fixture.assignment()).kind == .committed)
+        return fixture
+    }
+
+    @Test(arguments: ["legacy", "explicit", "explicit pending", "legacy match", "explicit match"])
+    func retainedMergeMustAgreeWithTheAcceptedDelivery(_ mode: String) throws {
+        let source = try RepositoryFixture()
+        let conflict = !mode.hasSuffix("match")
+        let merge = conflict ? String(repeating: "f", count: source.head.count) : source.head
+        let disk: Fixture
+        let admitted: Records
+        let selection: UUID
+        do {
+            let fixture = try admittedDelivery(source)
+            disk = fixture.fixture
+            admitted = try fixture.records
+            var retained = try fixture.selection
+            selection = retained.id
+            try source.updatePull(merged: true, state: "closed", number: 8, merge: merge)
+            // The earlier writer could replace the selection's verified evidence
+            // on refresh. Leave the accepted task and its receipt untouched.
+            retained.observation = try source.observe(fixture.records.projects[0], candidate: retained.candidate)
+            let proof = try #require(retained.observation.prerequisites.first)
+            try #require(proof.verified && proof.delivery?.merge == merge)
+            if mode == "explicit pending" {
+                var pending = Check.pendingDelivery(proof.requirement, issueID: proof.issueID, reason: "Reopened")
+                pending.delivery = proof.delivery
+                retained.observation.prerequisites = [pending]
+            }
+            let encoder = JSONEncoder()
+            let explicit = mode.hasPrefix("explicit")
+            encoder.userInfo[Check.Delivery.storing] = explicit
+            let bytes = try encoder.encode(retained)
+            let prior = try JSONDecoder().decode(Selection.self, from: bytes)
+            try #require(prior.observation.prerequisites.first?.delivery?.merge == (explicit ? merge : nil))
+            try fixture.portfolio.database.write { db in
+                try db.execute(sql: "UPDATE selections SET body=? WHERE id=?",
+                               arguments: [bytes, selection.uuidString])
+            }
+        }
+        let request = UUID()
+        let command = Change.refresh(Refresh(selection: selection))
+        let reply: Reply
+        let saved: Records
+        do {
+            var reader = try AdmissionFixture(disk)
+            reader.repository = try .using(source.tools)
+            let loaded = try reader.selection
+            #expect(loaded.observation.prerequisites.first?.delivery?.merge == source.head)
+            #expect(loaded.ready == !conflict)
+            #expect(try reader.gate().verified == !conflict)
+            #expect(try reader.records.revision == admitted.revision)
+            reply = try reader.submit(command, id: request)
+            #expect(reply.kind == (conflict ? .refused : .committed))
+            if conflict { #expect(reply.message == DuskError.identity.rawValue) }
+            saved = try reader.records
+            #expect(try reader.gate().verified == !conflict)
+            #expect(saved.tasks == admitted.tasks && saved.uses == admitted.uses && saved.intents == admitted.intents)
+            #expect(try reader.submit(command, id: request) == reply)
+            #expect(try reader.records == saved)
+        }
+        var reopened = try AdmissionFixture(disk)
+        reopened.repository = try .using(source.tools)
+        #expect(try reopened.records == saved)
+        #expect(try reopened.portfolio.receipt(request) == reply)
+        #expect(try reopened.gate().verified == !conflict)
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try reopened.refresh()
+        #expect(try reopened.gate().verified)
+        let restored = try reopened.selection
+        try reopened.refresh()
+        #expect(try reopened.selection == restored)
+        #expect(try reopened.records.tasks == admitted.tasks && reopened.records.intents == admitted.intents)
+    }
+
     @Test(arguments: [false, true])
     func pendingLegacyDeliveryRemembersTheAcceptedMerge(_ changed: Bool) throws {
         let source = try RepositoryFixture()
         let disk: Fixture
         let admitted: Records
         do {
-            let fixture = try registeredReview(source)
+            let fixture = try admittedDelivery(source)
             disk = fixture.fixture
-            try source.updateIssue(number: 22, state: "closed")
-            try source.updatePull(merged: true, state: "closed", number: 8)
-            try source.updateLinks(number: 8)
-            let proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
-                                    delivery: "example/review#8", head: source.head)
-            try fixture.select(Candidate(item: source.candidate.item, requirements: [proof]))
-            try #require(fixture.submit(.admit(fixture.allowAdmission())).kind == .committed)
-            try #require(fixture.submit(fixture.assignment()).kind == .committed)
             admitted = try fixture.records
             try #require(fixture.gate().verified)
             try source.updateIssue(number: 22)
@@ -1853,5 +1996,359 @@ extension RepositoryIdentity {
         #expect(try fixture.portfolio.lookup(delayed.instruction) == refusal)
         try fixture.refresh()
         #expect(try fixture.gate().verified)
+    }
+}
+
+extension RepositoryIdentity {
+    @Test(arguments: ["missing", "incomplete", "other object", "other head"], [false, true])
+    func orderForwardLinkIndependentlyOfBranch(_ failure: String, _ later: Bool) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let saved: Records
+        let instruction: Instruction
+        let receipt: Reply
+        let hold = later && !failure.hasPrefix("other")
+        do {
+            let fixture = try registeredReview(source)
+            disk = fixture.fixture
+            let pair = Candidate(item: "example/review#17", pullRequest: source.candidate.item, requirements: [])
+            try fixture.select(pair)
+            try #require(fixture.submit(.admit(fixture.allowAdmission())).kind == .committed)
+            try #require(fixture.submit(fixture.assignment()).kind == .committed)
+            let original = try fixture.records
+            let selected = try fixture.selection
+            let refresh = Change.refresh(Refresh(selection: selected.id))
+
+            func disagree() throws {
+                let head = failure == "other head" ? String(repeating: "9", count: source.head.count) : nil
+                try source.updatePull(headOverride: head)
+                try source.write("pull7", source.read("pull7").replacingOccurrences(of: "topic", with: "moved"))
+                try source.updateLinks(count: 0, incomplete: failure == "incomplete", headOverride: head)
+                if failure == "other object" {
+                    for key in ["pull7", "links7"] {
+                        try source.write(key, source.read(key).replacingOccurrences(of: "PR7", with: "otherPR"))
+                    }
+                }
+            }
+            func confirm() throws -> Prepared {
+                try source.updatePull()
+                try source.updateLinks()
+                return try fixture.prepare(refresh)
+            }
+
+            // One reader starts with a conflicting REST branch. The other reader
+            // confirms the target either before or after the first one's link query.
+            try disagree()
+            let first = try fixture.prepare(refresh)
+            let pull = try #require(first.findings.interruptedIssues[selected.id]?.pullReadOrder)
+            let middle = try later ? confirm() : nil
+            try disagree()
+            var reader = fixture
+            let client = fixture.repository
+            reader.repository = RepositoryClient(register: client.register, observe: { project, candidate, projects, progress in
+                defer { progress?.pullReadOrder = pull }
+                return try client.observe(project, candidate, projects, &progress)
+            })
+            let delayed = try reader.prepare(refresh)
+            let positive = try middle ?? confirm()
+            let failed = try #require(delayed.findings.interruptedIssues[selected.id])
+            let success = try #require(positive.findings.observed.first?.progress)
+            try #require(failed.pull?.head.branch == "moved" && !failed.linkResolved)
+            let okPull = try #require(success.pullReadOrder)
+            let okLink = try #require(success.linkReadOrder)
+            let missing = try #require(failed.linkReadOrder)
+            try #require(pull < okPull && (missing > okLink) == later)
+            guard case .recorded(let reply, let stable) = try fixture.environment.persist(positive.decide()) else {
+                Issue.record("The target confirmation lost its receipt.")
+                return
+            }
+            try #require(reply.kind == .committed && stable.selections == original.selections)
+            instruction = delayed.instruction
+            guard case .recorded(let refusal, let records) = try fixture.environment.persist(delayed.decide()) else {
+                Issue.record("Missing link refusal.")
+                return
+            }
+            saved = records
+            receipt = refusal
+            #expect(refusal.kind == .refused && refusal.message == DuskError.stale.rawValue)
+            #expect(try fixture.gate().verified == !hold)
+            #expect(try fixture.selection.ready == !hold)
+            #expect(try fixture.selection.revision == selected.revision + (hold ? 1 : 0))
+            #expect(records.uses == original.uses && records.intents == original.intents && records.tasks == original.tasks)
+            #expect(try fixture.submit(refresh, id: instruction.request) == refusal)
+            #expect(try fixture.records == saved)
+        }
+        var reopened = try AdmissionFixture(disk)
+        reopened.repository = try .using(source.tools)
+        #expect(try reopened.portfolio.lookup(instruction) == receipt)
+        #expect(try reopened.records == saved)
+        #expect(try reopened.gate().verified == !hold)
+        try source.updatePull()
+        try source.updateLinks()
+        try reopened.refresh()
+        #expect(try reopened.gate().verified)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func unchangedSnapshotDoesNotInvalidateAnAssessment(_ returned: Bool, _ committed: Bool) throws {
+        let disk: Fixture
+        let saved: Records
+        let instruction: Instruction
+        let reply: Reply
+        do {
+            var reader = try AdmissionFixture()
+            try reader.admit()
+            try reader.submit(reader.assignment())
+            disk = reader.fixture
+            let original = try reader.selection
+            var edit = reader
+            edit.repository = AdmissionFixture.stub(body: "Observed change")
+            let writer = edit
+            let client = reader.repository
+            reader.repository = RepositoryClient(register: client.register, observe: { project, candidate, projects, progress in
+                func publishEdit() throws {
+                    try writer.refresh()
+                    if committed {
+                        let relay = try writer.relay(.noImpact)
+                        try writer.fixture.reference.retainTurn(relay.record)
+                        try #require(writer.submit(.recordAssessment(relay)).kind == .committed)
+                    }
+                }
+                if returned { try publishEdit() }
+                let value = try client.observe(project, candidate, projects, &progress)
+                progress = ObservationProgress(repository: project.repository.id)
+                if let issue = value.issue { progress?.record(issue) }
+                if !returned { try publishEdit() }
+                return value
+            })
+            let delayed = try reader.prepare(.refresh(Refresh(selection: original.id)))
+            let current = try writer.records
+            let changed = try writer.selection
+            let prior = try writer.task
+            let sample = try #require(delayed.findings.issueReads.first)
+            let order = try #require(prior.baseline?.issueReadOrder)
+            try #require(sample.issue == original.observation.issue && sample.issue != changed.observation.issue)
+            try #require((sample.order > order) == returned)
+            let prepared: Prepared?
+            if committed {
+                prepared = nil
+            } else {
+                let relay = try writer.relay(.noImpact)
+                try disk.reference.retainTurn(relay.record)
+                prepared = try writer.prepare(.recordAssessment(relay))
+                try #require(prepared?.decide().assessment != nil)
+            }
+            instruction = delayed.instruction
+            guard case .recorded(let refusal, let records) = try reader.environment.persist(delayed.decide()) else {
+                Issue.record("Missing disposition for an overlapping refresh.")
+                return
+            }
+            reply = refusal
+            #expect(reply.kind == .refused && reply.message == DuskError.stale.rawValue)
+            #expect(try writer.selection.observation.issue == (returned ? sample.issue : changed.observation.issue))
+            #expect(try writer.task.revision == prior.revision + (returned ? 1 : 0))
+            #expect(try writer.task.baseline?.changes == (returned ? 2 : 1))
+            #expect(try writer.gate().verified == (committed && !returned))
+            if !returned { #expect(records.selections == current.selections && records.tasks == current.tasks) }
+            #expect(records.grants == current.grants && records.uses == current.uses && records.intents == current.intents)
+            #expect(try writer.portfolio.lookup(instruction) == reply)
+            if let prepared {
+                // Prepare again against current facts with the original request and assessment.
+                let live = returned ? AdmissionFixture.stub() : writer.repository
+                var assessor = writer
+                assessor.repository = live
+                let result = try assessor.submit(prepared.instruction.change, id: prepared.instruction.request)
+                #expect(result.kind == (returned ? .refused : .committed))
+            }
+            saved = try writer.records
+            #expect(try writer.gate().verified == !returned)
+            guard case .recorded(let replay, let same) = try writer.environment.persist(delayed.decide()) else {
+                Issue.record("Missing stale receipt on replay.")
+                return
+            }
+            #expect(replay == reply && same == saved)
+        }
+        let reopened = try AdmissionFixture(disk)
+        #expect(try reopened.records == saved)
+        #expect(try reopened.portfolio.lookup(instruction) == reply)
+        #expect(try reopened.gate().verified == !returned)
+    }
+
+    @Test(arguments: [false, true])
+    func failedDetailNeedsALaterIssueCheck(_ later: Bool) throws {
+        let source = try RepositoryFixture()
+        let (fixture, _) = try reviewWithBlocker(source, prove: true)
+        let original = try fixture.records
+        let key = "example/review#22"
+        let refresh = try Change.refresh(Refresh(selection: fixture.selection.id))
+        let first = try fixture.prepare(refresh)
+        let early = try #require(first.findings.observed.first?.progress.dependencies[key]?.readOrder)
+        try source.write("issue22", "")
+        let delayed = try fixture.prepare(refresh)
+        let repeated = try fixture.prepare(refresh)
+        let problem = try #require(delayed.findings.interruptedIssues[fixture.selection.id])
+        let failed = try #require(problem.failedDetails[key]?.order)
+        try #require(problem.failedDetails[key]?.issueID == "I22")
+        try #require(problem.dependencies[key] == nil && early < failed)
+
+        // Keep the successful delivery PR and closing link after the failure.
+        // Only the order of the issue detail changes.
+        try source.updateIssue(number: 22, state: "closed")
+        var other = fixture
+        let client = fixture.repository
+        other.repository = RepositoryClient(register: client.register, observe: { project, item, projects, progress in
+            let result = try client.observe(project, item, projects, &progress)
+            if !later { progress?.dependencies[key]?.readOrder = early }
+            return result
+        })
+        let success = try other.prepare(refresh)
+        let proof = try #require(success.findings.observed.first?.progress.dependencies[key])
+        try #require((proof.readOrder > failed) == later)
+        let pull = try #require(proof.pullReadOrder)
+        try #require(pull > failed)
+        guard case .recorded(let receipt, let stable) = try other.environment.persist(success.decide()) else {
+            Issue.record("Missing confirmation.")
+            return
+        }
+        try #require(receipt.kind == .committed && stable.selections == original.selections)
+        for request in [delayed, repeated] {
+            guard case .recorded(let refusal, let current) = try fixture.environment.persist(request.decide()) else {
+                Issue.record("Missing detail refusal.")
+                return
+            }
+            #expect(refusal.kind == .refused && refusal.message == DuskError.stale.rawValue)
+            #expect(try fixture.gate().verified == later)
+            #expect(try fixture.selection.revision == original.selections[0].revision + (later ? 0 : 1))
+            #expect(current.uses == original.uses && current.tasks == original.tasks && current.intents == original.intents)
+            #expect(try fixture.portfolio.lookup(request.instruction) == refusal)
+        }
+    }
+
+    @Test func unchangedStaleRefreshCanStillRetry() throws {
+        let fixture = try AdmissionFixture()
+        try fixture.admit()
+        try fixture.submit(fixture.assignment())
+        let refresh = try Change.refresh(Refresh(selection: fixture.selection.id))
+        let delayed = try fixture.prepare(refresh)
+        _ = try fixture.delegate([AdmissionFixture.item])
+        let before = try fixture.records
+        guard case .stale = try fixture.environment.persist(delayed.decide()) else {
+            Issue.record("An unchanged read consumed the ordinary retry.")
+            return
+        }
+        #expect(try fixture.portfolio.lookup(delayed.instruction) == nil)
+        #expect(try fixture.records == before)
+        let retry = try fixture.submit(refresh, id: delayed.instruction.request)
+        #expect(retry.kind == .committed)
+        #expect(try fixture.records.selections == before.selections && fixture.records.tasks == before.tasks)
+        #expect(try fixture.records.uses == before.uses && fixture.gate().verified)
+    }
+
+    @Test(arguments: ["missing issue", "wrong issue", "missing listing", "wrong listing", "other issue"], [false, true])
+    func linkedIssueAndListingFinishAfterTheLink(_ failure: String, _ later: Bool) throws {
+        let source = try RepositoryFixture()
+        let disk: Fixture
+        let saved: Records
+        let instruction: Instruction
+        let receipt: Reply
+        let listing = failure.hasSuffix("listing")
+        let other = failure == "other issue"
+        let hold = later && !other
+        do {
+            var reader = try registeredReview(source)
+            disk = reader.fixture
+            try reader.select(Candidate(item: "example/review#17", pullRequest: source.candidate.item, requirements: []))
+            try reader.submit(.admit(reader.allowAdmission()))
+            try reader.submit(reader.assignment())
+            try source.updateIssue(number: 22, state: "closed")
+            let blocker = try source.read("issue22")
+            try source.write("blockers", "[[\(blocker)]]")
+            try reader.refresh()
+            let pending = try reader.selection
+            try #require(!pending.ready && pending.observation.prerequisites.first?.issueID == "I22")
+            let refresh = Change.refresh(Refresh(selection: pending.id))
+            let start = try reader.prepare(refresh)
+            let original = try #require(start.findings.observed.first?.progress)
+            let link = try #require(original.linkReadOrder)
+            let detail = try #require(original.issueReadOrder)
+            try source.updatePull(merged: true, state: "closed", number: 8)
+            try source.updateLinks(number: 8)
+            let proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
+                                    delivery: "example/review#8", head: source.head)
+            let supplier = reader
+            let client = reader.repository
+            reader.repository = RepositoryClient(register: client.register, observe: { project, candidate, projects, progress in
+                func supply() throws {
+                    try source.updateLinks()
+                    try source.updateIssue()
+                    try source.write("blockers", "[[\(blocker)]]")
+                    let delivery = Refresh(selection: pending.id, revision: pending.revision, requirements: [proof])
+                    try #require(supplier.submit(.refresh(delivery)).kind == .committed)
+                    try #require(supplier.gate().verified)
+                }
+                if later { try supply() }
+                if other {
+                    try source.write("links7", source.read("links7").replacingOccurrences(of: "I17", with: "other"))
+                } else if listing {
+                    let conflict = blocker.replacingOccurrences(of: "I22", with: "different")
+                    try source.write("blockers", failure == "missing listing" ? "" : "[[\(blocker),\(conflict)]]")
+                } else {
+                    let invalid = try source.read("issue17").replacingOccurrences(of: "I17", with: "different")
+                    try source.write("issue17", failure == "missing issue" ? "" : invalid)
+                }
+                let result = Result { try client.observe(project, candidate, projects, &progress) }
+                // The REST PR and forward link finished first. Only the
+                // requested issue detail or native listing finished later.
+                progress?.pullReadOrder = original.pullReadOrder
+                progress?.linkReadOrder = link
+                if listing { progress?.issueReadOrder = detail }
+                if !later { try supply() }
+                return try result.get()
+            })
+            let delayed = try reader.prepare(refresh)
+            let failed = try #require(delayed.findings.interruptedIssues[pending.id])
+            try #require(delayed.findings.gap == (failure.hasPrefix("missing") ? .observation : .identity))
+            try #require(failed.blockers.isEmpty && failed.linkReadOrder == link)
+            try #require(listing ? failed.issue == pending.observation.issue : failed.issue == nil)
+            let proven = try supplier.records
+            try #require(proven.selections.first?.ready == true)
+            let order = try #require(listing ? failed.listingReadOrder : failed.failedIssue?.order)
+            let confirmations = try reader.portfolio.database.read { db in
+                try Evidence.confirmations(in: db, since: delayed.current.revision)
+            }
+            let confirmed = try #require(confirmations[pending.id])
+            let matching = try #require(listing ? confirmed.listing : confirmed.issue)
+            try #require((order > matching) == later && link < matching)
+            try #require(failed.listingFailed == listing)
+            instruction = delayed.instruction
+            guard case .recorded(let reply, let records) = try reader.environment.persist(delayed.decide()) else {
+                Issue.record("Missing receipt for an interrupted read.")
+                return
+            }
+            saved = records
+            receipt = reply
+            #expect(reply.kind == .refused && reply.message == DuskError.stale.rawValue)
+            #expect(try reader.gate().verified == !hold)
+            #expect(try reader.selection.ready == !hold)
+            #expect(records.selections.first?.observation == proven.selections.first?.observation)
+            #expect(records.tasks == proven.tasks && records.uses == proven.uses && records.intents == proven.intents)
+            if !hold { #expect(records.selections == proven.selections) }
+            guard case .recorded(let replay, let same) = try reader.environment.persist(delayed.decide()) else {
+                Issue.record("The receipt was not replayed.")
+                return
+            }
+            #expect(replay == reply && same == records)
+        }
+        var reopened = try AdmissionFixture(disk)
+        reopened.repository = try .using(source.tools)
+        #expect(try reopened.portfolio.lookup(instruction) == receipt)
+        #expect(try reopened.records == saved)
+        #expect(try reopened.gate().verified == !hold)
+        try source.updateLinks()
+        try source.updateIssue()
+        try source.write("blockers", "[[]]")
+        try reopened.refresh()
+        #expect(try reopened.gate().verified)
+        #expect(try reopened.records.uses == saved.uses && reopened.records.intents == saved.intents)
     }
 }
