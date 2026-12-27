@@ -83,6 +83,9 @@ struct Evidence: Codable, Sendable {
     let observedAt: Int64
     let sourceRevision: Int
     let observations: [ReviewObservation]
+    // Indexed by observation, then by prerequisite bit. Zero means a verified
+    // empty list. A missing mask leaves membership unknown, including on older receipts.
+    var nativeBlockers: [UInt32?]?
     var deliveryConflicts: [DeliveryConflict]?
     var confirmations: [UUID: Confirmation]?
     var interruptedIssues: [UUID: ObservationProgress]?
@@ -247,11 +250,16 @@ struct Proposal: Sendable {
     var retryReads: [UUID: IssueRead.Batch] = [:]
     // Ranking stops at the first contradiction for each of at most 32 candidates.
     var deliveryConflicts: [DeliveryConflict] = []
+    var comparedListings = Set<Int>()
+    var hasRankingEvidence: Bool { !comparedListings.isEmpty || !deliveryConflicts.isEmpty }
 
     var evidence: Evidence {
         Evidence(
             observedAt: input.time, sourceRevision: input.current.revision,
             observations: input.findings.observed.map(\.value),
+            nativeBlockers: comparedListings.isEmpty ? nil : input.findings.observed.map {
+                comparedListings.contains($0.position) ? $0.nativeBlockers : nil
+            },
             deliveryConflicts: deliveryConflicts.isEmpty ? nil : deliveryConflicts,
             confirmations: confirmations.isEmpty ? nil : confirmations,
             interruptedIssues: input.findings.interruptedIssues.isEmpty ? nil : input.findings.interruptedIssues,
@@ -331,7 +339,7 @@ extension Portfolio {
                     throw DuskError.wrongHistory
                 }
                 guard proposed.selection != nil || !proposed.rechecked.isEmpty || !proposed.retryReads.isEmpty
-                else { return .stale }
+                    || proposed.hasRankingEvidence else { return .stale }
                 let orders = proposed.confirmations.compactMapValues { $0.samples?.map(\.order).sorted() }
                 let newer = try Evidence.confirmations(in: db, since: proposed.input.current.revision, around: orders)
                 guard let refusal = proposed.refusingStaleDecision(in: facts, confirmations: newer, now: now)
@@ -341,15 +349,16 @@ extension Portfolio {
             if let use = proposal.use {
                 let permission = proposal.permission ?? facts.grants.first { $0.id == use.grant }
                 guard let permission, permission.id == use.grant else { return .stale }
-                if !permission.covers(permission.scope, project: permission.project, at: now(), in: facts) {
-                    // Expiry cancels the permission, but cannot erase an edit
-                    // observed on an existing task before the writer ran.
+                let time = now()
+                if !permission.covers(permission.scope, project: permission.project, at: time, in: facts) {
+                    // Check the named and attributed grants at the same instant.
                     if let refusal = proposal.refusingStaleDecision(
-                    in: facts, confirmations: [:], reason: .authority, now: now
-                ) {
+                        in: facts, confirmations: [:], reason: .authority, now: { time }
+                    ) {
                         proposal = refusal
                     } else {
-                        guard case .select = instruction.change, !proposal.rechecked.isEmpty else { return .stale }
+                        guard case .select = instruction.change, !proposal.hasRankingEvidence,
+                              !proposal.rechecked.isEmpty else { return .stale }
                         proposal = Proposal(input: proposal.input, message: "", refusal: .authority)
                     }
                 } else if case .selection = permission.scope {
@@ -373,6 +382,7 @@ extension Portfolio {
             }
             // The writer may replace the proposal with a refusal. The comparison
             // still belongs to the observations submitted with this request.
+            proposal.comparedListings = proposed.comparedListings
             proposal.deliveryConflicts = proposed.deliveryConflicts
             let next = facts.revision + 1
             let reply = proposal.receipt(next)

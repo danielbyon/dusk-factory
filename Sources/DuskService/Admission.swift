@@ -126,7 +126,10 @@ private extension Proposal {
                 let value = item.value
                 return value.ready && value.target.state == .open
                     && !input.findings.observed.contains { peer in
-                        item.contradicts(peer) { deliveryConflicts.append($0) }
+                        item.contradicts(peer, comparedListings: {
+                            comparedListings.insert(item.position)
+                            comparedListings.insert(peer.position)
+                        }, record: { deliveryConflicts.append($0) })
                     }
                     && !facts.restricted(item.candidate, observed: value, project: project.id)
                     && !excluded.contains(value.target.number)
@@ -507,11 +510,13 @@ extension Proposal {
         if sawChange || stopped != nil || input.findings.rejection == .stale { return refusal }
         // A competing first admission must retry against the winning task.
         // Its job carries the fingerprint into a possible precondition refusal.
-        guard facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil }) else { return nil }
-        // Keep unchanged reads when a retry would stop before discovery. Check
-        // the same revisions and named selection grant as the observation effect.
+        guard hasRankingEvidence || facts.tasks.contains(where: { refusal.confirmations[$0.selection] != nil })
+        else { return nil }
+        // A retry that fails before discovery cannot reproduce this comparison.
+        // If only an equivalent grant expired, the named grant may still
+        // allow a new choice. Discard this ranking and run discovery again.
         let change = input.instruction.change
-        guard reason != .authority, (try? current.validate(change)) != nil else { return refusal }
+        guard reason != .authority || hasRankingEvidence, (try? current.validate(change)) != nil else { return refusal }
         if case .select(let choice) = change, let id = choice.grant,
            (try? current.permission(id, project: choice.project, at: now())) == nil {
             refusal.refusal = .authority

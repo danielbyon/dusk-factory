@@ -226,13 +226,28 @@ struct Observed: Sendable {
         return nil
     }
 
+    private var hasListing: Bool { progress.listingReadOrder != nil && !progress.listingFailed }
+
+    /// Every listed blocker has a check, even when the caller supplied it by URL.
+    /// Bit zero refers to the first stored check. A review has at most 32 checks.
+    var nativeBlockers: UInt32 {
+        var mask: UInt32 = 0
+        for (index, check) in value.prerequisites.enumerated() where progress.blockers[check.requirement] != nil {
+            mask |= 1 << index
+        }
+        return mask
+    }
+
     /// A delegated choice must agree with the other reads of that objective.
     /// Independent terms apply only to the designation that requested them.
-    func contradicts(_ other: Self, record: (DeliveryConflict) -> Void = { _ in }) -> Bool {
+    func contradicts(
+        _ other: Self, comparedListings: () -> Void = {}, record: (DeliveryConflict) -> Void = { _ in }
+    ) -> Bool {
         let rhs = other.value
         guard value.overlaps(rhs) else { return false }
-        guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created,
-              progress.blockers == other.progress.blockers else { return true }
+        guard value.target == rhs.target, value.issue == rhs.issue, value.created == rhs.created else { return true }
+        if position != other.position, hasListing, other.hasListing { comparedListings() }
+        guard progress.blockers == other.progress.blockers else { return true }
         if let conflict = other.deliveryConflict(in: value, at: position)
             ?? deliveryConflict(in: rhs, at: other.position) {
             record(conflict)

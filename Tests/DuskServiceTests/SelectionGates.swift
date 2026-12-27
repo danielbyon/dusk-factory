@@ -1497,46 +1497,228 @@ extension RepositoryIdentity {
         try checkPendingAlias("fallback", reverse: reverse, interrupt: true)
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func explicitProofAlsoAppearsInOneListing(_ reverse: Bool, _ alternate: Bool) throws {
+        try checkPendingAlias(alternate ? "requested" : "link", reverse: reverse, listed: true)
+    }
+
+    // These are the positions in the stored checks, including independent
+    // requirements. An unlinked PR has no native listing.
+    private func checkListings(_ body: Data, _ expected: [UInt32?]) throws {
+        let current = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(current.nativeBlockers == expected)
+        var document = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        document.removeValue(forKey: "nativeBlockers")
+        let legacy = try JSONDecoder().decode(Evidence.self, from: JSONSerialization.data(withJSONObject: document))
+        #expect(legacy.nativeBlockers == nil)
+        #expect(legacy.observations == current.observations)
+    }
+
     @Test func expiredFallbackKeepsTheConflictOnItsOwnReceipt() throws {
+        try checkExpiredChoice(listing: false, existingReview: true)
+    }
+
+    @Test(arguments: [false, true])
+    func expiredFallbackWithoutEarlierReviews(_ listing: Bool) throws {
+        try checkExpiredChoice(listing: listing, existingReview: false)
+    }
+
+    @Test func expiredFallbackWithAnEarlierReviewRetainsTheListing() throws {
+        try checkExpiredChoice(listing: true, existingReview: true)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func expiryAfterAnInterveningReceiptKeepsTheAttempt(_ changedAuthority: Bool, _ fallback: Bool) throws {
+        try checkExpiredChoice(listing: true, existingReview: false, intervening: (changedAuthority, fallback))
+    }
+
+    @Test(arguments: [false, true])
+    func attributedExpiryRequiresFreshRanking(_ existingReview: Bool) throws {
+        try checkExpiredChoice(listing: true, existingReview: existingReview, equivalent: true)
+    }
+
+    private func checkExpiredChoice(
+        listing: Bool, existingReview: Bool, equivalent: Bool = false,
+        intervening: (authority: Bool, fallback: Bool)? = nil
+    ) throws {
+        let (disk, instruction, reply, saved) = try writeChoiceAtExpiry(
+            listing: listing, existingReview: existingReview, equivalent: equivalent, intervening: intervening)
+        let body = try replayChoice(disk, instruction, reply, saved)
+        if equivalent {
+            try checkListings(body, existingReview ? [0, 0, nil, nil] : [0, 0, nil])
+        } else {
+            try checkDeliveryEvidence(body, response: listing ? "link" : "open", reverse: false, peerCheck: 0)
+            if listing {
+                var masks: [UInt32?] = [1, 0]
+                if existingReview { masks.append(nil) }
+                if intervening?.fallback != false { masks.append(nil) }
+                try checkListings(body, masks)
+            }
+        }
+    }
+
+    private func writeChoiceAtExpiry(
+        listing: Bool, existingReview: Bool, equivalent: Bool, intervening: (authority: Bool, fallback: Bool)?
+    ) throws -> (Fixture, Instruction, Reply, Records) {
         let source = try RepositoryFixture()
-        let fixture = try registeredReview(source)
+        var fixture = try registeredReview(source)
         for number in [6, 9] {
             try source.updatePull(number: number)
             try source.updateLinks(number: number, count: 0)
         }
-        // Rechecking an existing selection gives the writer a decision to
-        // retain when the proposed use expires before commit.
         let existing = Candidate(item: "https://github.com/example/review/pull/9", requirements: [])
-        try fixture.select(existing)
+        if existingReview { try fixture.select(existing) }
         for number in [22, 23] { try source.updateIssue(number: number, state: "closed") }
-        try source.updatePull(number: 8)
-        try source.write("issue23-pull8", source.read("pull8"))
+        if listing {
+            try source.write("blockers", "[[\(source.read("issue22"))]]")
+            try source.write("next", "[[]]")
+        } else {
+            try source.updatePull(number: 8)
+            try source.write("issue23-pull8", source.read("pull8"))
+        }
         try source.updatePull(merged: true, state: "closed", number: 8)
         try source.updateLinks(number: 8)
         let proof = Candidate(item: source.candidate.item, requirements: [
             Requirement(issue: "example/review#22", outcome: .mergedDelivery,
                         delivery: "example/review#8", head: source.head),
-        ])
+        ], order: equivalent ? 1 : nil)
         let peer = Candidate(item: "example/review#17", requirements: [
             Requirement(issue: "example/review#23", outcome: .mergedDelivery,
                         delivery: "example/review#8", head: source.head),
         ])
         let alternate = Candidate(item: "https://github.com/example/review/pull/6", requirements: [])
-        let grant = try fixture.delegate([proof, peer, existing, alternate], until: 101)
-        let input = try fixture.prepare(fixture.delegated(grant))
-        let proposal = input.decide()
-        try #require(proposal.selection?.candidate == alternate && proposal.use?.grant == grant)
-        guard case .recorded(let reply, let after) = try fixture.portfolio.commit(proposal, now: { 101 }) else {
-            throw DuskError.storage
+        var options = [proof, peer]
+        if existingReview { options.append(existing) }
+        if intervening?.fallback != false { options.append(alternate) }
+        let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+        let grant = try fixture.delegate(options, until: 101, id: ids[0], limit: equivalent ? 2 : 1)
+        let named = equivalent ? try fixture.delegate(options, id: ids[1], limit: 2) : grant
+        let choice = try Choice(expected: fixture.expected, project: "review", grant: named)
+        let request = try OwnerRequest(command: .select, input: Wire.encode(choice), requestID: UUID())
+        let job = Job(id: UUID(), caller: OwnerID.current, request: request) { _ in }
+        guard case .observed(let input) = try fixture.environment.prepare(job) else { throw DuskError.storage }
+        let proposal = job.decide(input)
+        if intervening?.fallback == false {
+            try #require(proposal.refusal == .held && proposal.selection == nil && proposal.use == nil)
+        } else {
+            try #require(proposal.selection?.candidate == alternate && proposal.use?.grant == grant)
         }
-        #expect(reply.kind == .refused && reply.message == DuskError.authority.rawValue && reply.reference == nil)
-        #expect(after.selections == input.current.selections && after.uses.isEmpty)
-        #expect(after.authorityRevision == input.current.authorityRevision)
+        try #require(input.findings.observed.map(\.candidate) == options)
+        if let intervening {
+            if intervening.authority {
+                _ = try fixture.delegate([alternate])
+            } else {
+                try #require(fixture.submit(fixture.delegated(UUID())).kind == .refused)
+            }
+        }
+        let before = try fixture.records
+        fixture.time = 101
+        let effects = try fixture.environment
+        if listing && !existingReview && !equivalent && intervening == nil {
+            enum Interrupted: Error { case writer }
+            #expect(throws: Interrupted.writer) {
+                try fixture.portfolio.commit(proposal, now: { 101 }) { throw Interrupted.writer }
+            }
+            #expect(try fixture.records == before)
+            #expect(try fixture.portfolio.lookup(input.instruction) == nil)
+            #expect(try decision(fixture, at: before.revision + 1) == nil)
+        }
+        let result = try effects.persist(proposal)
+        if equivalent {
+            // Only the attributed permission expired. A new read now makes
+            // PR7 eligible, so reusing the proposed fallback would be wrong.
+            guard case .stale = result else {
+                Issue.record("The still-valid named grant needs a fresh choice.")
+                throw DuskError.authority
+            }
+            #expect(try fixture.records == before)
+            #expect(try fixture.portfolio.lookup(input.instruction) == nil)
+            let retry = job.retrying(proposal)
+            guard case .observed(let next) = try effects.prepare(retry),
+                  case .recorded(let reply, let saved) = try effects.persist(retry.decide(next)) else {
+                throw DuskError.storage
+            }
+            #expect(reply.kind == .committed && saved.uses.map(\.grant) == [named])
+            #expect(saved.selections.first(where: { $0.grant == named })?.target.number == 7)
+            #expect(saved.authorityRevision == before.authorityRevision + 1)
+            #expect(saved.grants == before.grants && saved.tasks.isEmpty && saved.intents.isEmpty)
+            #expect(try fixture.portfolio.lookup(input.instruction) == reply)
+            return (fixture.fixture, input.instruction, reply, saved)
+        }
+        try #require(try fixture.portfolio.lookup(input.instruction) != nil)
+        guard case .recorded(let reply, let after) = result else { throw DuskError.storage }
+        let reason: DuskError = intervening?.authority == true ? .stale : .authority
+        #expect(reply.kind == .refused && reply.message == reason.rawValue && reply.reference == nil)
+        #expect(after.selections == before.selections && after.uses.isEmpty)
+        #expect(after.authorityRevision == before.authorityRevision)
+        #expect(after.grants == before.grants && after.tasks.isEmpty && after.intents.isEmpty)
         let stored = try decision(fixture, at: after.revision)
         let body = try #require(stored)
-        try checkDeliveryEvidence(body, response: "open", reverse: false, peerCheck: 0)
+        let evidence = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(evidence.sourceRevision == input.current.revision)
+        try #require(evidence.observations == input.findings.observed.map(\.value))
         #expect(try fixture.submit(input.instruction.change, id: input.instruction.request) == reply)
         #expect(try fixture.records == after)
+        return (fixture.fixture, input.instruction, reply, after)
+    }
+
+    @Test(arguments: ["empty", "both", "first", "second", "last bit", "incomplete"])
+    func sharedExplicitRequirementUsesStoredPositions(_ listing: String) throws {
+        let source = try RepositoryFixture()
+        let fixture = try registeredReview(source)
+        try source.updateIssue(number: 22, state: "closed")
+        try source.updatePull(merged: true, state: "closed", number: 8)
+        try source.updateLinks(number: 8)
+        let blocked = try "[[\(source.read("issue22"))]]"
+        let first = listing == "both" || listing == "first"
+        let second = ["both", "second", "last bit"].contains(listing)
+        try source.write("blockers", first ? blocked : "[[]]")
+        try source.write("next", listing == "incomplete" ? "[]" : (second ? blocked : "[[]]"))
+        func delivery(_ issue: String) -> Requirement {
+            Requirement(issue: issue, outcome: .mergedDelivery, delivery: "example/review#8", head: source.head)
+        }
+        let proof = Candidate(item: source.candidate.item, requirements: [delivery("example/review#22")], order: 1)
+        var terms = [Requirement]()
+        if listing == "last bit" {
+            terms = (100..<131).map { Requirement(issue: "example/review#\($0)", result: "Separate result") }
+        }
+        terms.append(delivery("https://github.com/example/review/issues/22"))
+        let alias = Candidate(item: "example/review#17", requirements: terms, order: 2)
+        let grant = try fixture.delegate([proof, alias])
+        let input = try fixture.prepare(fixture.delegated(grant))
+        let proposal = input.decide()
+        if listing == "second" {
+            enum Interrupted: Error { case writer }
+            #expect(throws: Interrupted.writer) {
+                try fixture.portfolio.commit(proposal, now: { 100 }) { throw Interrupted.writer }
+            }
+            #expect(try fixture.records == input.current)
+            #expect(try fixture.portfolio.lookup(input.instruction) == nil)
+            #expect(try decision(fixture, at: input.current.revision + 1) == nil)
+        }
+        guard case .recorded(let reply, let saved) = try fixture.environment.persist(proposal) else {
+            throw DuskError.storage
+        }
+        let stored = try decision(fixture, at: saved.revision)
+        let body = try #require(stored)
+        let evidence = try JSONDecoder().decode(Evidence.self, from: body)
+        #expect(evidence.deliveryConflicts == nil)
+        #expect(try fixture.portfolio.lookup(input.instruction) == reply)
+        if listing == "incomplete" {
+            #expect(reply.kind == .refused && saved.uses.isEmpty)
+            #expect(evidence.observations.count == 1 && evidence.gap == .observation)
+            let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(object["nativeBlockers"] == nil)
+            return
+        }
+        let eligible = first == second
+        #expect(reply.kind == (eligible ? .committed : .refused))
+        #expect(saved.selections.map(\.candidate) == (eligible ? [proof] : []))
+        #expect(saved.uses.map(\.grant) == (eligible ? [grant] : []))
+        #expect(evidence.observations.map { $0.prerequisites.last?.issueID } == ["I22", "I22"])
+        #expect(evidence.observations.allSatisfy { $0.prerequisites.last?.verified == true })
+        let bit: UInt32 = listing == "last bit" ? (1 << 31) : 1
+        try checkListings(body, [first ? 1 : 0, second ? bit : 0])
     }
 
     private func decision(_ fixture: AdmissionFixture, at revision: Int) throws -> Data? {
@@ -1545,7 +1727,9 @@ extension RepositoryIdentity {
         }
     }
 
-    private func checkPendingAlias(_ response: String, reverse: Bool, interrupt: Bool = false) throws {
+    private func checkPendingAlias(
+        _ response: String, reverse: Bool, interrupt: Bool = false, listed: Bool = false
+    ) throws {
         let source = try RepositoryFixture()
         let disk: Fixture
         let saved: Records
@@ -1556,7 +1740,13 @@ extension RepositoryIdentity {
             disk = fixture.fixture
             for number in [22, 23] { try source.updateIssue(number: number, state: "closed") }
             let other = String(repeating: "f", count: source.head.count)
-            let disputed = response != "requested" && response != "link"
+            let deliveryDisputed = response != "requested" && response != "link"
+            let disputed = deliveryDisputed || listed
+            if listed {
+                let blocked = try "[[\(source.read("issue22"))]]"
+                try source.write("blockers", reverse ? "[[]]" : blocked)
+                try source.write("next", reverse ? blocked : "[[]]")
+            }
             let fallback = response == "fallback" || response == "requested"
             let merge = ["merge": other, "fallback": other, "missing": ""][response]
             try source.updatePull(merged: response != "open", state: response == "open" ? "open" : "closed",
@@ -1598,7 +1788,10 @@ extension RepositoryIdentity {
             let detail = try #require(held.progress.dependencies["example/review#23"])
             try #require(ready.value.ready && !held.value.ready && proof.merge == source.head)
             try #require(held.value.prerequisites.first?.delivery?.head == nil)
-            try #require(detail.delivery?.item == proof.item && detail.contradictsPull(proof) == disputed)
+            try #require(detail.delivery?.item == proof.item && detail.contradictsPull(proof) == deliveryDisputed)
+            try #require(ready.value.prerequisites.count == 1)
+            try #require(ready.progress.blockers == (listed ? ["example/review#22": "I22"] : [:]))
+            try #require(held.progress.blockers.isEmpty)
             #expect(ready.contradicts(held) == disputed)
             #expect(held.contradicts(ready) == disputed)
             if response == "merge" || response == "fallback" {
@@ -1636,23 +1829,35 @@ extension RepositoryIdentity {
             #expect(try fixture.submit(instruction.change, id: instruction.request) == reply)
             #expect(try fixture.records == after)
         }
+        let body = try replayChoice(disk, instruction, receipt, saved)
+        try checkDeliveryEvidence(body, response: response, reverse: reverse, peerCheck: interrupt ? 1 : 0)
+        if response == "link" || response == "requested" {
+            var masks: [UInt32?] = [listed ? 1 : 0, 0]
+            if reverse { masks.reverse() }
+            if response == "requested" { masks.append(nil) }
+            try checkListings(body, masks)
+        }
+    }
+
+    private func replayChoice(
+        _ disk: Fixture, _ instruction: Instruction, _ receipt: Reply, _ saved: Records
+    ) throws -> Data {
         let reopened = try AdmissionFixture(disk)
         #expect(try reopened.portfolio.lookup(instruction) == receipt)
         let revision = try #require(receipt.revision)
         let stored = try decision(reopened, at: revision)
         let body = try #require(stored)
-        try checkDeliveryEvidence(body, response: response, reverse: reverse, peerCheck: interrupt ? 1 : 0)
-
         guard case .select(let order) = instruction.change else { throw DuskError.invalidInput }
         let request = try OwnerRequest(command: .select, input: Wire.encode(order), requestID: instruction.request)
         let job = Job(id: UUID(), caller: instruction.caller, request: request) { _ in }
         guard case .reply(let replay) = try reopened.environment.prepare(job) else {
             Issue.record("Replaying a recorded choice started another observation.")
-            return
+            throw DuskError.storage
         }
         #expect(replay == receipt)
         #expect(try decision(reopened, at: revision) == body)
         #expect(try reopened.records == saved)
+        return body
     }
 
     // Check the stored decision without consulting the response files. Only
