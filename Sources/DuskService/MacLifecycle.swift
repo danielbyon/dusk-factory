@@ -5,37 +5,101 @@ import Foundation
 import IOKit.ps
 import ServiceManagement
 
-/// Only macOS can say whether login startup is enabled. The launch reference
-/// identifies an existing portfolio and gives no permission to start one.
+/// macOS owns registration. All cooperating setup and launch processes
+/// read it alongside the selected portfolio under the same private lock.
 struct LoginSetup: Sendable {
     enum Status: String, Sendable { case disabled, enabled, approvalRequired, unavailable }
-    let status: @Sendable () -> Status
-    let load: @Sendable () throws -> PortfolioReference
+    let directory: String?
+    let registration: @Sendable () -> Status
     let register: @Sendable (PortfolioReference) throws -> Void
     let unregister: @Sendable () throws -> Void
 
+    private func locked<T>(_ work: (String) throws -> T) throws -> T {
+        guard let directory else { throw DuskError.loginUnavailable }
+        if mkdir(directory, 0o700) != 0 && errno != EEXIST { throw DuskError.unsafePath }
+        let folder = try FileIdentity.directory(directory)
+        let path = directory + "/login.lock"
+        let fd = try FileIdentity.openPrivate(path, flags: O_RDWR | O_CREAT | O_NONBLOCK)
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw DuskError.loginUnavailable }
+        defer { _ = flock(fd, LOCK_UN) }
+        guard try FileIdentity.directory(directory) == folder else { throw DuskError.unsafePath }
+        try FileIdentity.check(fd, matches: FileIdentity.check(path))
+        return try work(directory + "/login.json")
+    }
+
+    private func existing(_ path: String) throws -> FileIdentity? {
+        var info = stat()
+        if lstat(path, &info) == 0 { return try FileIdentity.check(path) }
+        guard errno == ENOENT else { throw DuskError.unsafePath }
+        return nil
+    }
+
+    func status() -> Status { (try? configure(["status"])) ?? .unavailable }
+
     func configure(_ arguments: [String]) throws -> Status {
-        let before = status()
-        if arguments == ["status"] { return before }
-        guard before != .unavailable else { throw DuskError.loginUnavailable }
-        if arguments == ["disable"] {
-            if before != .disabled { try unregister() }
-        } else {
+        if directory == nil && arguments == ["status"] { return .unavailable }
+        return try locked { path in
+            let before = registration()
+            let pending = path + ".pending"
+            let staged = try existing(pending)
+            if arguments == ["status"] { return staged == nil ? before : .unavailable }
+            guard before != .unavailable else { throw DuskError.loginUnavailable }
+            if arguments == ["disable"] {
+                if before != .disabled { try unregister() }
+                let after = registration()
+                if let staged, after == .disabled { try discard(pending, matching: staged) }
+                return after
+            }
             guard arguments.count == 3, arguments[0] == "enable",
                   let id = UUID(uuidString: arguments[2]) else { throw DuskError.invalidInput }
             let reference = PortfolioReference(directory: arguments[1], history: id)
             try FileIdentity.directory(reference.directory)
             try OwnerChannel.validate(reference)
             try FileIdentity.check(reference.directory + "/portfolio.sqlite")
-            guard before == .disabled else { throw DuskError.held }
-            try register(reference)
+            guard before == .disabled, staged == nil else { throw DuskError.held }
+            let previous = try existing(path)
+            let identity = try stage(reference, at: pending)
+            do {
+                try register(reference)
+            } catch {
+                if registration() == .disabled { try discard(pending, matching: identity) }
+                throw DuskError.loginUnavailable
+            }
+            let after = registration()
+            guard after == .enabled || after == .approvalRequired else {
+                if after == .disabled { try discard(pending, matching: identity) }
+                throw DuskError.loginUnavailable
+            }
+            guard try existing(path) == previous, try FileIdentity.check(pending) == identity,
+                  rename(pending, path) == 0 else { throw DuskError.unsafePath }
+            return after
         }
-        return status()
+    }
+
+    // Keep the old reference intact until registration succeeds. A surviving
+    // pending file blocks launch if registration or rollback was inconclusive.
+    private func stage(_ reference: PortfolioReference, at path: String) throws -> FileIdentity {
+        let data = try Wire.encode(reference)
+        let fd = try FileIdentity.openPrivate(path, flags: O_CREAT | O_EXCL | O_WRONLY)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        return try FileIdentity.check(fd, matches: FileIdentity.check(path))
+    }
+
+    private func discard(_ path: String, matching identity: FileIdentity) throws {
+        guard try FileIdentity.check(path) == identity, unlink(path) == 0 else { throw DuskError.unsafePath }
     }
 
     func launch() throws -> PortfolioReference? {
-        guard status() == .enabled else { return nil }
-        return try load()
+        try locked { path in
+            guard try existing(path + ".pending") == nil else { throw DuskError.loginUnavailable }
+            guard registration() == .enabled else { return nil }
+            try FileIdentity.check(path)
+            return try Wire.decode(PortfolioReference.self, from: FileIdentity.document(path))
+        }
     }
 
     private static var bundled: Bool {
@@ -44,19 +108,12 @@ struct LoginSetup: Sendable {
             && main.executableURL?.lastPathComponent == "dusk-service"
     }
 
-    private static func location(create: Bool) throws -> String {
-        let folder = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Dusk Factory").path
-        if create && mkdir(folder, 0o700) != 0 && errno != EEXIST { throw DuskError.unsafePath }
-        try FileIdentity.directory(folder)
-        return folder + "/login.json"
-    }
-
     // Register the main app. Registering a helper can launch it immediately
     // and unregistering a helper can also terminate a running service.
     static let mac = Self(
-        status: {
-            guard bundled else { return .unavailable }
+        directory: bundled ? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Dusk Factory").path : nil,
+        registration: {
             switch SMAppService.mainApp.status {
             case .enabled: return .enabled
             case .notRegistered: return .disabled
@@ -64,32 +121,14 @@ struct LoginSetup: Sendable {
             default: return .unavailable
             }
         },
-        load: {
-            let path = try location(create: false)
-            try FileIdentity.check(path)
-            return try Wire.decode(PortfolioReference.self, from: FileIdentity.document(path))
-        },
-        register: { reference in
-            guard bundled else { throw DuskError.loginUnavailable }
-            let path = try location(create: true)
-            if FileManager.default.fileExists(atPath: path) { try FileIdentity.check(path) }
-            let data = try Wire.encode(reference)
-            let temporary = path + "." + UUID().uuidString
-            let fd = try FileIdentity.openPrivate(temporary, flags: O_CREAT | O_EXCL | O_WRONLY)
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try handle.write(contentsOf: data)
-            try handle.synchronize()
-            try handle.close()
-            guard rename(temporary, path) == 0 else { throw DuskError.unsafePath }
+        register: { _ in
             do { try SMAppService.mainApp.register() }
             catch { throw DuskError.loginUnavailable }
         },
         unregister: {
-            guard bundled else { throw DuskError.loginUnavailable }
             do { try SMAppService.mainApp.unregister() }
             catch { throw DuskError.loginUnavailable }
         })
-
 }
 
 /// The foreground process only supervises its own child. Its exit status,

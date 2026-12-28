@@ -3,6 +3,7 @@ import DuskInterface
 import Foundation
 import GRDB
 import SQLite3
+import os
 
 /// Keep the lock file across restarts. Unlinking a locked inode would let a second service
 /// lock a different file at the same path. Only the initializer may create either file.
@@ -60,6 +61,13 @@ final class Portfolio: Sendable {
     let reference: PortfolioReference
     let database: DatabaseQueue
     let handoff = HandoffGate()
+    // The database queue publishes this projection only at commit. Normal
+    // reads can use it without replaying receipts under the handoff lock.
+    let proofHolds: OSAllocatedUnfairLock<DispatchLedger.ProofHolds>
+
+    func readRecords(_ db: Database) throws -> Records {
+        try Records(db, proofHolds: proofHolds.withLock { $0 })
+    }
     private let ownership: Ownership
     private let identity: FileIdentity
 
@@ -102,21 +110,26 @@ final class Portfolio: Sendable {
             if request == nil { try Schema.validate(db, reference: reference, allowUpgrade: true) }
         }
         // Decode the existing portfolio before even a paused launch can mutate it.
+        let holds: DispatchLedger.ProofHolds
         if request == nil {
-            try database.read { db in
-                let records = try Records(db)
+            holds = try database.read { db in
+                let records = try Records(db, proofHolds: [:])
                 do {
-                    try Receipts.validateHistory(db, reference: reference, through: records.revision)
+                    let holds = try Receipts.validateHistory(db, reference: reference, records: records)
                     try records.validateOperations(db)
+                    return holds
                 } catch is DuskError {
                     throw DuskError.incompatible
                 }
             }
+        } else {
+            holds = [:]
         }
+        proofHolds = OSAllocatedUnfairLock(initialState: holds)
         try Schema.migrator(reference: reference, initialization: request).migrate(database)
         try database.read { db in
             try Schema.validate(db, reference: reference)
-            try Records(db).validateOperations(db)
+            try Records(db, proofHolds: holds).validateOperations(db)
         }
         self.reference = reference
         self.ownership = ownership

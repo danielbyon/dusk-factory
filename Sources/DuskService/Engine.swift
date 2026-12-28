@@ -166,18 +166,24 @@ struct RequestEffects: Sendable {
     }
 
     func scan() throws -> Records {
-        // Replay only authenticated restrictions whose write could not be
-        // confirmed. Their original request IDs settle an uncertain commit.
+        // Resolve local writes in their original identities before the probe
+        // can reopen dispatch. Recovery never contacts the receiver.
         let generation = portfolio.handoff.generation
         for restriction in portfolio.handoff.pending {
-            let snapshot = try portfolio.load()
+            let snapshot = try portfolio.database.read { db in
+                try portfolio.verifyOwnership(db)
+                let records = try portfolio.readRecords(db)
+                try portfolio.validateRecovery(records, in: db)
+                return records
+            }
             let prepared = Prepared(instruction: restriction, current: snapshot, findings: Findings(),
                                     time: now(), newID: uuid(), operation: uuid())
             _ = try persist(prepared.decide())
         }
-        let current = try portfolio.load()
-        portfolio.handoff.reconciled(through: generation)
-        return current
+        for pending in portfolio.handoff.pendingObservations {
+            try portfolio.observe(pending.key.attempt, pending.input, request: pending.request, time: pending.time, now: now)
+        }
+        return try portfolio.handoff.reconciled(through: generation, in: portfolio) ?? portfolio.load()
     }
 }
 
@@ -360,7 +366,7 @@ struct Engine {
             })
         }
         let pending = facts.dispatch.attempts.filter { attempt in
-            attempt.needsInspection && !facts.requiresControl(attempt)
+            facts.dispatch.needsInspection(attempt) && !facts.requiresControl(attempt)
                 && !state.observing.contains(attempt.id) && !state.controlling.contains(attempt.id)
         }
         if !pending.isEmpty {
@@ -376,9 +382,10 @@ struct Engine {
                 })
             }
         }
-        if state.observing.count < 8, effects.portfolio.handoff.available,
-           let plan = try? facts.nextClaim(at: effects.now(), id: effects.uuid(),
-                                           capacity: effects.client.capacity, supports: effects.client.supports) {
+        if state.observing.count < 8, let blocked = effects.portfolio.handoff.blockedStarts,
+           let plan = try? facts.nextClaim(at: effects.now(), id: effects.uuid(), capacity: effects.client.capacity,
+                                           excluding: blocked, avoiding: effects.portfolio.handoff.pendingWriters,
+                                           supports: effects.client.supports) {
             let id = plan.attempt.id
             state.observing.insert(id)
             work.append(.run { send in

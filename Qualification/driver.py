@@ -23,7 +23,8 @@ from uuid import UUID, uuid4
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-from evidence import competing_proposals, late_delivery, missing_observation, writer_order
+from evidence import (competing_proposals, executions_match, late_delivery, late_reports, missing_observation,
+                      verified_result, writer_order)
 from participant import CASES, canonical, check, identity, key, read, records, trace, write
 
 CRASH = {"before-commit": 1, "after-commit": 2, "after-claim": 3, "after-acceptance": 4, "after-receipt": 5}
@@ -303,7 +304,10 @@ class Run:
         with closing(sqlite3.connect(query / "portfolio.sqlite")) as db:
             check(db.execute("PRAGMA quick_check").fetchone() == ("ok",), "preflight SQLite check")
             result = {table: [json.loads(row[0]) for row in db.execute(f"SELECT body FROM {table} ORDER BY rowid")]
-                      for table in ("outbox", "attempts", "grantUses", "grants", "workerEvents")}
+                      for table in ("outbox", "attempts", "grantUses", "grants")}
+            worker_rows = [(attempt, json.loads(body)) for attempt, body in
+                           db.execute("SELECT attempt,body FROM workerEvents ORDER BY rowid")]
+            result["workerEvents"] = [event for _, event in worker_rows]
             result["history"], result["revision"] = db.execute("SELECT history,revision FROM portfolio").fetchone()
             result["claims"] = db.execute("SELECT * FROM reservations").fetchall()
             result["receipts"] = [json.loads(row[0]) for row in db.execute("SELECT reply FROM receipts")]
@@ -313,7 +317,8 @@ class Run:
                                       " WHERE caller='service:dispatch' ORDER BY revision")]
         check(result["history"] == self.history, "wrong database history")
         write(folder / "state.json", dict(files=pristine, facts=result))
-        return result
+        # The invocation check needs the stored attempt. Keep wire events intact for the gap checks.
+        return dict(result, workerRows=worker_rows)
 
     def marker_fields(self, point, operation=None):
         page = self.marker
@@ -399,11 +404,7 @@ class Run:
                 check(len(facts["claims"]) == 3 and claim["delivery"] == "uncertain", "claim not isolated")
             check(("acceptedAt" in claim) == (point == 5), "wrong receipt boundary")
             if point == 5:
-                final = facts["dispatch"][-1]
-                check(final["revision"] == facts["revision"] and final["decision"]["key"] == key(claim["order"])
-                      and final["proof"]["report"]["result"] == "succeeded"
-                      and final["proof"]["proof"]["effect"] == "verified"
-                      and claim["terminal"] == "succeeded" and "verifiedAt" in claim and not facts["claims"],
+                check(verified_result(facts, key(claim["order"])),
                       "missing durable verified result before store completion")
         else:
             check(not facts["claims"], "premature competing claim")
@@ -783,10 +784,19 @@ class Run:
         wanted["append"] = appends
         check(counts == wanted, f"wrong independent counts {counts} versus {wanted}")
         accepted = [key(a["order"]) for a in final["attempts"] if a["delivery"] == "accepted"]
+        kinds = Counter(e["kind"] for e in final["workerEvents"])
+        check(kinds["acceptance"] == kinds["outcome"] == len(accepted) and kinds["execution"] == invokes,
+              "incomplete material event history")
         for stage in ("send", "arrival", "acceptance"):
             check(Counter(map(canonical, accepted)) == Counter(canonical(e["key"]) for e in self.events(stage)),
                   "identity drift at " + stage)
-        check(len({e["invocation"] for e in self.events("invocation")}) == invokes, "duplicate invocation hidden")
+        invocations = self.events("invocation")
+        check(len({e["invocation"] for e in invocations}) == invokes, "duplicate invocation hidden")
+        check(executions_match(final["workerRows"], invocations), "execution without a matching invocation")
+        for report in self.events("report"):
+            if report["active"]:
+                check(any(e["key"] == report["key"] and e["tick"] < report["tick"] for e in invocations),
+                      "activity before invocation")
         for event in self.events("exit"):
             failed = self.case == "writers-partial" and event["key"]["operation"] == self.details["writer"]
             check(event["status"] == (17 if failed else 0), "unexpected child exit")
@@ -803,9 +813,10 @@ class Run:
             sent, = self.events("late-reply")
             forwarded, = [e for e in self.events("forwarded")
                           if e["key"] == held["key"] and e["digest"] == held["digest"]]
-            handled, = [d for d in final["dispatch"] if d["proof"].get("retainedLateReply")]
+            handled, = late_reports(final["dispatch"], final["receipts"], held)
             confirmed, = self.events("restriction-confirmed")
-            check(late_delivery(held, sent, forwarded, handled, self.details["controlDelivery"], confirmed["tick"]),
+            check(late_delivery(held, sent, forwarded, handled, self.details["controlDelivery"], confirmed["tick"],
+                                self.events("report"), final),
                   "withheld reply not returned and committed after control delivery")
             self.details.update(lateReplyRevision=handled["revision"], reportDigest=held["digest"])
         if self.case == "observation-gap":
@@ -823,7 +834,9 @@ class Run:
                   second["order"]["predecessor"] == first["order"]["attempt"] and
                   first["order"]["operation"] == second["order"]["operation"], "unexcluded late start")
         if self.case == "sequence-gap":
-            check(sorted(e["sequence"] for e in final["workerEvents"]) == [*range(1, 14), 15], "durable gap lost")
+            events = sorted(final["workerEvents"], key=lambda e: e["sequence"])
+            check([e["sequence"] for e in events] == [*range(1, 14), 15] and events[-1]["kind"] == "stop",
+                  "durable gap or Stop lost")
         if self.case in CRASH or self.case == "baseline":
             completed = [a for a in final["attempts"] if "verifiedAt" in a]
             check(len(completed) == expected, "wrong number of recovered successes")

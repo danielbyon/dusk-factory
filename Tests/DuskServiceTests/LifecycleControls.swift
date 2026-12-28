@@ -5,6 +5,100 @@ import Testing
 import os
 
 @Suite struct LifecycleControls {
+    @Test func disabledRegistrationAfterReturnKeepsThePreviousSelection() throws {
+        let first = try Fixture()
+        let other = try Fixture()
+        _ = try first.create()
+        _ = try other.create()
+        let directory = try Fixture().root
+        let status = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
+        let setup = LoginSetup(directory: directory.path, registration: { status.withLock { $0 } }, register: { value in
+            if value == first.reference { status.withLock { $0 = .enabled } }
+        }, unregister: { status.withLock { $0 = .disabled } })
+        #expect(try setup.configure(["enable", first.root.path, first.reference.history.uuidString]) == .enabled)
+        #expect(try setup.configure(["disable"]) == .disabled)
+        #expect(throws: DuskError.loginUnavailable) {
+            try setup.configure(["enable", other.root.path, other.reference.history.uuidString])
+        }
+        #expect(!FileManager.default.fileExists(atPath: directory.path + "/login.json.pending"))
+        status.withLock { $0 = .enabled }
+        #expect(try setup.launch() == first.reference)
+    }
+
+    @Test func competingLoginChangesCannotReplaceTheWinner() throws {
+        let first = try Fixture()
+        let second = try Fixture()
+        _ = try first.create()
+        _ = try second.create()
+        let directory = try Fixture().root.path
+        let status = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
+        let competitor = LoginSetup(directory: directory, registration: { status.withLock { $0 } },
+                                     register: { _ in Issue.record("Second registration entered") },
+                                     unregister: { status.withLock { $0 = .disabled } })
+        let setup = LoginSetup(directory: directory, registration: { status.withLock { $0 } }, register: { reference in
+            #expect(reference == first.reference)
+            let another = ["enable", second.root.path, second.reference.history.uuidString]
+            #expect(throws: DuskError.loginUnavailable) { try competitor.configure(another) }
+            status.withLock { $0 = .enabled }
+            #expect(throws: DuskError.loginUnavailable) { try competitor.launch() }
+            #expect(throws: DuskError.loginUnavailable) { try competitor.configure(["disable"]) }
+        }, unregister: { Issue.record("Unexpected removal") })
+        let enable = ["enable", first.root.path, first.reference.history.uuidString]
+        #expect(try setup.configure(enable) == .enabled)
+        #expect(try competitor.launch() == first.reference)
+        #expect(throws: DuskError.held) {
+            try competitor.configure(["enable", second.root.path, second.reference.history.uuidString])
+        }
+        #expect(try setup.launch() == first.reference)
+    }
+
+    @Test func failedRegistrationPreservesThePreviousSelection() throws {
+        let first = try Fixture()
+        let second = try Fixture()
+        _ = try first.create()
+        _ = try second.create()
+        let directory = try Fixture().root
+        let file = directory.appendingPathComponent("login.json")
+        let status = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
+        let setup = LoginSetup(directory: directory.path, registration: { status.withLock { $0 } }, register: { value in
+            guard value == first.reference else { throw DuskError.loginUnavailable }
+            status.withLock { $0 = .approvalRequired }
+        }, unregister: { status.withLock { $0 = .disabled } })
+        let rejected = ["enable", second.root.path, second.reference.history.uuidString]
+        #expect(throws: DuskError.loginUnavailable) { try setup.configure(rejected) }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(try setup.configure(["enable", first.root.path, first.reference.history.uuidString]) == .approvalRequired)
+        #expect(try setup.launch() == nil)
+        let original = try Data(contentsOf: file)
+        #expect(try setup.configure(["disable"]) == .disabled)
+        #expect(throws: DuskError.loginUnavailable) { try setup.configure(rejected) }
+        #expect(try Data(contentsOf: file) == original)
+        status.withLock { $0 = .enabled }
+        #expect(try setup.launch() == first.reference)
+    }
+
+    @Test(arguments: [false, true])
+    func unresolvedRegistrationWithholdsLaunch(_ rollbackFails: Bool) throws {
+        let fixture = try Fixture()
+        _ = try fixture.create()
+        let directory = try Fixture().root.path
+        let status = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
+        let setup = LoginSetup(directory: directory, registration: { status.withLock { $0 } }, register: { _ in
+            if rollbackFails {
+                // The staged file no longer has a unique private name.
+                try FileManager.default.linkItem(atPath: directory + "/login.json.pending", toPath: directory + "/other")
+            } else {
+                status.withLock { $0 = .enabled }
+            }
+            throw DuskError.loginUnavailable
+        }, unregister: { Issue.record("A failed enable cannot remove a registration") })
+        let command = ["enable", fixture.root.path, fixture.reference.history.uuidString]
+        #expect(throws: rollbackFails ? DuskError.unsafePath : .loginUnavailable) { try setup.configure(command) }
+        status.withLock { $0 = .enabled }
+        #expect(setup.status() == .unavailable)
+        #expect((try? setup.launch()) == nil)
+    }
+
     @Test @MainActor func manualRestartKeepsThePausedRequestAndWaitsForExit() async throws {
         let fixture = try Fixture()
         let portfolio = try fixture.create()
@@ -75,7 +169,7 @@ import os
         let starts = OSAllocatedUnfairLock(initialState: 0)
         let directory = fixture.root.path
         let login = LoginSetup(
-            status: { registration.withLock { $0 } }, load: { fixture.reference },
+            directory: try Fixture().root.path, registration: { registration.withLock { $0 } },
             register: { reference in
                 #expect(reference == fixture.reference)
                 registration.withLock { $0 = .approvalRequired }
@@ -103,12 +197,15 @@ import os
     }
 
     @Test @MainActor func disablingAfterConfirmedExitPreventsRelaunch() async throws {
-        let status = OSAllocatedUnfairLock(initialState: LoginSetup.Status.enabled)
+        let status = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
         let starts = OSAllocatedUnfairLock(initialState: 0)
-        let reference = PortfolioReference(directory: "/disposable", history: UUID())
-        let login = LoginSetup(status: { status.withLock { $0 } }, load: { reference },
-                               register: { _ in Issue.record("Unexpected registration") },
+        let fixture = try Fixture()
+        _ = try fixture.create()
+        let reference = fixture.reference
+        let login = LoginSetup(directory: try Fixture().root.path, registration: { status.withLock { $0 } },
+                               register: { _ in status.withLock { $0 = .enabled } },
                                unregister: { Issue.record("Unexpected removal") })
+        #expect(try login.configure(["enable", reference.directory, reference.history.uuidString]) == .enabled)
         let launch = ServiceSupervisor.Launch(reference: reference, pauseRequest: nil)
         let exit = try await ServiceSupervisor().supervise(launch, login: login) { _ in
             starts.withLock { $0 += 1 }

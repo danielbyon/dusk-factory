@@ -19,7 +19,12 @@ struct ExecutionClient: Sendable {
 
     func prepare(_ action: ReceiverRequest.Action, for attempt: Attempt) throws -> (Connection, Data) {
         let connection = try connect(attempt.order)
-        let request = try ReceiverRequest(action, for: attempt.order, through: attempt.acknowledged)
+        // Choose inspection before sending. A transport failure cannot tell
+        // us whether the receiver already acted on the original request.
+        let features = connection.capabilities.features
+        let inspectOnly = (action == .stop && !features.contains(.stop))
+            || (action == .exclude && !features.contains(.excludeLaunch))
+        let request = try ReceiverRequest(inspectOnly ? .inspect : action, for: attempt.order, through: attempt.acknowledged)
         try request.validate(connection.capabilities, order: attempt.order)
         let data = try Wire.encode(request)
         guard data.count <= Wire.inputLimit else { throw DuskError.invalidInput }
@@ -95,14 +100,34 @@ struct DispatchEffects: Sendable {
             guard check.targetMatches, check.effect == .absent,
                   check.writers == .clear || check.writers == .isolated else { throw DuskError.held }
             if claim.possiblyDuplicated {
-                guard let prior = current.dispatch.retryBasis(claim.operation, before: claim.id)
-                else { throw DuskError.held }
-                let priorProof = try client.observe(prior.order)
-                try priorProof.validate(for: prior.order)
-                if priorProof.effect != .ambiguous || priorProof.writers != .clear && priorProof.writers != .isolated {
-                    try portfolio.observe(prior.id, AttemptObservation(proof: priorProof, prior: prior),
-                                          request: uuid(), time: now())
-                    throw DuskError.held
+                let bases = current.dispatch.retryBases(claim.operation, before: claim.id)
+                guard !bases.isEmpty else { throw DuskError.held }
+                for basis in bases {
+                    let request = uuid()
+                    try portfolio.handoff.beginCheck(basis.order, request: request)
+                    defer { portfolio.handoff.endCheck(request) }
+                    // An inspection may have changed the evidence since the claim.
+                    // Register first so a check that overlaps this read is visible.
+                    let sampled: Records
+                    do {
+                        sampled = try portfolio.load()
+                    } catch {
+                        portfolio.handoff.failed()
+                        throw error
+                    }
+                    guard sampled.allowsHandoff(claim, at: now()),
+                          let prior = sampled.dispatch.retryBases(claim.operation, before: claim.id)
+                            .first(where: { $0.order == basis.order }) else { throw DuskError.held }
+                    var input = sampled.dispatch.observation(for: prior)
+                    input.controlPending = sampled.requiresControl(prior)
+                    let proof = try client.observe(prior.order)
+                    try proof.validate(for: prior.order)
+                    portfolio.handoff.checked(proof, for: prior, request: request)
+                    guard proof.effect == .ambiguous && proof.clearsWriters else {
+                        input.proof = proof
+                        try portfolio.observe(prior.id, input, request: request, time: now(), now: now, observer: observer)
+                        throw DuskError.held
+                    }
                 }
             }
             let sent = try portfolio.initiate(claim, request: uuid(), now: now) {
@@ -118,6 +143,9 @@ struct DispatchEffects: Sendable {
     func reconcile(_ id: UUID, controlOnly: Bool = false) throws -> Records {
         let current = try portfolio.load()
         guard let attempt = current.dispatch.attempts.first(where: { $0.id == id }) else { throw DuskError.stale }
+        // During an outage only calls already in flight can add observations
+        // to the gate. The next successful scan resumes bounded polling.
+        guard portfolio.handoff.blockedStarts != nil else { return current }
         let action: ReceiverRequest.Action
         if current.requiresControl(attempt) {
             action = .stop
@@ -128,17 +156,25 @@ struct DispatchEffects: Sendable {
         } else {
             action = .inspect
         }
-        var input = AttemptObservation(prior: attempt)
+        var input = current.dispatch.observation(for: attempt)
+        input.controlPending = action == .stop
         do {
             let (channel, request) = try client.prepare(action, for: attempt)
             let data = try channel.exchange(request)
             guard data.count <= Wire.inputLimit else { throw DuskError.invalidInput }
             let report = try Wire.decode(ReceiverReport.self, from: data)
-            try report.validate(for: attempt.order)
+            do {
+                try report.validate(for: attempt.order)
+            } catch {
+                if report.hasStop, (try? report.validateEvents(for: attempt.order)) != nil {
+                    input.report = report
+                }
+                throw error
+            }
             input.report = report
             input.reportedThrough = attempt.acknowledged
         } catch is CancellationError {
-            return try portfolio.observe(id, AttemptObservation(contact: .cancelled), request: uuid(), time: now())
+            return try portfolio.observe(id, AttemptObservation(contact: .cancelled), request: uuid(), time: now(), now: now)
         } catch {
             switch error as? DuskError {
             case .unavailable: input.contact = .unavailable
@@ -146,10 +182,36 @@ struct DispatchEffects: Sendable {
             default: input.contact = .incompatible
             }
         }
-        // A lost receiver does not erase an independently observable result.
-        if let proof = try? client.observe(attempt.order), (try? proof.validate(for: attempt.order)) != nil {
-            input.proof = proof
+        let stop = input.report?.hasStop == true
+        return try portfolio.handoff.protectingStop(stop ? attempt.operation : nil) {
+            let observedAt = now()
+            let request = uuid()
+            try portfolio.handoff.beginCheck(attempt.order, request: request)
+            defer { portfolio.handoff.endCheck(request) }
+            input.receiverPrior = attempt
+            // The receiver may have waited for a control. Sample committed
+            // writer evidence here, before the observer can itself be overtaken.
+            do {
+                let latest = try portfolio.load()
+                guard let prior = latest.dispatch.attempts.first(where: { $0.id == id }),
+                      prior.order == attempt.order else { throw DuskError.identity }
+                input.prior = prior
+                input.priorHoldRevision = latest.dispatch.proofHolds[id]?.revision ?? 0
+                input.controlPending = latest.requiresControl(prior)
+            } catch {
+                input.prior = nil
+                input.priorHoldRevision = nil
+            }
+            return try portfolio.handoff.protectingFailedSample(input.missingSample) {
+                // A lost receiver does not erase an independently observable result.
+                if let proof = try? client.observe(attempt.order), (try? proof.validate(for: attempt.order)) != nil {
+                    portfolio.handoff.checked(proof, for: input.prior ?? attempt, request: request)
+                    input.proof = proof
+                    input.proofTime = now()
+                    if input.report != nil { input.proofRequest = uuid() }
+                }
+                return try portfolio.observe(id, input, request: request, time: observedAt, now: now, observer: observer)
+            }
         }
-        return try portfolio.observe(id, input, request: uuid(), time: now(), observer: observer)
     }
 }

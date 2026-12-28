@@ -90,10 +90,7 @@ private extension Proposal {
             reference = order.operation.uuidString
             message = "Operation held. Inspect delivery and writer clearance separately."
         case .authorizeRetry(let permit):
-            guard permit.acknowledgeDuplicate, permit.validUntil > input.time,
-                  let previous = facts.dispatch.latest(permit.operation), previous.id == permit.attempt,
-                  facts.dispatch.retryBasis(permit.operation) != nil,
-                  facts.dispatch.retries[permit.attempt] == nil,
+            guard facts.dispatch.permitsRetry(permit, at: input.time),
                   facts.dispatchAllowed(permit.operation, at: input.time)
             else { throw DuskError.held }
             retry = permit

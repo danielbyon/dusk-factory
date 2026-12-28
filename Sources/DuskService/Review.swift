@@ -170,6 +170,14 @@ struct Check: Codable, Equatable, Sendable {
             "\(item) at \(head) merged as \(merge)"
         }
 
+        /// Older records carry the merge only in the canonical delivery evidence.
+        func verifiedMerge(in evidence: String) throws -> String {
+            let merge = evidence.split(separator: " ").last.map(String.init) ?? ""
+            guard let head, merge.isObjectID, evidence == Self.evidence(item: item, head: head, merge: merge)
+            else { throw DuskError.incompatible }
+            return merge
+        }
+
         func conflicts(with other: Self) -> Bool {
             guard item == other.item else { return false }
             if id != other.id { return true }
@@ -203,15 +211,8 @@ struct ReviewObservation: Codable, Equatable, Sendable {
                     && $0.delivery?.item == delivery.item && $0.delivery?.id == delivery.id
                     && $0.delivery?.head == head
             }
-            func verifiedMerge(_ proof: Check) throws -> String {
-                let merge = proof.evidence.split(separator: " ").last.map(String.init) ?? ""
-                guard merge.isObjectID,
-                      proof.evidence == Check.Delivery.evidence(item: delivery.item, head: head, merge: merge)
-                else { throw DuskError.incompatible }
-                return merge
-            }
-            let observed = try check.verified ? verifiedMerge(check) : nil
-            let pin = try accepted.map(verifiedMerge)
+            let observed = try check.verified ? delivery.verifiedMerge(in: check.evidence) : nil
+            let pin = try accepted.map { try delivery.verifiedMerge(in: $0.evidence) }
             if let pin, [observed, delivery.merge].compactMap({ $0 }).contains(where: { $0 != pin }) {
                 // The accepted merge constrains a fresh check. It cannot turn
                 // contradictory or pending evidence into a verified delivery.

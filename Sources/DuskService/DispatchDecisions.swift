@@ -9,12 +9,16 @@ struct DispatchPlan: Equatable, Sendable {
 }
 
 extension Records {
-    func nextClaim(at time: Int64, id: UUID, capacity: Int, supports: (Intent) -> Bool) throws -> DispatchPlan? {
+    func nextClaim(
+        at time: Int64, id: UUID, capacity: Int, excluding blocked: Set<UUID> = [],
+        avoiding writers: Set<String> = [], supports: (Intent) -> Bool
+    ) throws -> DispatchPlan? {
         guard !paused, capacity > 0, capacity <= 32,
               let slot = dispatch.freeSlot(capacity: capacity) else { return nil }
+        let blocked = dispatch.includingSuccessors(of: blocked)
         var candidates: [(intent: Intent, choice: Selection)] = []
-        for intent in intents where supports(intent) && dispatch.canStart(intent.operation, at: time)
-            && dispatchAllowed(intent.operation, at: time) {
+        for intent in intents where !blocked.contains(intent.operation) && supports(intent)
+            && dispatch.canStart(intent.operation, at: time) && dispatchAllowed(intent.operation, at: time) {
             let choice = try selection(task(intent.scope.task).selection)
             candidates.append((intent, choice))
         }
@@ -27,6 +31,7 @@ extension Records {
             if l != r { return l < r }
             return lhs.intent.operation.uuidString < rhs.intent.operation.uuidString
         }
+        let disputed = dispatch.disputedWriterKeys.union(writers)
         for (intent, choice) in candidates {
             let prior = dispatch.latest(intent.operation)
             let retry = prior.flatMap { dispatch.retries[$0.id] }
@@ -42,7 +47,8 @@ extension Records {
                 authorityRevision: authorityRevision, routing: task.effectiveSettings.routing,
                 predecessor: prior?.id, retryRevision: retry?.revision)
             try order.validate()
-            guard order.writerKeys.allSatisfy({ dispatch.reservations[$0] == nil }) else { continue }
+            guard order.writerKeys.allSatisfy({ dispatch.reservations[$0] == nil && !disputed.contains($0) })
+            else { continue }
             return DispatchPlan(source: revision, attempt: Attempt(order: order, claimedAt: time, slot: slot))
         }
         return nil
@@ -65,18 +71,24 @@ extension Records {
               let choice = try? selection(task.selection), choice.revision == order.selectionRevision,
               dispatch.latest(claim.operation) == claim, !dispatch.success(claim.operation),
               dispatchAllowed(claim.operation, at: time),
+              dispatch.disputedWriterKeys.isDisjoint(with: order.writerKeys),
               claim.resources.allSatisfy({ dispatch.reservations[$0] == claim.id }) else { return false }
+        let prior = dispatch.attempts.prefix { $0.id != claim.id }.last { $0.operation == claim.operation }
+        guard prior?.id == order.predecessor else { return false }
         if let revision = order.retryRevision {
             guard let before = order.predecessor, let retry = dispatch.retries[before],
                   retry.revision == revision, retry.consumedBy == claim.id,
-                  dispatch.retryBasis(claim.operation, before: claim.id) != nil
+                  !dispatch.retryBases(claim.operation, before: claim.id).isEmpty
             else { return false }
+        } else if !dispatch.provenUnsent(claim.operation, before: claim.id) {
+            return false
         }
         return true
     }
 
     func requiresControl(_ attempt: Attempt) -> Bool {
-        guard !attempt.controlDelivered, !attempt.launchClosed || attempt.observer?.writers == .present else { return false }
+        let writers = dispatch.proofHolds[attempt.id]?.proof.writers ?? attempt.observer?.writers
+        guard !attempt.controlDelivered, !attempt.launchClosed || writers == .present else { return false }
         return dispatch.stopped.contains(attempt.operation) || attempt.stopObserved
             || isRestricted(.assignment(attempt.order.scope), project: attempt.order.project)
     }
@@ -105,24 +117,77 @@ struct DispatchEvidence: Codable, Equatable, Sendable {
     var proofAfterClosure: Bool?
 }
 
-struct AttemptObservation: Sendable {
+struct AttemptObservation: Equatable, Sendable {
     var report: ReceiverReport?
     var proof: EffectObservation?
     var contact: Attempt.Contact = .connected
     var reportedThrough: Int?
-    // Capture the snapshot before asking the receiver and independent observer.
+    // Keep the receiver's request separate from the state seen just before
+    // checking the target. A control can finish between those two calls.
+    var receiverPrior: Attempt?
     var prior: Attempt?
+    var proofRequest: UUID?
+    var proofTime: Int64?
+    // A ledger sample records zero when no hold exists. A bare receiver
+    // report carries no sample and cannot discharge even the first hold.
+    var priorHoldRevision: Int?
+    var controlPending = false
+
+    var missingSample: Bool { receiverPrior != nil && prior == nil }
 
     var proofAfterClosure: Bool {
-        prior?.launchClosed == true || (report?.launchClosed == true && report?.interruption != .reconstructed)
+        guard !missingSample else { return false }
+        return prior?.launchClosed == true
+            || (contact != .incompatible && report?.launchClosed == true && report?.interruption != .reconstructed)
     }
 
-    /// A valid inspection can return after Stop. Keep the reply in the audit
-    /// without rolling back confirmed control delivery or an ended turn.
-    func isLateReply(to current: Attempt) -> Bool {
-        guard let prior, let report, !prior.controlDelivered, current.controlDelivered,
-              !report.stopped, report.disposition == .accepted, current.delivery == .accepted,
-              report.highWater <= current.highWater, report.active, !report.launchClosed else { return false }
-        return true
+    func staleProof(for current: Attempt, in facts: Records, contested: Bool) -> Bool {
+        let hold = facts.dispatch.proofHolds[current.id]
+        if proof?.clearsWriters == true && (contact == .incompatible || missingSample || contested) {
+            // A disputed effect can block a dependent send even when the
+            // receiver failed. This exception must never release a writer.
+            guard let proof, proof.disputesEffect(of: current),
+                  (prior ?? receiverPrior)?.cleared == true, current.cleared,
+                  hold?.writerKeys.isEmpty ?? true,
+                  proof.effect != .verified, proof.effect != .duplicate, proof.effect != .partial else { return true }
+        }
+        if missingSample { return false }
+        if let proof, proof.targetMatches, current.releasedSlot || proofAfterClosure,
+           proof.clearsWriters || hold?.proof != proof {
+            // The first hold can also leave the attempt unchanged.
+            if let priorHoldRevision {
+                if priorHoldRevision != (hold?.revision ?? 0) { return true }
+            } else if hold != nil && (current.cleared || proof.clearsWriters) {
+                return true
+            }
+            if let prior {
+                if prior.launchClosed != current.launchClosed || prior.observer != current.observer
+                    || prior.observedAfterClosure != current.observedAfterClosure { return true }
+                // A control invalidates old clearance. It cannot disprove
+                // a matching observation that a writer may still be present.
+                if proof.clearsWriters && (prior.controlDelivered != current.controlDelivered
+                    || prior.stopObserved != current.stopObserved || (!controlPending && facts.requiresControl(current))) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func latePage(for current: Attempt) -> Bool {
+        // A later control can overtake a valid reply. It cannot repair a
+        // page that already regressed when the inspection began.
+        guard let prior = receiverPrior ?? prior, let report, prior.acceptsPage(report),
+              report.highWater <= current.highWater else { return false }
+        // An inspection-only control can overtake the ordinary page, even
+        // without a Stop event or a change in the independent proof.
+        if prior.highWater <= report.highWater && report.highWater < current.highWater { return true }
+        if current.launchClosed && !prior.launchClosed { return true }
+        if current.terminal != nil && prior.terminal == nil && report.result == nil { return true }
+        if current.stream == .ended && prior.stream != .ended && report.stream != .ended { return true }
+        if current.delivery != prior.delivery && report.disposition == .unknown { return true }
+        guard !prior.controlDelivered && current.controlDelivered && !report.stopped else { return false }
+        return report.hasStop || (report.disposition == .accepted && current.delivery == .accepted
+            && report.active && !report.launchClosed)
     }
 }

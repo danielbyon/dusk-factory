@@ -127,7 +127,7 @@ import os
         let job = Job(id: UUID(), caller: OwnerID.current, request: request) { reply in
             replies.withLock { $0.append(reply) }
         }
-        let store = TestStore(initialState: Engine.State(committed: admitted, pending: [job.id])) {
+        let store = TestStore(initialState: Engine.State(committed: admitted, pending: [job.id]), useMainSerialExecutor: false) {
             Engine()
         } withDependencies: {
             fixture.install(in: &$0)

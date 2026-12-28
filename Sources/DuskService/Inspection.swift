@@ -135,7 +135,7 @@ struct OperationInspection: Codable, Sendable {
         uses = facts.uses.filter { $0.operation == operation }
         stopped = facts.dispatch.stopped.contains(operation)
         attempts = facts.dispatch.attempts.filter { $0.operation == operation }
-        retryPermissions = attempts.compactMap { facts.dispatch.retries[$0.id]?.permission }
+        retryPermissions = facts.dispatch.retryPermissions.filter { $0.operation == operation }
         pendingControls = attempts.filter(facts.requiresControl).map(\.id)
         clarificationRequired = attempts.contains(where: \.needsClarification)
         possibleDuplication = attempts.contains(where: \.possiblyDuplicated)

@@ -241,10 +241,79 @@ class Receiver:
         self.db.execute("""CREATE TABLE accepted(
             attempt TEXT PRIMARY KEY, binding BLOB NOT NULL, disposition TEXT NOT NULL,
             terminal TEXT, stopped INTEGER DEFAULT 0, maximum INTEGER DEFAULT 0, ack INTEGER DEFAULT 0)""")
+        # Only material transitions need rows. Synthetic load ranges have
+        # deterministic progress IDs and share the same sequence counter.
+        self.db.execute("""CREATE TABLE events(
+            attempt TEXT, sequence INTEGER, id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, reference TEXT NOT NULL,
+            PRIMARY KEY(attempt,sequence))""")
         self.db.commit()
 
     def record(self, attempt):
         return self.db.execute("SELECT * FROM accepted WHERE attempt=?", (attempt,)).fetchone()
+
+    def decide(self, binding, disposition):
+        attempt = binding["attempt"]
+        self.db.execute("INSERT INTO accepted(attempt,binding,disposition) VALUES (?,?,?)",
+                        (attempt, canonical(binding), disposition))
+        if disposition == "accepted":
+            self.event(attempt, "acceptance")
+
+    def observe_invocations(self, binding):
+        """Fold the child's invocation records into the open stream under the receiver lock."""
+        attempt = binding["attempt"]
+        seen = {row[0] for row in self.db.execute(
+            "SELECT reference FROM events WHERE attempt=? AND kind='execution'", (attempt,))}
+        samples = (read(path) for path in (self.root / "trace").glob("[0-9]*-invocation-*.json"))
+        for item in sorted(samples, key=lambda e: e["tick"]):
+            if item["key"] != binding:
+                continue
+            invocation = identity(item["invocation"])
+            # The omission case supplies its own event identity before numbering.
+            if invocation not in seen and self.case != "observation-gap":
+                self.event(attempt, "execution", invocation)
+            seen.add(invocation)
+        return seen
+
+    def event(self, attempt, kind, reference="controlled", uid=None):
+        """Allocate a material event inside the transition's lock and transaction."""
+        row = self.record(attempt)
+        sequence = row[5] + 1
+        check(row[3] is None and sequence <= 4096, "event outside the open stream")
+        self.db.execute("INSERT INTO events VALUES (?,?,?,?,?)",
+                        (attempt, sequence, uid or str(uuid4()).upper(), kind, reference))
+        self.db.execute("UPDATE accepted SET maximum=? WHERE attempt=?", (sequence, attempt))
+
+    def finish(self, attempt, result):
+        # An early turn result can precede both Stop and the writer's exit.
+        # Only the first outcome determines why that turn ended.
+        row = self.record(attempt)
+        if row[3] is not None:
+            return
+        reason = result
+        if result == "interrupted":
+            reason = "owner" if row[4] else "unexplained" if self.case == "writers-unexplained" else "worker"
+        self.event(attempt, "outcome", reason)
+        if self.case == "sequence-gap":
+            self.db.execute("UPDATE accepted SET maximum=14 WHERE attempt=?", (attempt,))
+            self.event(attempt, "stop")
+        self.db.execute("UPDATE accepted SET terminal=? WHERE attempt=?", (result, attempt))
+
+    def page(self, attempt, ack, maximum):
+        end = min(ack + 64, maximum)
+        rows = self.db.execute("""SELECT sequence,id,kind,reference FROM events
+                               WHERE attempt=? AND sequence>? AND sequence<=?""", (attempt, ack, end))
+        saved = {seq: dict(sequence=seq, id=uid, kind=kind, reference=ref) for seq, uid, kind, ref in rows}
+        events = []
+        for sequence in range(ack + 1, end + 1):
+            if self.case == "sequence-gap" and sequence == 14:
+                continue
+            if sequence in saved:
+                events.append(saved[sequence])
+            else:
+                check(self.case.endswith("-loaded") or self.case == "sequence-gap", "missing material event")
+                uid = UUID(bytes=hashlib.sha256((attempt + "/" + str(sequence)).encode()).digest()[:16])
+                events.append(dict(id=str(uid).upper(), sequence=sequence, kind="progress", reference="controlled"))
+        return events
 
     def process(self, request):
         root, case = self.root, self.case
@@ -266,7 +335,8 @@ class Receiver:
             scoped(root, self.fixture, order)
         with self.lock, self.db:
             saved = self.record(attempt)
-            check(ack <= (saved[5] if saved else 0), "invalid acknowledgment")
+            check(ack <= (saved[5] if saved else 0) and (case != "sequence-gap" or ack <= 13),
+                  "invalid acknowledgment")
             if saved:
                 if saved[1] != canonical(binding):
                     trace(root, "rejected-change", key=binding)
@@ -276,8 +346,7 @@ class Receiver:
                     check(int(time.time()) < order["validUntil"], "expired start")
                     write(root / ("order-" + attempt), order)
                 disposition = "accepted" if action == "start" else "excluded"
-                self.db.execute("INSERT INTO accepted(attempt,binding,disposition) VALUES (?,?,?)",
-                                (attempt, canonical(binding), disposition))
+                self.decide(binding, disposition)
                 self.db.commit()
                 if action == "start":
                     trace(root, "acceptance", key=binding)
@@ -286,11 +355,6 @@ class Receiver:
                     worker = threading.Thread(target=self.perform, args=(order,))
                     self.work.append(worker)
                     worker.start()
-            if action == "stop":
-                self.db.execute("UPDATE accepted SET stopped=1 WHERE attempt=?", (attempt,))
-                if not (root / ("stop-" + attempt)).exists():
-                    trace(root, "control", key=binding)
-                    write(root / ("stop-" + attempt), binding)
             row = self.record(attempt)
             if row is None:
                 return dict(key=binding, major=1, disposition="unknown", active=False, stopped=False, launchClosed=False,
@@ -298,12 +362,34 @@ class Receiver:
             _, _, disposition, result, stopped, maximum, prior_ack = row
             if action == "start":
                 return {"disposition": disposition}
-            is_first = not (root / "reveal").exists()
-            if case == "after-acceptance" and is_first:
-                return None
             exclusion = disposition == "excluded"
             order = None if exclusion else read(root / ("order-" + attempt))
             primary = not exclusion and order["target"]["number"] == 7
+            secondary = False
+            running = not exclusion and result is None and bool(self.observe_invocations(binding))
+            if running and primary and case.startswith("writers-") and any(
+                read(p)["key"] == binding for p in (root / "trace").glob("[0-9]*-writer-held-*.json")
+            ):
+                if case == "writers-reconstructed":
+                    # Secondary history cannot settle the owning turn.
+                    if action == "inspect" and not stopped and ack and not (root / "secondary").exists():
+                        write(root / "secondary", binding)
+                        trace(root, "secondary", key=binding)
+                        secondary = True
+                else:
+                    result = "succeeded" if case in ("writers-normal", "writers-partial") else "interrupted"
+                    self.finish(attempt, result)
+            if action == "stop" and not stopped:
+                # Delivery after a sealed outcome changes control state only.
+                if result is None and (not exclusion or saved is None):
+                    self.event(attempt, "stop")
+                self.db.execute("UPDATE accepted SET stopped=1 WHERE attempt=?", (attempt,))
+                stopped = True
+                if not (root / ("stop-" + attempt)).exists():
+                    trace(root, "control", key=binding)
+                    write(root / ("stop-" + attempt), binding)
+            if case == "after-acceptance" and not (root / "reveal").exists():
+                return None
             if not exclusion and case in ("after-receipt", "lost-visible", "lost-ambiguous") and result is None:
                 # The first result for these cases must describe a finished append.
                 return None
@@ -316,42 +402,14 @@ class Receiver:
                     write(loss, binding)
                     trace(root, "withheld", key=binding, observedRows=len(rows))
                     return None
-            gap = case == "sequence-gap" and not exclusion and result is not None
-            secondary = False
-            if primary and case.startswith("writers-") and any(
-                read(p)["key"] == binding for p in (root / "trace").glob("[0-9]*-writer-held-*.json")
-            ):
-                if case == "writers-reconstructed":
-                    # Return secondary history only after the owning turn was
-                    # acknowledged. It cannot change that turn's real result.
-                    if result is None and ack and not (root / "secondary").exists():
-                        write(root / "secondary", binding)
-                        trace(root, "secondary", key=binding)
-                        secondary = True
-                else:
-                    result = "succeeded" if case in ("writers-normal", "writers-partial") else "interrupted"
             loss = read(root / "omission") if result and (root / "omission").exists() else None
-            if gap:
-                maximum = 15
-            elif loss:
-                maximum = 1 + len(loss["retained"])
-            elif not exclusion:
-                traffic = not primary and case.endswith("-loaded")
-                if not result and traffic:
-                    maximum = min(4096, maximum + 32)
-                else:
-                    maximum = max(1, maximum)
+            maximum = self.record(attempt)[5]
             end = exclusion or result is not None
-            events = []
-            for sequence in range(ack + 1, min(ack + 64, maximum) + 1):
-                if gap and sequence == 14:
-                    continue
-                if loss and sequence > 1:
-                    events.append(dict(sequence=sequence, **loss["retained"][sequence - 2]))
-                    continue
-                kind = "stop" if gap and sequence == 15 else "acceptance" if sequence == 1 else "progress"
-                uid = UUID(bytes=hashlib.sha256((attempt + "/" + str(sequence)).encode()).digest()[:16])
-                events.append(dict(id=str(uid).upper(), sequence=sequence, kind=kind, reference="controlled"))
+            active = running and not end
+            if active and not primary and case.endswith("-loaded") and not stopped and maximum < 4094:
+                # Reserve space for Stop and the outcome even under sustained load.
+                maximum = min(4094, maximum + 32)
+            events = self.page(attempt, ack, maximum)
             self.db.execute("UPDATE accepted SET maximum=?, ack=? WHERE attempt=?",
                             (maximum, max(prior_ack, ack), attempt))
             if secondary:
@@ -359,16 +417,40 @@ class Receiver:
                             interruption="reconstructed", launchClosed=True, stopped=False, highWater=maximum,
                             stream="ended", observationGap=False, events=[])
             trace(root, "report", key=binding, ack=ack, maximum=maximum, count=len(events), stopped=bool(stopped),
-                  active=not end)
-            response = dict(major=1, key=binding, disposition=disposition, active=not end,
+                  active=active)
+            response = dict(major=1, key=binding, disposition=disposition, active=active,
                             launchClosed=end, stopped=bool(stopped), highWater=maximum,
                             stream="ended" if end else "open", observationGap=bool(loss), events=events)
             if result:
                 response["result"] = result
                 if result == "interrupted":
-                    reason = {"writers-unexplained": "unexplained"}
-                    response["interruption"] = "owner" if stopped else reason.get(case, "worker")
+                    response["interruption"], = self.db.execute(
+                        "SELECT reference FROM events WHERE attempt=? AND kind='outcome'", (attempt,)).fetchone()
             return response
+
+    def complete(self, order):
+        """Record worker exit under the same lock as Stop and inspection."""
+        root, case, attempt = self.root, self.case, order["attempt"]
+        with self.lock, self.db:
+            stopped = bool(self.record(attempt)[4])
+            # A fast child may finish before the first inspection.
+            invoked = self.observe_invocations(key(order))
+            check(invoked, "completion without a matching invocation")
+            if case == "observation-gap":
+                material = read(root / "material")
+                check(material["key"] == key(order), "wrong event producer")
+                retained = material["samples"]
+                missing = retained.pop()
+                check("sequence" not in missing and len(retained) == 1, "already numbered")
+                write(root / "omission", dict(key=key(order), retained=retained, missing=missing,
+                                              before=self.record(attempt)[5]))
+                sample = retained[0]
+                check(sample["reference"] in invoked, "execution from another invocation")
+                self.event(attempt, sample["kind"], sample["reference"], sample["id"])
+            interrupted = case in ("writers-interrupted", "writers-unexplained")
+            result = "interrupted" if stopped or (
+                interrupted and order["target"]["number"] == 7) else "succeeded"
+            self.finish(attempt, result)
 
     def perform(self, order):
         root, case, attempt = self.root, self.case, order["attempt"]
@@ -396,20 +478,7 @@ class Receiver:
                         trace(root, "exit", key=key(order), child=process.pid, invocation=invocation, status=status)
                         expected = 17 if case == "writers-partial" and order["target"]["number"] == 7 else 0
                         check(status == expected, "unexpected append child exit")
-            with self.lock, self.db:
-                stopped = bool(self.record(attempt)[4])
-                if case == "observation-gap":
-                    material = read(root / "material")
-                    check(material["key"] == key(order), "wrong event producer")
-                    retained = material["samples"]
-                    missing = retained.pop()
-                    check("sequence" not in missing and len(retained) == 1, "already numbered")
-                    write(root / "omission", dict(key=key(order), retained=retained, missing=missing,
-                                                  before=self.record(attempt)[5]))
-                interrupted = case in ("writers-interrupted", "writers-unexplained")
-                result = "interrupted" if stopped or (
-                    interrupted and order["target"]["number"] == 7) else "succeeded"
-                self.db.execute("UPDATE accepted SET terminal=? WHERE attempt=?", (result, attempt))
+            self.complete(order)
         except Exception as exc:
             self.failures.append(repr(exc))
             trace(root, "error", detail=repr(exc))
@@ -433,7 +502,8 @@ def handle(connection, receiver, root, fixture, case):
                 result = receiver.process(value) if receiver else observation(root, fixture, case, value)
                 if receiver and case in ("after-idle", "after-loaded") and value["action"] == "inspect" and result:
                     attempt = value["key"]["attempt"]
-                    if (result.get("disposition") == "accepted" and not result["launchClosed"] and not result["stopped"]
+                    if (result.get("disposition") == "accepted" and result["active"]
+                            and not result["launchClosed"] and not result["stopped"]
                             and read(root / ("order-" + identity(attempt)))["target"]["number"] == 7
                             and not (root / "reveal").exists()):
                         digest = hashlib.sha256(canonical(result)).hexdigest()

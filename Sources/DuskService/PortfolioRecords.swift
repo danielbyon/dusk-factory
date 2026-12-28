@@ -26,7 +26,7 @@ struct Records: Equatable, Sendable {
         Preconditions(history: history, settings: settingsRevision, authority: authorityRevision)
     }
 
-    init(_ db: Database) throws {
+    init(_ db: Database, proofHolds: DispatchLedger.ProofHolds) throws {
         guard let row = try Row.fetchOne(db, sql: "SELECT * FROM portfolio WHERE singleton = 1"),
               let id = UUID(uuidString: try row.decode(String.self, forColumn: "history"))
         else { throw DuskError.incompatible }
@@ -58,7 +58,7 @@ struct Records: Equatable, Sendable {
         tasks = accepted
         obligations = try rows("SELECT body FROM obligations ORDER BY task, kind")
         grants = try rows("SELECT body FROM grants ORDER BY rowid")
-        dispatch = try DispatchLedger(db)
+        dispatch = try DispatchLedger(db, proofHolds: proofHolds)
         let initial: [GrantUse] = try rows("SELECT body FROM grantUses ORDER BY rowid")
         uses = initial + dispatch.renewals
         intents = try rows("SELECT body FROM outbox ORDER BY rowid")
@@ -355,11 +355,37 @@ enum Commit: Sendable {
     case stale
 }
 
+extension Records {
+    /// Only time spent able to claim counts. A busy slot or checkout is a
+    /// capacity wait. Neither should move an eligible operation back in line.
+    func updatingEligibility(
+        in db: Database, at time: Int64, proofHolds: DispatchLedger.ProofHolds? = nil
+    ) throws -> Records {
+        let holds = proofHolds ?? dispatch.proofHolds
+        let after = try Records(db, proofHolds: holds)
+        var changed = false
+        for intent in after.intents {
+            let id = intent.operation
+            let eligible = after.dispatch.canStart(id, at: time) && after.dispatchAllowed(id, at: time)
+            let waiting = dispatch.eligibleSince[id]
+            let continuous = eligible && waiting != nil && dispatch.canStart(id, at: time) && dispatchAllowed(id, at: time)
+            let since = continuous ? waiting : (eligible ? time : nil)
+            if since != after.dispatch.eligibleSince[id] {
+                try db.execute(sql: "UPDATE operations SET eligibleSince=? WHERE operation=?",
+                               arguments: [since, id.uuidString])
+                guard db.changesCount == 1 else { throw DuskError.incompatible }
+                changed = true
+            }
+        }
+        return changed ? try Records(db, proofHolds: holds) : after
+    }
+}
+
 extension Portfolio {
     func load() throws -> Records {
         try database.read { db in
             try verifyOwnership(db)
-            return try Records(db)
+            return try readRecords(db)
         }
     }
 
@@ -378,7 +404,7 @@ extension Portfolio {
         _ proposed: Proposal, now: @Sendable () -> Int64,
         observer: DispatchObserver = DispatchObserver(), beforeCommit: () throws -> Void = {}
     ) throws -> Commit {
-        try handoff.serialized(owner: proposed.input.instruction) {
+        try handoff.serialized(proposal: proposed) {
             let result = try write(proposed, now: now, observer: observer, beforeCommit: beforeCommit)
             if case .recorded(let receipt, _) = result, let intent = proposed.intent,
                receipt.kind == .committed, receipt.reference == intent.operation.uuidString {
@@ -397,7 +423,7 @@ extension Portfolio {
             if let reply = try Receipts.find(
                 db, caller: instruction.caller, id: instruction.request, normalized: instruction.normalized
             ) {
-                return .recorded(reply, try Records(db))
+                return .recorded(reply, try readRecords(db))
             }
             // Restrictions have no external observation or expansion precondition. Evaluate
             // them on the writer's snapshot, after replay, so unrelated receipts cannot
@@ -408,7 +434,7 @@ extension Portfolio {
             switch instruction.change {
             case .pause, .revoke, .stop:
                 proposal = try Prepared(
-                    instruction: instruction, current: Records(db), findings: Findings(), time: now(),
+                    instruction: instruction, current: readRecords(db), findings: Findings(), time: now(),
                     newID: proposed.input.newID, operation: proposed.input.operation).decide()
             default: break
             }
@@ -420,7 +446,7 @@ extension Portfolio {
                                  facts.authorityRevision, facts.paused])
             let advanced = revision != facts.revision
             if advanced {
-                facts = try Records(db)
+                facts = try readRecords(db)
                 guard facts.history == reference.history, facts.owner == OwnerID.current else {
                     throw DuskError.wrongHistory
                 }
@@ -491,7 +517,11 @@ extension Portfolio {
             proposal.disputes = proposed.disputes
             let next = facts.revision + 1
             let reply = proposal.receipt(next)
-            if let retry = proposal.retry, retry.validUntil <= now() { return .stale }
+            let cutoff = facts.intents.isEmpty && proposal.intent == nil ? proposal.input.time : now()
+            if let retry = proposal.retry {
+                guard facts.dispatch.permitsRetry(retry, at: cutoff),
+                      facts.dispatchAllowed(retry.operation, at: cutoff) else { return .stale }
+            }
             let updatedAuthority = proposal.permission != nil || proposal.use != nil || proposal.paused != nil
                 || proposal.stop != nil || proposal.retry != nil
             try db.execute(sql: """
@@ -503,20 +533,7 @@ extension Portfolio {
                 ])
             try Receipts.insert(db, caller: instruction.caller, normalized: instruction.normalized, reply: reply)
             try Self.persist(proposal, revision: next, in: db)
-            if !facts.intents.isEmpty {
-                let after = try Records(db)
-                for intent in facts.intents {
-                    let id = intent.operation
-                    let eligible = after.dispatchAllowed(id, at: proposal.input.time)
-                    let since = facts.dispatch.eligibleSince[id]
-                    let renewed = proposal.use?.operation == id
-                    if eligible != (since != nil) || renewed {
-                        try db.execute(sql: "UPDATE operations SET eligibleSince=? WHERE operation=?",
-                                       arguments: [eligible ? proposal.input.time : nil, id.uuidString])
-                    }
-                }
-            }
-            let result = try Records(db)
+            let result = try facts.updatingEligibility(in: db, at: cutoff)
             try beforeCommit()
             if let intent = proposal.intent { try observer.reached(.writingIntent, intent.operation, nil) }
             return .recorded(reply, result)
@@ -594,8 +611,16 @@ extension Portfolio {
                            arguments: [revision, stop.operation.uuidString])
         }
         if let retry = change.retry {
-            try db.execute(sql: "INSERT INTO retries(predecessor, revision, body) VALUES (?, ?, ?)",
-                           arguments: [retry.attempt.uuidString, revision, try Wire.encode(retry)])
+            if let old = change.input.current.dispatch.retries[retry.attempt] {
+                try db.execute(sql: """
+                    UPDATE retries SET revision=?, body=?
+                    WHERE predecessor=? AND revision=? AND consumedBy IS NULL
+                    """, arguments: [revision, try Wire.encode(retry), retry.attempt.uuidString, old.revision])
+                guard db.changesCount == 1 else { throw DuskError.stale }
+            } else {
+                try db.execute(sql: "INSERT INTO retries(predecessor, revision, body) VALUES (?, ?, ?)",
+                               arguments: [retry.attempt.uuidString, revision, try Wire.encode(retry)])
+            }
         }
         if let assessment = change.assessment {
             try db.execute(sql: "INSERT INTO assessments VALUES (?, ?, ?)",

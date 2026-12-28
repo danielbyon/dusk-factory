@@ -72,11 +72,12 @@ struct ReceiverCapabilities: Codable, Equatable, Sendable {
     let features: [Feature]
     let responsibilities: [AssignmentScope.Responsibility]
     // An annotation carries no instructions and cannot add a capability.
+    // JSON Schema counts Unicode scalars. The transport caps the full message in bytes.
     var annotation: String?
 
     func supports(_ order: WorkOrder, requiring features: [Feature]) -> Bool {
         major == 1 && host == order.host && features.allSatisfy(self.features.contains)
-            && (annotation?.utf8.count ?? 0) <= 128
+            && (annotation?.unicodeScalars.count ?? 0) <= 128
             && (!features.contains(.acceptOnce) || responsibilities.contains(order.scope.responsibility))
     }
 }
@@ -142,14 +143,22 @@ struct ReceiverReport: Codable, Equatable, Sendable {
     let events: [MaterialEvent]
     var interruption: Interruption?
 
-    func validate(for order: WorkOrder) throws {
+    var hasStop: Bool { events.contains { $0.kind == .stop } }
+
+    // A bad status cannot cancel a Stop bound to this attempt.
+    func validateEvents(for order: WorkOrder) throws {
         guard major == 1, try key == order.identity, highWater >= 0, highWater < Int.max,
               events.count <= 64, events.allSatisfy({
                   $0.sequence > 0 && $0.sequence <= highWater && $0.reference.isMeaningful
-                      && $0.reference.utf8.count <= 256
+                      && $0.reference.unicodeScalars.count <= 256
               }),
-              interruption == nil || result == .interrupted, interruption != .owner || stopped,
-              interruption != .reconstructed || (!stopped && events.isEmpty),
+              interruption != .reconstructed || (!stopped && events.isEmpty)
+        else { throw DuskError.identity }
+    }
+
+    func validate(for order: WorkOrder) throws {
+        try validateEvents(for: order)
+        guard interruption == nil || result == .interrupted, interruption != .owner || stopped,
               !(active && result != nil), !active || disposition == .accepted,
               result == nil || disposition == .accepted,
               !launchClosed || disposition == .excluded || result != nil,
@@ -170,8 +179,21 @@ struct EffectObservation: Codable, Equatable, Sendable {
     let targetMatches: Bool
     var major: Int = 1
 
+    var clearsWriters: Bool { targetMatches && (writers == .clear || writers == .isolated) }
+
+    /// A new claim depends on absence after exclusion, or on an explicit
+    /// retry permission for an accepted attempt with an ambiguous effect.
+    func disputesEffect(of attempt: Attempt) -> Bool {
+        guard targetMatches, attempt.releasedSlot else { return false }
+        switch attempt.delivery {
+        case .excluded: return effect != .absent
+        case .accepted: return attempt.terminal == .succeeded && effect != .ambiguous
+        default: return false
+        }
+    }
+
     func validate(for order: WorkOrder) throws {
-        guard major == 1, try key == order.identity, reference.isMeaningful, reference.utf8.count <= 256,
+        guard major == 1, try key == order.identity, reference.isMeaningful, reference.unicodeScalars.count <= 256,
               targetMatches || effect == .unknown else { throw DuskError.identity }
     }
 }
@@ -221,17 +243,21 @@ struct Attempt: Codable, Equatable, Sendable {
     var hasGap: Bool { acknowledged < highWater }
     var releasedSlot: Bool { launchClosed && (delivery == .excluded || terminal != nil) }
     var cleared: Bool {
-        releasedSlot && observedAfterClosure && (observer?.writers == .clear || observer?.writers == .isolated)
+        releasedSlot && observedAfterClosure && observer?.clearsWriters == true
     }
     private var hasPartialEffect: Bool { partialEffect != nil || observer?.effect == .partial }
     var provenUnsent: Bool {
         cleared && delivery == .excluded && initiatedAt == nil && independentEffect == nil
             && !hasPartialEffect && observer?.effect == .absent
     }
-    var mayRetry: Bool {
+    // A page may fill a gap while an independent check disputes the effect.
+    // The order of those two updates must not decide whether the dispute survives.
+    var hasAmbiguousEffect: Bool {
         cleared && delivery == .accepted && independentEffect == nil && observer?.effect == .ambiguous
-            && !hasPartialEffect && observer?.targetMatches == true && !stopObserved && !hasGap
-            && terminal == .succeeded && stream == .ended
+            && !hasPartialEffect && observer?.targetMatches == true && terminal == .succeeded
+    }
+    var mayRetry: Bool {
+        hasAmbiguousEffect && !stopObserved && !hasGap && stream == .ended
     }
     var verified: Bool { verifiedAt != nil }
     var needsClarification: Bool { terminal == .interrupted && interruption == .unexplained }
@@ -245,7 +271,15 @@ struct Attempt: Codable, Equatable, Sendable {
         return delivery == .accepted && !verified && terminal == .succeeded
     }
 
-    mutating func receive(_ report: ReceiverReport, at time: Int64) throws {
+    /// An overtaken reply must still be consistent with the attempt that requested it.
+    func acceptsPage(_ report: ReceiverReport) -> Bool {
+        report.highWater >= highWater && (stream != .ended || (report.stream == .ended && report.highWater == highWater))
+            && (!launchClosed || report.launchClosed) && (terminal == nil || report.result == terminal)
+            && (delivery != .accepted || report.disposition == .accepted)
+            && (delivery != .excluded || report.disposition == .excluded)
+    }
+
+    mutating func receive(_ report: ReceiverReport, at time: Int64, late: Bool = false) throws {
         try report.validate(for: order)
         if report.interruption == .reconstructed {
             // Secondary history cannot settle an owning connection's turn.
@@ -254,11 +288,15 @@ struct Attempt: Codable, Equatable, Sendable {
             return
         }
         if interruption == .reconstructed { interruption = nil }
-        guard report.highWater >= highWater, stream != .ended || (report.stream == .ended && report.highWater == highWater),
-              !launchClosed || report.launchClosed, terminal == nil || report.result == terminal,
+        // Older pages can fill gaps and supply a first result. Neither page
+        // can extend a stream the other has already ended.
+        let earlier = late && report.highWater <= highWater
+        guard earlier || acceptsPage(report),
+              report.stream != .ended || report.highWater >= highWater,
+              terminal == nil || report.result == nil || report.result == terminal,
               interruption == nil || report.interruption == nil || report.interruption == interruption,
-              delivery != .accepted || report.disposition == .accepted,
-              delivery != .excluded || report.disposition == .excluded
+              delivery != .accepted || report.disposition != .excluded,
+              delivery != .excluded || report.disposition != .accepted
         else { throw DuskError.conflict }
         contact = .connected
         switch report.disposition {
@@ -269,19 +307,21 @@ struct Attempt: Codable, Equatable, Sendable {
             if independentEffect != nil { verifiedAt = verifiedAt ?? time }
         case .excluded: delivery = .excluded
         }
-        active = report.active
+        // A late page can be the only evidence of activity before a turn ended.
         if report.active { activityAt = activityAt ?? time }
+        if !earlier { active = report.active }
         if let result = report.result {
+            active = false
             terminal = result
             terminalAt = terminalAt ?? time
             if result == .interrupted { interruption = report.interruption ?? interruption ?? .unexplained }
         }
-        launchClosed = report.launchClosed
+        launchClosed = launchClosed || report.launchClosed
         controlDelivered = controlDelivered || report.stopped
-        highWater = report.highWater
-        stream = report.stream
+        highWater = max(highWater, report.highWater)
+        if !earlier || report.stream == .ended { stream = report.stream }
         observationGap = observationGap || report.observationGap
-        stopObserved = stopObserved || report.events.contains { $0.kind == .stop }
+        stopObserved = stopObserved || report.hasStop
     }
 
     mutating func observe(_ proof: EffectObservation, afterClosure: Bool, at time: Int64) throws {
@@ -300,7 +340,9 @@ struct Attempt: Codable, Equatable, Sendable {
         // The writer can see a newer terminal report than the observer did.
         // Its commit order cannot turn a pre-closure sample into clearance.
         guard !releasedSlot || afterClosure else { return }
-        if cleared && proof.writers != .clear && proof.writers != .isolated { return }
+        // Keep the proof that released the writer. DispatchLedger tracks
+        // later doubts about this target without taking back the reservation.
+        if cleared && !proof.clearsWriters { return }
         if independentEffect != nil && proof.effect == .unknown && proof.writers == .unknown { return }
         observer = proof
         observedAfterClosure = releasedSlot && afterClosure

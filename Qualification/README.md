@@ -8,15 +8,20 @@ Run from the isolated worktree on the selected Mac with the pinned packages alre
 
 ```sh
 python3 -I -B Qualification/checks.py
+python3 -I -B Qualification/test_receiver.py
 xcrun swift build --build-tests --force-resolved-versions --disable-experimental-prebuilts \
   --scratch-path .build/ad/work --configuration debug
-python3 -I -B Qualification/build.py --scratch .build/ad/work --output .build/ad/host-reviewed
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" python3 -I -B Qualification/build.py --scratch .build/ad/work --output .build/ad/host-reviewed
 HOST=.build/ad/host-reviewed/controlled-service
 PRODUCTS=.build/ad/work/out/Products/Debug
 python3 -I -B Qualification/driver.py --host "$HOST" --products "$PRODUCTS" --review
 ```
 
-The passive check parses Python without importing the participants. Two processes check lock behavior on a new empty file in `.build/lock-checks`. They leave the file empty. The linker replaces only the executable entry point. The review command verifies the linked objects, binaries and source files and prints a candidate digest and case list. Preserve the reviewed binaries. A different digest needs a new review. For a retained build, use its existing host and products directly.
+The passive check parses Python without importing the participants. Two processes check lock behavior on a new empty file in `.build/lock-checks`. They leave the file empty.
+
+The separate receiver tests seed private SQLite fixtures under `.build`. They replay saved requests and invocation records, then check inspection, Stop and completion. They never arm a case, open a listener or launch a worker. Set `TMPDIR` to a fresh directory under `.build` to keep one run's fixtures together.
+
+The linker replaces only the executable entry point. The review command verifies the linked objects, binaries and source files and prints a candidate digest and case list. Preserve the reviewed binaries. A different digest needs a new review. For a retained build, use its existing host and products directly.
 
 ## 2. Release one case
 
@@ -35,7 +40,9 @@ The driver refuses automation and concurrent use. It claims one case directory e
 4. **Crashes.** Each of `before-commit`, `after-commit`, `after-claim`, `after-acceptance` and `after-receipt` spends one separate service crash. The driver verifies its exact child stopped on SIGSTOP and checks the single-use marker before SIGKILL. The acceptance case uses the independent worker record. The last case requires a durable verified effect before the store receives completion. Preserve the database and journal copies before restarting the same history. Compare the successful recoveries to the uninterrupted control.
 5. **Writers.** A and B need X. C uses Y. In `writers-normal`, `writers-interrupted`, `writers-partial` and `writers-unexplained`, A's turn ends while its writer holds X. C must progress in the freed slot. The partial case expects a truncated record and exit 17. The unexplained interruption requires clarification. `writers-stop` checks an explicit Owner Stop. In `writers-reconstructed`, A stays active while secondary history claims interruption. A must keep its slot, continue writing and finish once. C uses a second slot. Check the writer's close, the independent lock observation and the saved release before B's claim and send. After cancellation and restart, hold the proposals before either can claim B. Match the refresh request and its committed revision to one proposal. Require a periodic recovery scan on that same revision, then release both and check that exactly one wins.
 6. **Controls.** Run `before-idle`, `middle-idle`, `after-idle`, `before-loaded`, `middle-loaded` and `after-loaded` separately. The middle pair revokes the narrower permission after validation and before handoff. The last pair holds an inspection reply through confirmed control delivery. Match the receiver and relay digests to the service's saved late reply. A timeout leaves the case inconclusive. Compare writer exit, command latency, status response time, unacknowledged events and read-only SQLite contention samples. These samples cannot measure every writer wait.
-7. **Gaps.** `sequence-gap` sends events 1 through 13 and a Stop at 15. The acknowledged prefix must stay at 13. In `observation-gap`, the append child produces two observations. The receiver loses one before numbering. Match the missing ID to the independent append observation and check that the numbered events still form a complete prefix.
+7. **Gaps.** `sequence-gap` sends events 1 through 13 and a Stop at 15. The acknowledged prefix must stay at 13. In `observation-gap`, the append child produces two observations. The receiver loses one before numbering. Match the missing ID to the independent append observation. Require acceptance, the retained execution sample and the outcome at sequences 1, 2 and 3.
+
+The receiver numbers acceptance, execution, controls on an open stream and the first authoritative outcome under one lock. Progress traffic begins only after execution and leaves space for Stop and the outcome. Each page carries at most 64 events. Repeated inspections preserve their IDs. A Stop after the stream ends records delivery separately and leaves the outcome and interruption reason intact. Check submissions, launches, invocations, exits and appends against the independent records even when every sequence is present.
 
 ## 3. Check custody
 
