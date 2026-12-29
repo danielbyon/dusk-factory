@@ -576,7 +576,7 @@ extension DispatchTransactions {
     /// Keep the original assignment and each renewal on one operation. Change
     /// a single stored fact only after the Owner decisions have committed.
     private func renewedAssignment(_ history: String, changing field: String = "") throws -> AdmissionFixture {
-        var f = try AdmissionFixture()
+        var f = try AdmissionFixture.scripted()
         try f.admit()
         let original = try f.submit(f.assignment())
         let intent = try #require(f.records.intents.first)
@@ -803,7 +803,7 @@ extension DispatchTransactions {
     }
 
     /// Two different issues can be closed by the same pull. Each link has its own read order.
-    private func deliveries(_ issues: [Int], startingAt start: UInt64) -> RepositoryClient {
+    private func deliveries(_ issues: [Int]) -> RepositoryClient {
         let stub = AdmissionFixture.stub()
         return RepositoryClient(register: stub.register, observe: { project, candidate, projects, progress in
             var observation = try stub.observe(project, candidate, projects, &progress)
@@ -812,17 +812,21 @@ extension DispatchTransactions {
             let head = AdmissionFixture.head
             let merge = AdmissionFixture.tree
             let delivery = Check.Delivery(item: item, id: "PR8", head: head, merge: merge)
+            // Sample by issue number even when the returned checks list the other link first.
+            for number in issues.sorted() {
+                var detail = ObservationProgress.Dependency(issueID: "I\(number)", closed: true,
+                    delivery: delivery, merge: merge, observedHead: head)
+                detail.pullReadOrder = RepositoryClient.nextRead()
+                detail.linkReadOrder = RepositoryClient.nextRead()
+                read.dependencies["example/review#\(number)"] = detail
+            }
             observation.prerequisites = issues.map { number in
-                let order = start + UInt64(number * 3)
                 let key = "example/review#\(number)"
                 let issue = "I\(number)"
-                read.dependencies[key] = .init(issueID: issue, closed: true, readOrder: order,
-                                               pullReadOrder: order + 1, linkReadOrder: order + 2,
-                                               delivery: delivery, merge: merge, observedHead: head)
                 return Check(requirement: key, result: "Linked merged delivery", verified: true,
                              evidence: Check.Delivery.evidence(item: item, head: head, merge: merge),
                              next: "Recheck on refresh.", outcome: .mergedDelivery,
-                             issueID: issue, delivery: delivery, proofReadOrder: order)
+                             issueID: issue, delivery: delivery, proofReadOrder: read.dependencies[key]?.readOrder)
             }
             progress = read
             return observation
@@ -834,10 +838,10 @@ extension DispatchTransactions {
             let file: Fixture
             let saved: Records
             do {
-                var f = try AdmissionFixture()
-                f.repository = deliveries([22], startingAt: 100)
+                var f = try AdmissionFixture.scripted()
+                f.repository = deliveries([22])
                 try f.admit()
-                f.repository = deliveries([23, 22], startingAt: 200)
+                f.repository = deliveries([23, 22])
                 let reply = try f.submit(f.assignment())
                 try #require(reply.kind == .committed)
                 let revision = try #require(reply.revision)
@@ -866,7 +870,7 @@ extension DispatchTransactions {
                 let after = try f.portfolio.database.read { try Data.fetchAll($0, sql: "SELECT body FROM evidence ORDER BY revision") }
                 #expect(before == after)
             }
-            let reopened = try AdmissionFixture(file)
+            let reopened = try AdmissionFixture.scripted(file)
             #expect(try reopened.records == saved)
             #expect(try reopened.plan().attempt.order.scope.task == reopened.task.id)
         }
@@ -876,8 +880,8 @@ extension DispatchTransactions {
         for fault in ["extra", "duplicateMember", "duplicateConfirmation", "pin", "confirmation", "canonical", "identity"] {
             let file: Fixture
             do {
-                var f = try AdmissionFixture()
-                f.repository = deliveries([22], startingAt: 100)
+                var f = try AdmissionFixture.scripted()
+                f.repository = deliveries([22])
                 try f.admit()
                 let revision = try #require(f.submit(f.assignment()).revision)
                 if fault == "duplicateMember" {
@@ -970,7 +974,7 @@ extension DispatchTransactions {
     @Test func replacementsNeedFreshProofAndAssessmentsApplyInOrder() throws {
         let file: Fixture
         do {
-            let f = try AdmissionFixture()
+            let f = try AdmissionFixture.scripted()
             try f.admit()
             let a = ScratchScope(run: UUID(), resource: UUID(), maximumBytes: 128)
             let b = ScratchScope(run: a.run, resource: UUID(), maximumBytes: 128)
@@ -988,7 +992,7 @@ extension DispatchTransactions {
 
         let amended: Fixture
         do {
-            var f = try AdmissionFixture()
+            var f = try AdmissionFixture.scripted()
             try f.admit()
             try #require(f.submit(f.assignment()).kind == .committed)
             f.time = 500
@@ -1002,7 +1006,7 @@ extension DispatchTransactions {
             try f.refresh()
             amended = f.fixture
         }
-        let reopened = try AdmissionFixture(amended)
+        let reopened = try AdmissionFixture.scripted(amended)
         #expect(try reopened.records.dispatch.renewals.count == 1)
         #expect(try !reopened.gate().verified)
     }
@@ -1016,7 +1020,7 @@ extension DispatchTransactions {
             for fault in cases {
                 let file: Fixture
                 do {
-                    var f = try AdmissionFixture()
+                    var f = try AdmissionFixture.scripted()
                     try f.admit()
                     try #require(f.submit(f.assignment()).kind == .committed)
                     let first = try f.claim()
@@ -1072,7 +1076,7 @@ extension DispatchTransactions {
                     file = f.fixture
                 }
                 if ["clean", "backwards", "exact"].contains(fault) {
-                    var f = try AdmissionFixture(file)
+                    var f = try AdmissionFixture.scripted(file)
                     f.time = replaced ? 130 : 100
                     #expect(try f.plan().attempt.order.validUntil == (term == "short" ? 120 : 500))
                 } else {
@@ -1093,7 +1097,7 @@ extension DispatchTransactions {
             let file: Fixture
             let valid = fault == "clean" || fault == "noConfirmation"
             do {
-                var f = try AdmissionFixture()
+                var f = try AdmissionFixture.scripted()
                 try f.admit()
                 try #require(f.submit(f.assignment()).kind == .committed)
                 f.time = 500
@@ -1187,7 +1191,7 @@ extension DispatchTransactions {
                 file = f.fixture
             }
             if valid {
-                var reopened = try AdmissionFixture(file)
+                var reopened = try AdmissionFixture.scripted(file)
                 reopened.time = 511
                 #expect(try reopened.plan().attempt.order.validUntil == 750)
             } else {
@@ -1199,7 +1203,7 @@ extension DispatchTransactions {
     @Test func assessmentUsesTheLastLinkedIssueRead() throws {
         let file: Fixture
         do {
-            var f = try AdmissionFixture()
+            var f = try AdmissionFixture.scripted()
             try f.admit()
             try #require(f.submit(f.assignment()).kind == .committed)
             let task = try f.task
@@ -1209,8 +1213,8 @@ extension DispatchTransactions {
                 let value = try earlier.observe(project, item, projects, &progress)
                 var read = ObservationProgress(repository: value.target.repository)
                 read.record(try #require(value.issue))
-                read.dependencyIssues = [IssueRead(repository: value.target.repository, issue: issue, order: 101)]
-                read.issueReadOrder = 100
+                read.dependencyIssues = [IssueRead(repository: value.target.repository, issue: issue,
+                                                   order: RepositoryClient.nextRead())]
                 progress = read
                 return value
             })
@@ -1229,7 +1233,7 @@ extension DispatchTransactions {
             try #require(f.submit(.authorizeAssignment(f.explicitPermission(until: 750))).kind == .committed)
             file = f.fixture
         }
-        var reopened = try AdmissionFixture(file)
+        var reopened = try AdmissionFixture.scripted(file)
         reopened.time = 511
         #expect(try reopened.plan().attempt.order.validUntil == 750)
     }
@@ -1239,7 +1243,7 @@ extension DispatchTransactions {
             let file: Fixture
             let saved: Records
             do {
-                var f = try AdmissionFixture()
+                var f = try AdmissionFixture.scripted()
                 try f.admit()
                 try #require(f.submit(f.assignment()).kind == .committed)
                 for title in ["Revision", "Review"] {
@@ -1259,7 +1263,7 @@ extension DispatchTransactions {
                 saved = try f.records
                 file = f.fixture
             }
-            let f = try AdmissionFixture(file)
+            let f = try AdmissionFixture.scripted(file)
             #expect(try f.records == saved)
             #expect(try f.task.baseline?.materialHold == material)
             #expect(try f.task.baseline?.pendingChanges == true)
@@ -1272,8 +1276,8 @@ extension DispatchTransactions {
 
 extension DispatchTransactions {
     private func addedBlocker(through path: String) throws -> AdmissionFixture {
-        var f = try AdmissionFixture()
-        f.repository = deliveries([], startingAt: 100)
+        var f = try AdmissionFixture.scripted()
+        f.repository = deliveries([])
         try f.admit()
         let scratch = ScratchScope(run: UUID(), resource: UUID(), maximumBytes: 128)
         if path == "replacement" {
@@ -1298,7 +1302,7 @@ extension DispatchTransactions {
             observed.prerequisites = [check]
             return observed
         })
-        f.repository = deliveries([22], startingAt: 200)
+        f.repository = deliveries([22])
         switch path {
         case "assessment":
             let edited = AdmissionFixture.stub(title: "Edited")
@@ -1308,11 +1312,11 @@ extension DispatchTransactions {
                 return changed
             })
             try f.refresh()
-            f.repository = deliveries([], startingAt: 200)
+            f.repository = deliveries([])
             try f.refresh()
             let relay = try f.relay(.noImpact)
             try f.fixture.reference.retainTurn(relay.record)
-            f.repository = deliveries([22], startingAt: 300)
+            f.repository = deliveries([22])
             try #require(f.submit(.recordAssessment(relay)).kind == .committed)
         case "admit":
             let again = try Admission(expected: f.expected, selection: selection.id, revision: selection.revision,
@@ -1328,14 +1332,14 @@ extension DispatchTransactions {
         case "before", "replacement":
             try f.refresh()
         case "other":
-            f.repository = deliveries([23], startingAt: 200)
+            f.repository = deliveries([23])
             try f.select(Candidate(item: "example/review#9", requirements: []))
-            f.repository = deliveries([22], startingAt: 300)
+            f.repository = deliveries([22])
             try f.refresh()
         case "stale":
             f.repository = pending
             let old = try f.prepare(.refresh(Refresh(selection: selection.id)))
-            f.repository = deliveries([], startingAt: 200)
+            f.repository = deliveries([])
             try f.refresh()
             guard case .recorded(let reply, _) = try f.environment.persist(old.decide()) else { throw DuskError.stale }
             try #require(reply.kind == .refused)
@@ -1350,18 +1354,18 @@ extension DispatchTransactions {
             let proof = Requirement(issue: "example/review#22", outcome: .mergedDelivery,
                                     delivery: "example/review#8", head: AdmissionFixture.head)
             let refresh = Refresh(selection: choice.id, revision: choice.revision, requirements: [proof])
-            f.repository = deliveries([22], startingAt: 300)
+            f.repository = deliveries([22])
             try #require(f.submit(.refresh(refresh)).kind == .committed)
             if path == "restore" {
                 f.repository = pending
                 try f.refresh()
                 try #require(!f.selection.ready)
-                f.repository = deliveries([22, 23], startingAt: 400)
+                f.repository = deliveries([22, 23])
                 try f.refresh()
             }
         }
         try #require(f.selection.observation.prerequisites.first?.issueID == "I22")
-        f.repository = deliveries(path == "restore" ? [23, 22] : [22], startingAt: 500)
+        f.repository = deliveries(path == "restore" ? [23, 22] : [22])
         f.time = 500
         if path == "replacement" {
             let prior = try #require(f.records.intents.first)
@@ -1419,7 +1423,7 @@ extension DispatchTransactions {
                 file = f.fixture
             }
             if fault == "clean" || fault == "noConfirmation" {
-                var reopened = try AdmissionFixture(file)
+                var reopened = try AdmissionFixture.scripted(file)
                 reopened.time = 511
                 #expect(try reopened.plan().attempt.order.validUntil == 750)
             } else {
@@ -1447,7 +1451,7 @@ extension DispatchTransactions {
                 if drop {
                     #expect(throws: DuskError.incompatible, "\(path)") { try Portfolio(file.reference) }
                 } else {
-                    var reopened = try AdmissionFixture(file)
+                    var reopened = try AdmissionFixture.scripted(file)
                     reopened.time = 511
                     #expect(try reopened.plan().attempt.order.validUntil == 750, "\(path)")
                 }
@@ -1468,7 +1472,7 @@ extension DispatchTransactions {
                     f = try addedBlocker(through: "replacement")
                     revision = try f.records.revision
                 } else {
-                    f = try AdmissionFixture()
+                    f = try AdmissionFixture.scripted()
                     try f.admit()
                     try #require(f.submit(f.assignment()).kind == .committed)
                     let initial = try f.records.revision
@@ -1529,7 +1533,7 @@ extension DispatchTransactions {
                 file = f.fixture
             }
             if ["repeated", "omit", "omitSamples"].contains(edit) {
-                var reopened = try AdmissionFixture(file)
+                var reopened = try AdmissionFixture.scripted(file)
                 reopened.time = 511
                 #expect(try reopened.plan().attempt.order.validUntil == 750)
             } else {
@@ -1538,7 +1542,7 @@ extension DispatchTransactions {
         }
     }
 
-    private func changeRefresh(
+    func changeRefresh(
         _ f: AdmissionFixture, at revision: Int, _ transform: (inout Refresh) throws -> Void
     ) throws {
         try f.portfolio.database.write { db in
@@ -1635,7 +1639,7 @@ extension DispatchTransactions {
                 file = f.fixture
             }
             if ["alias", "omit", "omitDelivery"].contains(edit) {
-                var reopened = try AdmissionFixture(file)
+                var reopened = try AdmissionFixture.scripted(file)
                 reopened.time = 511
                 #expect(try reopened.plan().attempt.order.validUntil == 750)
             } else {
@@ -1648,8 +1652,8 @@ extension DispatchTransactions {
         for changeAccepted in [false, true] {
             let file: Fixture
             do {
-                var f = try AdmissionFixture()
-                f.repository = deliveries([22], startingAt: 100)
+                var f = try AdmissionFixture.scripted()
+                f.repository = deliveries([22])
                 try f.admit()
                 let base = try f.selection
                 func proof(_ number: Int) -> Requirement {
@@ -1657,7 +1661,7 @@ extension DispatchTransactions {
                                 delivery: "example/review#8", head: AdmissionFixture.head)
                 }
                 for number in [22, 23] {
-                    let source = deliveries(Array(22...number), startingAt: 200)
+                    let source = deliveries(Array(22...number))
                     f.repository = RepositoryClient(register: source.register, observe: { project, item, all, progress in
                         var read = try source.observe(project, item, all, &progress)
                         for pending in (number + 1)...24 {
@@ -1679,7 +1683,7 @@ extension DispatchTransactions {
                         }
                     }
                 }
-                f.repository = deliveries([22, 23, 24], startingAt: 400)
+                f.repository = deliveries([22, 23, 24])
                 let last = try Refresh(selection: base.id, revision: f.selection.revision, requirements: [proof(24)])
                 try #require(f.submit(.refresh(last)).kind == .committed)
                 try #require(f.submit(f.assignment()).kind == .committed)
@@ -1688,7 +1692,7 @@ extension DispatchTransactions {
             if changeAccepted {
                 #expect(throws: DuskError.incompatible) { try Portfolio(file.reference) }
             } else {
-                let reopened = try AdmissionFixture(file)
+                let reopened = try AdmissionFixture.scripted(file)
                 #expect(try reopened.plan().attempt.order.validUntil == 500)
             }
         }
@@ -1696,7 +1700,7 @@ extension DispatchTransactions {
 }
 
 extension DispatchTransactions {
-    private func nomination(_ issue: Int, link: Bool = false) -> Requirement {
+    func nomination(_ issue: Int, link: Bool = false) -> Requirement {
         Requirement(issue: link ? "https://github.com/example/review/issues/\(issue)" : "example/review#\(issue)",
                     outcome: .mergedDelivery,
                     delivery: link ? "https://github.com/example/review/pull/8" : "example/review#8",
@@ -1720,7 +1724,7 @@ extension DispatchTransactions {
                     file = f.fixture
                 }
                 if revision == 2 {
-                    var reopened = try AdmissionFixture(file)
+                    var reopened = try AdmissionFixture.scripted(file)
                     reopened.time = 511
                     #expect(try reopened.plan().attempt.order.validUntil == 750)
                 } else {
@@ -1730,8 +1734,8 @@ extension DispatchTransactions {
         }
     }
 
-    private func observedLinks(_ verified: [Int], pending: [Int]) -> RepositoryClient {
-        let source = deliveries(verified, startingAt: 200)
+    func observedLinks(_ verified: [Int], pending: [Int]) -> RepositoryClient {
+        let source = deliveries(verified)
         return RepositoryClient(register: source.register, observe: { project, candidate, projects, progress in
             var read = try source.observe(project, candidate, projects, &progress)
             for number in pending {
@@ -1746,8 +1750,8 @@ extension DispatchTransactions {
         for (shift, grouped) in [(-1, false), (0, false), (1, false), (0, true), (1, true)] {
             let file: Fixture
             do {
-                var f = try AdmissionFixture()
-                f.repository = deliveries([], startingAt: 100)
+                var f = try AdmissionFixture.scripted()
+                f.repository = deliveries([])
                 try f.admit()
                 try #require(f.submit(f.assignment()).kind == .committed)
                 let id = try f.selection.id
@@ -1755,7 +1759,7 @@ extension DispatchTransactions {
                     throw DuskError.observation
                 })
                 try #require(f.submit(.refresh(Refresh(selection: id))).kind == .refused)
-                f.repository = deliveries([], startingAt: 200)
+                f.repository = deliveries([])
                 try f.refresh()
                 let claim = try f.claim()
                 try #require(claim.order.selectionRevision == 3)
@@ -1772,18 +1776,18 @@ extension DispatchTransactions {
                 let revision = try f.selection.revision
                 try #require(revision == 4)
                 let refresh = Refresh(selection: id, revision: revision, requirements: [nomination(22)])
-                f.repository = deliveries([22], startingAt: 300)
+                f.repository = deliveries([22])
                 try #require(f.submit(.refresh(refresh)).kind == .committed)
                 let receipt = try f.records.revision
                 f.repository = observedLinks([], pending: [22])
                 try f.refresh()
-                f.repository = deliveries([22], startingAt: 400)
+                f.repository = deliveries([22])
                 try f.refresh()
                 if shift != 0 { try changeRefresh(f, at: receipt) { $0.revision = revision + shift } }
                 file = f.fixture
             }
             if shift == 0 {
-                let reopened = try AdmissionFixture(file)
+                let reopened = try AdmissionFixture.scripted(file)
                 #expect(try reopened.plan().attempt.order.selectionRevision == 7)
             } else {
                 #expect(throws: DuskError.incompatible, "\(shift), grouped \(grouped)") { try Portfolio(file.reference) }
@@ -1812,8 +1816,8 @@ extension DispatchTransactions {
                      "pendingAlias", "conflictingAliases"] {
             let file: Fixture
             do {
-                var f = try AdmissionFixture()
-                f.repository = deliveries([22], startingAt: 100)
+                var f = try AdmissionFixture.scripted()
+                f.repository = deliveries([22])
                 try f.admit()
                 let selection = try f.selection
                 f.repository = observedLinks([22], pending: [23, 24])
@@ -1860,7 +1864,7 @@ extension DispatchTransactions {
                     })
                     try #require(f.submit(.refresh(Refresh(selection: selection.id))).kind == .refused)
                 }
-                f.repository = deliveries([22, 23, 24], startingAt: 400)
+                f.repository = deliveries([22, 23, 24])
                 let last = try Refresh(selection: selection.id, revision: f.selection.revision, requirements: proofs)
                 try #require(f.submit(.refresh(last)).kind == .committed)
                 let next = try f.records.revision
@@ -1882,7 +1886,7 @@ extension DispatchTransactions {
             }
             if ["clean", "alias", "again", "later", "refused", "pendingAlias", "conflictingAliases"].contains(path) {
                 do {
-                    let reopened = try AdmissionFixture(file)
+                    let reopened = try AdmissionFixture.scripted(file)
                     #expect(try reopened.plan().attempt.order.validUntil == 500)
                 } catch {
                     Issue.record(error, "\(path)")
@@ -1900,9 +1904,10 @@ extension DispatchTransactions {
             let observation = try source.observe(project, candidate, projects, &progress)
             var read = ObservationProgress(repository: project.repository.id)
             read.record(try #require(observation.issue))
-            read.issueReadOrder = 100
-            read.dependencyIssues = [IssueRead(repository: read.repository, issue: edited, order: 101),
-                                     IssueRead(repository: read.repository, issue: issue, order: 102)]
+            read.dependencyIssues = [
+                IssueRead(repository: read.repository, issue: edited, order: RepositoryClient.nextRead()),
+                IssueRead(repository: read.repository, issue: issue, order: RepositoryClient.nextRead()),
+            ]
             progress = read
             return observation
         })
@@ -1913,7 +1918,7 @@ extension DispatchTransactions {
             for edit in ["pending", "lost", "fewer", "credited", "obligation", "assessed", "material", "again"] {
                 let file: Fixture
                 do {
-                    var f = try AdmissionFixture()
+                    var f = try AdmissionFixture.scripted()
                     try f.admit()
                     try #require(f.submit(f.assignment()).kind == .committed)
                     let admitted = try f.task
@@ -1989,7 +1994,7 @@ extension DispatchTransactions {
                     file = f.fixture
                 }
                 if ["pending", "assessed", "material", "again"].contains(edit) {
-                    let reopened = try AdmissionFixture(file)
+                    let reopened = try AdmissionFixture.scripted(file)
                     let claim = try reopened.records.nextClaim(at: 101, id: UUID(), capacity: 1, supports: { _ in true })
                     #expect(try reopened.gate().verified == (edit == "assessed"))
                     #expect((claim != nil) == (edit == "assessed"))
@@ -2030,7 +2035,7 @@ extension DispatchTransactions {
                 file = f.fixture
             }
             if ["same", "omit", "repository", "id", "number"].contains(edit) {
-                var reopened = try AdmissionFixture(file)
+                var reopened = try AdmissionFixture.scripted(file)
                 reopened.time = 511
                 #expect(try reopened.plan().attempt.order.validUntil == 750)
             } else {
@@ -2045,7 +2050,7 @@ extension DispatchTransactions {
                 let file: Fixture
                 let saved: Records
                 do {
-                    var f = try AdmissionFixture()
+                    var f = try AdmissionFixture.scripted()
                     var attempt: Attempt?
                     if decision == "retry" {
                         attempt = try f.ambiguousAttempt()
@@ -2097,7 +2102,7 @@ extension DispatchTransactions {
                 if moved {
                     #expect(throws: DuskError.incompatible, "\(decision)") { try Portfolio(file.reference) }
                 } else {
-                    #expect(try AdmissionFixture(file).records == saved)
+                    #expect(try AdmissionFixture.scripted(file).records == saved)
                 }
             }
         }

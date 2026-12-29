@@ -1052,7 +1052,7 @@ extension DispatchWire {
 
 extension DispatchWire {
     @Test(.serialized, arguments: ["empty", "event", "stop"], [false, true])
-    func recoverySettlesARegressingPageBehindAWriterWarning(_ content: String, _ proof: Bool) async throws {
+    func recoverySettlesARegressingPageBehindAWriterWarning(_ content: String, _ proof: Bool) throws {
         for control in [false, true] {
             for high in [15, 16] {
                 do {
@@ -1060,7 +1060,6 @@ extension DispatchWire {
                 } catch {
                     Issue.record(error, "control \(control), watermark \(high)")
                 }
-                await Task.yield()
             }
         }
     }

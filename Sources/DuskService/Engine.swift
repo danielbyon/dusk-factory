@@ -438,15 +438,25 @@ final class Controller {
         var power = SleepControl.Monitor(sleepControl)
         defer { power.update(enabled: false, active: false) }
         if hasReceiver { store.send(.ready) }
-        while !Task.isCancelled && !store.suspended {
+        await Self.poll {
+            guard !store.suspended else { return nil }
             if hasReceiver || !handoff.available { discover() }
             let facts = store.committed
             let active = facts.dispatch.attempts.contains {
                 $0.active && $0.terminal == nil && $0.contact == .connected
             }
             power.update(enabled: facts.appliedSettings?.preventIdleSleep == true, active: active && handoff.available)
-            let delay = 200 << store.storageFailures
-            do { try await clock.sleep(for: .milliseconds(delay)) }
+            return store.storageFailures
+        } sleep: { delay in
+            try await clock.sleep(for: delay)
+        }
+    }
+
+    /// Recompute the delay after each scan. Cancellation while waiting must
+    /// end the monitor before it can start another scan.
+    static func poll(scan: () -> Int?, sleep: (Duration) async throws -> Void) async {
+        while !Task.isCancelled, let failures = scan() {
+            do { try await sleep(.milliseconds(200 << failures)) }
             catch { break }
         }
     }

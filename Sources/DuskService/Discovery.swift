@@ -7,6 +7,15 @@ import Foundation
 struct RepositoryClient: Sendable {
     let register: @Sendable (Registration, [Checkout]) throws -> [Project]
     let observe: @Sendable (Project, Candidate, [Project], inout ObservationProgress?) throws -> ReviewObservation
+
+    // The client crosses the blocking queue. Bind its order source on the
+    // receiving thread so nested reads and default samples share one sequence.
+    var sample: (@Sendable () -> UInt64)?
+    @TaskLocal static var order: (@Sendable () -> UInt64)?
+
+    static func nextRead() -> UInt64 {
+        order?() ?? DispatchTime.now().uptimeNanoseconds
+    }
 }
 
 /// An issue can be read as a PR link, a native blocker or an explicit prerequisite.
@@ -37,7 +46,7 @@ struct ObservationProgress: Codable, Sendable {
     struct Dependency: Codable, Sendable {
         let issueID: String
         let closed: Bool
-        var readOrder: UInt64 = DispatchTime.now().uptimeNanoseconds
+        var readOrder: UInt64 = RepositoryClient.nextRead()
         var pullReadOrder: UInt64?
         var linkReadOrder: UInt64?
         var delivery: Check.Delivery?
@@ -117,7 +126,7 @@ struct ObservationProgress: Codable, Sendable {
     mutating func record(_ digest: IssueDigest) {
         issue = digest
         // Sample at the authenticated read, before waiting for the rest of GitHub or Git.
-        issueReadOrder = DispatchTime.now().uptimeNanoseconds
+        issueReadOrder = RepositoryClient.nextRead()
     }
 
     func samePull(as selection: Selection) -> Bool {
@@ -480,6 +489,14 @@ extension RepositoryClient {
     func discover(
         _ instruction: Instruction, in facts: Records, portfolio: PortfolioReference, at time: Int64
     ) -> Findings {
+        Self.$order.withValue(sample) {
+            observations(instruction, in: facts, portfolio: portfolio, at: time)
+        }
+    }
+
+    private func observations(
+        _ instruction: Instruction, in facts: Records, portfolio: PortfolioReference, at time: Int64
+    ) -> Findings {
         var result = Findings()
         var observing = false
 
@@ -515,7 +532,7 @@ extension RepositoryClient {
             }
             // Tool resolution precedes the first repository read. A request
             // already in flight cannot confirm that a later setup failure cleared.
-            let start = DispatchTime.now().uptimeNanoseconds
+            let start = Self.nextRead()
             do {
                 let value = try observe(project, input, facts.projects, &progress)
                 var factsRead = progress ?? ObservationProgress(
@@ -527,7 +544,7 @@ extension RepositoryClient {
             } catch {
                 if progress == nil, let failure = error as? DuskError,
                    failure == .observation || failure == .unsafePath {
-                    let order = DispatchTime.now().uptimeNanoseconds
+                    let order = Self.nextRead()
                     if let selection {
                         result.failedStarts[selection] = order
                     } else {

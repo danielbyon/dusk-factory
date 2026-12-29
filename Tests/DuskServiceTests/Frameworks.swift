@@ -165,7 +165,7 @@ import os
 
     private func prepareAdmissions(_ id: UUID, laterEdit: Bool) throws
         -> (AdmissionFixture, Admission, Prepared, Prepared, Records) {
-        let fixture = try AdmissionFixture()
+        let fixture = try AdmissionFixture.scripted()
         try fixture.register()
         try fixture.select()
         let admission = try fixture.allowAdmission()
@@ -181,6 +181,7 @@ import os
         let last = try #require(losing.findings.issueReads.first)
         try #require(first.issue == last.issue && edit.issue != first.issue)
         try #require(first.order < edit.order && first.order < last.order)
+        try #require(edit.order != last.order)
         try #require((edit.order > last.order) == laterEdit)
         guard case .recorded(let ok, let admitted) = try fixture.environment.persist(winner.decide()),
               ok.kind == .committed else { throw DuskError.storage }
@@ -294,7 +295,7 @@ import os
             @Dependency(\.suspendingClock) var suspended
             return (try RequestEffects(), AnyClock(suspended))
         }
-        let start = DispatchTime.now()
+        let start = DispatchTime(uptimeNanoseconds: 1_000_000_000)
         var deadline = ObservationDeadline(clock: elapsed, milliseconds: 20_000, start: start)
         let absolute = start + .seconds(20)
         #expect(effects.now() == 100)
@@ -319,6 +320,53 @@ import os
         await clock.advance(by: .milliseconds(50))
         #expect(throws: DuskError.observation) { try short.pollMilliseconds(at: start) }
         #expect(throws: DuskError.observation) { try short.exitLimit(at: start) }
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func monitorBacksOffUntilRecoveryAndStopsOnCancellation() async throws {
+        let fixture = try AdmissionFixture()
+        let facts = try fixture.records
+        let store = Store(initialState: Engine.State(committed: facts)) { Engine() } withDependencies: {
+            fixture.install(in: &$0)
+            $0.executionClient = nil
+        }
+        let clock = TestClock<Duration>()
+        let (waits, signal) = AsyncStream<(Duration, TestClock<Duration>.Instant)>.makeStream()
+        let monitor = Task { @MainActor in
+            defer { signal.finish() }
+            var scans = 0
+            var cancelled = false
+            await Controller.poll {
+                scans += 1
+                return store.storageFailures
+            } sleep: { delay in
+                let deadline = clock.now.advanced(by: delay)
+                signal.yield((delay, deadline))
+                do { try await clock.sleep(until: deadline) }
+                catch {
+                    cancelled = error is CancellationError
+                    throw error
+                }
+            }
+            return (scans, cancelled)
+        }
+        defer { monitor.cancel() }
+
+        var iterator = waits.makeAsyncIterator()
+        let intervals = [200, 400, 800, 1600, 3200, 6400, 6400, 200]
+        for (step, milliseconds) in intervals.enumerated() {
+            let (delay, deadline) = try #require(await iterator.next())
+            try #require(delay == .milliseconds(milliseconds))
+            guard step < intervals.count - 1 else { break }
+            store.send(.scanned(step == intervals.count - 2 ? facts : nil, .monitor))
+            // Move past the announced deadline even if the sleeper has yet to register.
+            await clock.advance(to: deadline.advanced(by: .nanoseconds(1)))
+        }
+        monitor.cancel()
+        let (scans, cancelled) = await monitor.value
+        #expect(cancelled && scans == intervals.count)
+        #expect(store.storageFailures == 0)
+        #expect(try fixture.records == facts)
     }
 
     @Test func toolOutputBoundIncludesExactlyFourMiB() throws {

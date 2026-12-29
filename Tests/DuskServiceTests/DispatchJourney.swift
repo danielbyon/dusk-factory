@@ -77,14 +77,11 @@ private final class ObservationWindow: Sendable {
     private let resume = DispatchSemaphore(value: 0)
     private let finished = DispatchSemaphore(value: 0)
     private let sample: String
-    private let timeout: DispatchTimeInterval
-    private let completionTimeout: DispatchTimeInterval
+    private let releaseDeadline: @Sendable () throws -> DispatchTime
 
-    init(_ sample: String, timeout: DispatchTimeInterval = .seconds(10),
-         completionTimeout: DispatchTimeInterval = .seconds(10)) {
+    init(_ sample: String, releaseDeadline: @escaping @Sendable () throws -> DispatchTime = { .now() + .seconds(10) }) {
         self.sample = sample
-        self.timeout = timeout
-        self.completionTimeout = completionTimeout
+        self.releaseDeadline = releaseDeadline
     }
 
     private func fail(_ error: Error) {
@@ -124,7 +121,8 @@ private final class ObservationWindow: Sendable {
         }
         try check(first, "single entry")
         start.continuation.yield(drive)
-        try check(resume.wait(timeout: .now() + timeout) == .success, "release")
+        let deadline = try releaseDeadline()
+        try check(resume.wait(timeout: deadline) == .success, "release")
         try check(state.withLock { $0.released && $0.failure == nil })
     }
 
@@ -139,8 +137,8 @@ private final class ObservationWindow: Sendable {
         resume.signal()
     }
 
-    func waitForCompletion() throws {
-        try check(finished.wait(timeout: .now() + completionTimeout) == .success, "completion")
+    func waitForCompletion(until deadline: DispatchTime = .now() + .seconds(10)) throws {
+        try check(finished.wait(timeout: deadline) == .success, "completion")
         try check(state.withLock { $0.completed && $0.failure == nil })
     }
 
@@ -3833,8 +3831,14 @@ extension DispatchJourney {
 extension DispatchJourney {
     @Test(arguments: ["missing", "duplicate", "early", "cancelled", "stalled", "missingCompletion", "complete"])
     func observerOrderingRejectsIncompleteCallbacks(_ order: String) async throws {
-        let window = ObservationWindow(order, timeout: order == "stalled" ? .milliseconds(10) : .seconds(10),
-                                       completionTimeout: order == "missingCompletion" ? .milliseconds(10) : .seconds(10))
+        let parked = DispatchSemaphore(value: 0)
+        let window = ObservationWindow(order) {
+            guard order == "stalled" else { return .now() + .seconds(10) }
+            // A stalled driver cannot release the inspection until that inspection exits.
+            // The watchdog only bounds a missing signal. The probe itself never waits.
+            guard parked.wait(timeout: .now() + .seconds(10)) == .success else { throw DuskError.uncertain }
+            return .now()
+        }
         let (untilExit, done) = AsyncStream<Void>.makeStream()
         let work: @Sendable () throws -> Void = {
             defer { done.finish() }
@@ -3843,15 +3847,22 @@ extension DispatchJourney {
                 switch order {
                 case "early": return
                 case "cancelled": throw CancellationError()
-                case "stalled": for await _ in untilExit {}
+                case "stalled":
+                    window.reached("driver parked")
+                    parked.signal()
+                    for await _ in untilExit {}
+                    #expect(Task.isCancelled)
                 case "duplicate":
                     try window.release()
                     try window.release()
                 default: try window.release()
                 }
             }
-            // The inspection has not returned, so no completion signal is due.
-            if order == "missingCompletion" { try window.waitForCompletion() }
+            // Completion can only be signalled after this callback returns.
+            if order == "missingCompletion" {
+                window.reached("inside inspection")
+                try window.waitForCompletion(until: .now())
+            }
         }
         do {
             try await window.run(work)
@@ -3862,6 +3873,8 @@ extension DispatchJourney {
             let expected = ["missing": "entry", "duplicate": "single release", "early": "driver release",
                             "stalled": "release", "missingCompletion": "completion"]
             #expect(error.sample == order && error.expected == expected[order])
+            if order == "stalled" { #expect(error.phase == "driver parked") }
+            if order == "missingCompletion" { #expect(error.phase == "inside inspection") }
         }
     }
 }
@@ -4126,12 +4139,11 @@ extension DispatchJourney {
           [EffectObservation.Writers.present, .unknown])
     func competingWriterWarningsKeepControlOnTheOriginalAttempt(
         _ effect: EffectObservation.Effect, _ writers: EffectObservation.Writers
-    ) async throws {
+    ) throws {
         for ordinaryFirst in [false, true] {
             for reply in [false, true] {
                 for peer in [EffectObservation.Writers.present, .unknown] {
                     try checkWriterWarnings(effect, writers, peer, ordinaryFirst: ordinaryFirst, reply: reply)
-                    await Task.yield()
                 }
             }
         }
@@ -4350,12 +4362,11 @@ extension DispatchJourney {
     @Test(.serialized, arguments: [EffectObservation.Effect.unknown, .absent], [EffectObservation.Writers.clear, .isolated])
     func retryDisputesUseTheEvidenceAtObservation(
         _ effect: EffectObservation.Effect, _ writers: EffectObservation.Writers
-    ) async throws {
+    ) throws {
         for timing in ["initial", "before", "overlap"] {
             for refresh in [EffectObservation.Writers.clear, .isolated] where timing != "initial" || refresh == .clear {
                 for time: Int64 in [103, 105] {
                     try checkRetryDispute(effect, writers, refresh, timing, time)
-                    await Task.yield()
                 }
             }
         }

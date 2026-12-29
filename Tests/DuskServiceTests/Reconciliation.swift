@@ -12,7 +12,7 @@ extension IssueChanges {
         let command: Change
         let before: Records
         do {
-            var fixture = try AdmissionFixture()
+            var fixture = try AdmissionFixture.scripted()
             try fixture.admit()
             try fixture.submit(fixture.assignment())
             try #require(fixture.gate().verified)
@@ -62,7 +62,7 @@ extension IssueChanges {
     }
 
     @Test func unavailableAliasHoldsThePreviouslySelectedTask() throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         let alias = Candidate(item: "https://github.com/example/review/issues/17", requirements: [])
@@ -89,7 +89,7 @@ extension IssueChanges {
     }
 
     @Test func expiredWinningGrantStillRecordsAnObservedEdit() throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         let before = try fixture.records
@@ -117,7 +117,7 @@ extension IssueChanges {
         let saved: Records
         let instruction: Instruction
         do {
-            var fixture = try AdmissionFixture()
+            var fixture = try AdmissionFixture.scripted()
             try fixture.admit()
             try fixture.submit(fixture.assignment())
             disk = fixture.fixture
@@ -253,7 +253,7 @@ extension IssueChanges {
     }
 
     @Test func delayedReadCannotReplaceANewerAssessment() throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         let permission = try fixture.delegate([AdmissionFixture.item])
@@ -276,7 +276,7 @@ extension IssueChanges {
     }
 
     @Test func returningToAnEarlierDigestStillNeedsAssessment() throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         let issued = try fixture.records.intents
@@ -300,7 +300,7 @@ extension IssueChanges {
     }
 
     @Test func pauseReleaseNeedsFreshEvidence() throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         let before = try fixture.records
@@ -325,7 +325,7 @@ extension IssueChanges {
     }
 
     @Test func plausibleReferenceAloneCannotProveAuthorship() throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         fixture.repository = AdmissionFixture.stub(title: "Changed")

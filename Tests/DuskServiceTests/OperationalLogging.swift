@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import Darwin
 import Dependencies
 import DuskInterface
@@ -114,17 +115,26 @@ private struct RecordingHandler: LogHandler {
     @Test func serviceScopesKeepTheirOwnHandlers() async {
         let first = RecordingHandler()
         let second = RecordingHandler()
-        @Sendable func record(_ event: OperationalLog.Event, in handler: RecordingHandler) async {
+        let leftReady = AsyncStream<Void>.makeStream()
+        let rightReady = AsyncStream<Void>.makeStream()
+        let entered = LockIsolated(0)
+        @Sendable func record(
+            _ event: OperationalLog.Event, in handler: RecordingHandler,
+            ready: AsyncStream<Void>.Continuation, peer: AsyncStream<Void>
+        ) async {
             await withDependencies {
                 $0.makeOperationalLog = { OperationalLog(handler: handler) }
             } operation: {
                 @Dependency(\.makeOperationalLog) var makeLog
-                await Task.yield()
+                entered.withValue { $0 += 1 }
+                ready.finish()
+                for await _ in peer {}
+                #expect(entered.value == 2)
                 makeLog().record(event)
             }
         }
-        async let left: Void = record(.listening, in: first)
-        async let right: Void = record(.failed, in: second)
+        async let left: Void = record(.listening, in: first, ready: leftReady.continuation, peer: rightReady.stream)
+        async let right: Void = record(.failed, in: second, ready: rightReady.continuation, peer: leftReady.stream)
         _ = await (left, right)
         #expect(first.matches([("Listener established", "listener", "listening")]))
         #expect(second.matches([("Startup reconciliation failed", "reconciliation", "failed")]))

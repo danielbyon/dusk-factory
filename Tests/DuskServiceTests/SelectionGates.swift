@@ -1237,7 +1237,7 @@ extension RepositoryIdentity {
         let disk: Fixture
         let saved: Records
         do {
-            var fixture = try AdmissionFixture()
+            var fixture = try AdmissionFixture.scripted()
             try fixture.admit()
             try fixture.submit(fixture.assignment())
             disk = fixture.fixture
@@ -3176,7 +3176,7 @@ extension RepositoryIdentity {
         let edit: Instruction
         let reply: Reply
         do {
-            let fixture = try AdmissionFixture()
+            let fixture = try AdmissionFixture.scripted()
             try fixture.admit()
             try fixture.submit(fixture.assignment())
             disk = fixture.fixture
@@ -3204,6 +3204,7 @@ extension RepositoryIdentity {
             let sample = try #require(blocker.findings.issueReads.first)
             let change = try #require(transient.findings.issueReads.first)
             try #require(sample.issue == original.observation.issue && change.issue != sample.issue)
+            try #require(change.order != sample.order)
             try #require((change.order > sample.order) == laterEdit)
             _ = try fixture.delegate([AdmissionFixture.item])
             let before = try fixture.records
@@ -3919,7 +3920,7 @@ extension RepositoryIdentity {
         let instruction: Instruction
         let reply: Reply
         do {
-            var reader = try AdmissionFixture()
+            var reader = try AdmissionFixture.scripted()
             try reader.admit()
             try reader.submit(reader.assignment())
             disk = reader.fixture
@@ -3958,6 +3959,7 @@ extension RepositoryIdentity {
             let sample = try #require(delayed.findings.issueReads.first)
             let order = try #require(prior.baseline?.issueReadOrder)
             try #require(sample.issue == original.observation.issue && sample.issue != changed.observation.issue)
+            try #require(sample.order != order)
             try #require((sample.order > order) == returned)
             let prepared: Prepared?
             if committed {
@@ -4207,7 +4209,8 @@ extension RepositoryIdentity {
         let receipt: Reply
         let instruction: Instruction
         do {
-            var fixture = try AdmissionFixture()
+            // Advancing the grant clock must leave the order of the three reads intact.
+            var fixture = try AdmissionFixture.scripted()
             disk = fixture.fixture
             try fixture.admit()
             try #require(fixture.submit(fixture.assignment()).kind == .committed)
@@ -4229,6 +4232,7 @@ extension RepositoryIdentity {
             let confirmation = try #require(input.findings.issueReads.first)
             try #require(original.issue == confirmation.issue && original.issue != sample.issue)
             try #require(original.order < sample.order && original.order < confirmation.order)
+            try #require(sample.order != confirmation.order)
             try #require((sample.order > confirmation.order) == laterEdit)
             guard case .recorded(let ok, let current) = try effects.persist(first.decide()),
                   ok.kind == .committed else { throw DuskError.storage }
@@ -4370,7 +4374,7 @@ extension RepositoryIdentity {
 
     @Test(arguments: [false, true])
     func retryRetainsTheFreshHoldOnTheSameReview(_ alias: Bool) throws {
-        var fixture = try AdmissionFixture()
+        var fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try #require(fixture.submit(fixture.assignment()).kind == .committed)
         let refresh = try Refresh(selection: fixture.selection.id)
@@ -4410,7 +4414,7 @@ extension RepositoryIdentity {
     }
 
     @Test func unchangedStaleRefreshCanStillRetry() throws {
-        let fixture = try AdmissionFixture()
+        let fixture = try AdmissionFixture.scripted()
         try fixture.admit()
         try fixture.submit(fixture.assignment())
         let refresh = try Change.refresh(Refresh(selection: fixture.selection.id))
