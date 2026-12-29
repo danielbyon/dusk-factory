@@ -202,9 +202,62 @@ private struct SelectionRevisions {
     var lastConfirmed: ReviewObservation?
     var omitted = false
     var listed = Set<String>()
+    var listedChecks: [String: Check] = [:]
     var possiblePending = Set<String>()
+    var retainedPending: [String: Check] = [:]
+    // Some pending observations would require an update before a separate hold.
+    var pendingNeedsUpdate = Set<String>()
     var pins: [String: Check.Delivery] = [:]
     var issues: [String: String] = [:]
+    // A peer can add a retained blocker while its revision remains uncertain.
+    var relatedUpdates = 0
+    // Compare this admission read only with an overlapping interrupted read.
+    var admissionAssessmentOrder: UInt64?
+
+    /// A failed proposal is checked against the selection at discovery and
+    /// again when its receipt is applied. Later visits cannot change either point.
+    struct SourceCheckpoint {
+        let source: Int
+        let minimum: Int
+        let relatedUpdates: Int
+        // A later proof cannot supply terms to an earlier observation.
+        let pins: [String: Check.Delivery]
+    }
+    var checkpoints: [SourceCheckpoint] = []
+
+    func checkpoint(at source: Int) -> SourceCheckpoint? {
+        checkpoints.last { $0.source <= source }
+    }
+
+    init(revision: Int, prerequisites: [Check], digest: String?, confirmed: ReviewObservation?,
+         admissionAssessmentOrder: UInt64?) {
+        minimum = revision
+        maximum = revision
+        checks = prerequisites
+        self.digest = digest
+        lastConfirmed = confirmed
+        self.admissionAssessmentOrder = admissionAssessmentOrder
+        for check in prerequisites where check.outcome == .mergedDelivery {
+            if let issue = check.issueID { issues[check.requirement] = issue }
+            if let delivery = check.delivery { pins[check.requirement] = delivery }
+        }
+    }
+
+    /// Compare facts retained after a failed lookup. A shorter repeat can
+    /// omit detail without undoing an identity the first lookup established.
+    struct FailedRead: Equatable {
+        let reason: DuskError
+        let digest: String?
+        let checks: [Check]
+        let listedChecks: [String: Check]
+        let possiblePending: Set<String>
+        let retainedPending: [String: Check]
+        let pendingNeedsUpdate: Set<String>
+        let issues: [String: String]
+        let pins: [String: Check.Delivery]
+    }
+
+    var lastFailed: FailedRead?
 
     /// Discovery checks the request against the state it read. Another
     /// refresh can verify or reopen the same delivery before commit.
@@ -212,11 +265,15 @@ private struct SelectionRevisions {
         let source: Int
         let revisions: ClosedRange<Int>
         let pending: Set<String>
+        let pendingNeedsUpdate: Set<String>
         let pins: [String: Check.Delivery]
         var submitted: Int?
 
-        func permits(_ key: String, delivery: String, head: String) -> Bool {
-            guard pending.contains(key) else { return false }
+        func permits(_ key: String, delivery: String, head: String, revision: Int,
+                     retained: Set<String>) -> Bool {
+            guard pending.contains(key),
+                  retained.contains(key),
+                  !pendingNeedsUpdate.contains(key) || revision > revisions.lowerBound else { return false }
             guard let pin = pins[key] else { return true }
             return pin.item == delivery && (pin.head == nil || pin.head == head)
         }
@@ -225,13 +282,16 @@ private struct SelectionRevisions {
     var amendments: [Amendment] = []
 
     mutating func recordEligibility(at source: Int) {
+        checkpoints.append(SourceCheckpoint(source: source, minimum: minimum,
+                                            relatedUpdates: relatedUpdates, pins: pins))
         var pending = possiblePending.union(listed)
         for check in checks where check.outcome == .mergedDelivery && !check.verified {
             pending.insert(check.requirement)
         }
         // Keep the admission and each transition into or out of eligibility.
         if pending.isEmpty && amendments.last?.pending.isEmpty == true { return }
-        amendments.append(Amendment(source: source, revisions: minimum...maximum, pending: pending, pins: pins))
+        amendments.append(Amendment(source: source, revisions: minimum...maximum, pending: pending,
+                                    pendingNeedsUpdate: pendingNeedsUpdate, pins: pins))
     }
 
     // A late refusal describes the revision at discovery. Keep the bounds
@@ -283,9 +343,81 @@ private struct SelectionRevisions {
             }
             pins[key] = delivery
         }
-        checks = read.prerequisites
+        // Compare the checks the writer retains after binding known identities.
+        // A later pending read can omit an ID or delivery without removing it.
+        checks = read.prerequisites.map { read in
+            var installed = read
+            if !installed.verified, let old = checks.first(where: { $0.requirement == read.requirement })
+                ?? listedChecks[read.requirement] ?? retainedPending[read.requirement] {
+                if installed.issueID == nil { installed.issueID = old.issueID }
+                if installed.delivery == nil || old.delivery?.head != nil { installed.delivery = old.delivery }
+            }
+            return installed
+        }
         listed.removeAll()
+        listedChecks.removeAll()
         possiblePending.removeAll()
+        retainedPending.removeAll()
+        pendingNeedsUpdate.removeAll()
+    }
+
+    /// A peer listing can establish a pending check before that check appears
+    /// in a completed read of the selected PR.
+    func pendingCheck(_ key: String, for choice: Selection) -> Check? {
+        if let check = checks.first(where: { $0.requirement == key }) {
+            return check.verified ? nil : check
+        }
+        if let check = listedChecks[key] ?? retainedPending[key] { return check }
+        guard possiblePending.contains(key), let issue = issues[key] else { return nil }
+        return .pendingDelivery(key, issueID: issue, reason: "Listed blocker needs delivery evidence.")
+    }
+
+    /// Keep an identified delivery object without treating its head as proof.
+    /// Every source of a pending check updates the same identity and pin.
+    mutating func bindPending(_ key: String, issue: String, delivery: Check.Delivery,
+                              for choice: Selection) -> Bool {
+        guard var check = pendingCheck(key, for: choice),
+              issues[key] == nil || issues[key] == issue,
+              check.issueID == nil || check.issueID == issue else { return false }
+        let nomination = Check.Delivery(item: delivery.item, id: delivery.id, head: nil)
+        if let pin = pins[key] ?? check.delivery {
+            guard pin.item == nomination.item, !pin.conflicts(with: nomination) else { return false }
+        }
+        var changed = false
+        if issues[key] == nil { issues[key] = issue; changed = true }
+        if pins[key] == nil { pins[key] = nomination; changed = true }
+        if check.issueID == nil { check.issueID = issue; changed = true }
+        if check.delivery == nil { check.delivery = nomination; changed = true }
+        if let index = checks.firstIndex(where: { $0.requirement == key }) {
+            checks[index] = check
+        } else if listedChecks[key] != nil {
+            listedChecks[key] = check
+        } else {
+            retainedPending[key] = check
+        }
+        return changed
+    }
+
+    /// A completed read can name a pending delivery without verifying it.
+    /// Keep that identity when the attempted amendment supplied its terms.
+    mutating func retainNomination(_ read: ReviewObservation, choice: Selection,
+                                   supplied: [Requirement]) -> Bool {
+        var changed = false
+        let pending = Set(checks.filter { !$0.verified }.map(\.requirement))
+            .union(listedChecks.values.filter { !$0.verified }.map(\.requirement))
+            .union(retainedPending.keys).union(possiblePending)
+        for key in pending {
+            guard let observed = read.prerequisites.first(where: { $0.requirement == key }),
+                  let issue = observed.issueID, let delivery = observed.delivery,
+                  (choice.candidate.requirements + supplied).contains(where: { term in
+                      guard let item = term.delivery else { return false }
+                      return (try? GitHubItem(term.issue).key) == key
+                          && (try? GitHubItem(item).key) == delivery.item
+                  })
+            else { continue }
+            if bindPending(key, issue: issue, delivery: delivery, for: choice) { changed = true }
+        }
+        return changed
     }
 
     /// Once installed, a blocker must survive each successful check.
@@ -336,12 +468,19 @@ private struct SelectionRevisions {
 
     /// A native listing belongs to the linked issue. Another PR's terms
     /// and delivery cannot supply proof for this selection.
-    mutating func relatedBlockers(_ item: Evidence, for choice: Selection, reduced: Bool) -> Bool {
-        guard let issue = choice.observation.issue, choice.target.issueID == issue.id else { return false }
+    mutating func relatedBlockers(_ item: Evidence, for choice: Selection, reduced: Bool,
+                                  resumeOrder: [Selection]) -> (definite: Bool, possible: Bool) {
+        guard let issue = choice.observation.issue, choice.target.issueID == issue.id
+        else { return (false, false) }
         var added = false
+        var possible = false
         func include(_ key: String, _ id: String, explicit: Bool) {
+            // Possible retained keys use capacity even before a completed read.
+            let tracked = Set(checks.map(\.requirement)).union(listed)
+                .union(possiblePending).union(retainedPending.keys)
             guard !listed.contains(key), !checks.contains(where: { $0.requirement == key }),
-                  checks.count + listed.count < Requirement.limit else { return }
+                  issues[key] == nil || issues[key] == id,
+                  tracked.count < Requirement.limit else { return }
             let retained = choice.observation.prerequisites.contains {
                 $0.requirement == key && $0.issueID == id && $0.outcome == .mergedDelivery
             }
@@ -351,38 +490,88 @@ private struct SelectionRevisions {
             if explicit {
                 if !possiblePending.contains(key) { added = true }
                 listed.insert(key)
+                listedChecks[key] = .pendingDelivery(key, issueID: id,
+                                                      reason: "Listed blocker needs delivery evidence.")
                 issues[key] = id
             } else {
+                if !possiblePending.contains(key) { possible = true }
                 possiblePending.insert(key)
                 if issues[key] == nil { issues[key] = id }
             }
         }
-        // The selection's own interrupted visit runs before related issue
-        // reads. Within one listing the writer takes keys in lexical order.
-        let partials = (item.interruptedIssues ?? [:]).filter { $0.value.sameIssue(as: choice) }
-        for (_, progress) in partials.sorted(by: {
-            if $0.key == choice.id || $1.key == choice.id { return $1.key != choice.id }
-            return ($0.value.issueReadOrder ?? 0) < ($1.value.issueReadOrder ?? 0)
-        }) {
-            for (key, id) in progress.blockers.sorted(by: { $0.key < $1.key }) {
-                include(key, id, explicit: true)
-            }
-        }
-        for (position, read) in item.observations.enumerated() {
+        var included = Set<Int>()
+        func includeRead(at position: Int) {
+            guard included.insert(position).inserted else { return }
+            let read = item.observations[position]
             guard read.target.repository == choice.target.repository, read.target.issueID == issue.id,
-                  read.issue?.id == issue.id, read.issue?.number == issue.number else { continue }
+                  read.issue?.id == issue.id, read.issue?.number == issue.number else { return }
             for (index, check) in read.prerequisites.enumerated().sorted(by: {
                 $0.element.requirement < $1.element.requirement
             }) {
                 guard let id = check.issueID else { continue }
-                // An independent result can only get its ID from the list.
                 // A delivery detail alone cannot establish membership.
                 let mask = item.listed(at: position, check: index)
                 guard mask != false else { continue }
-                include(check.requirement, id, explicit: mask == true || check.outcome != .mergedDelivery)
+                include(check.requirement, id, explicit: mask == true)
             }
         }
-        return added
+        // The writer applies the selection's own visit before shared issue reads.
+        // A changed base can still leave the native listing in place.
+        let positionsByPull = Dictionary(grouping: item.observations.indices) { item.observations[$0].target.pullID }
+        func includeOwnReads(for selection: Selection) {
+            for position in positionsByPull[selection.target.pullID] ?? [] {
+                let target = item.observations[position].target
+                if target.repository == selection.target.repository && target.number == selection.target.number {
+                    includeRead(at: position)
+                }
+            }
+        }
+        var partials = (item.interruptedIssues ?? [:]).filter { $0.value.sameIssue(as: choice) }
+        func includePartial(for id: UUID) {
+            guard let progress = partials.removeValue(forKey: id) else { return }
+            for (key, issue) in progress.blockers.sorted(by: { $0.key < $1.key }) {
+                include(key, issue, explicit: true)
+            }
+        }
+        // Resume records this selection's visit before related issue reads,
+        // even when another selection appears first in the resume input.
+        if !resumeOrder.isEmpty {
+            includeOwnReads(for: choice)
+            includePartial(for: choice.id)
+            for peer in resumeOrder where peer.id != choice.id {
+                includeOwnReads(for: peer)
+                includePartial(for: peer.id)
+            }
+        }
+        // A delegated search reaches completed candidates before the failed
+        // candidate that supplied its final partial listing.
+        for position in item.observations.indices { includeRead(at: position) }
+        for id in partials.keys.sorted(by: {
+            let left = partials[$0]?.issueReadOrder
+            let right = partials[$1]?.issueReadOrder
+            if left == right { return $0.uuidString < $1.uuidString }
+            return (left ?? .max) < (right ?? .max)
+        }) { includePartial(for: id) }
+        return (added, possible)
+    }
+
+    /// The writer keeps established identities when a pending read omits them.
+    func samePendingCheck(_ old: Check, _ read: Check) -> Bool {
+        var sample = read
+        if sample.issueID == nil { sample.issueID = old.issueID }
+        if sample.delivery == nil || old.delivery?.head != nil { sample.delivery = old.delivery }
+        return sample == old
+    }
+
+    func changesCheck(_ read: Check) -> Bool {
+        let key = read.requirement
+        if let old = checks.first(where: { $0.requirement == key }) {
+            return read.verified != old.verified || (!read.verified && !samePendingCheck(old, read))
+        }
+        if read.verified { return true }
+        if let old = listedChecks[key] ?? retainedPending[key] { return !samePendingCheck(old, read) }
+        if listed.contains(key) { return false }
+        return !possiblePending.contains(key)
     }
 
     /// Replacing a verified sample's read time leaves the original proof
@@ -398,7 +587,8 @@ private struct SelectionRevisions {
     }
 
     mutating func observe(_ item: Evidence, change: Change, choice: Selection, committed: Bool,
-                          priorHold: DuskError?, reduced: Bool, visits: PeerVisits?) throws {
+                          priorHold: DuskError?, reduced: Bool, visits: PeerVisits?,
+                          resumeOrder: [Selection]) throws {
         let id = choice.id
         let direct = item.selection == id
         let reason = direct ? item.gap : item.holds[id.uuidString]
@@ -438,6 +628,8 @@ private struct SelectionRevisions {
         // Match changes by position, even when two samples share a clock
         // reading. A different proof read time alone changes no requirement.
         var installed = false
+        var disputedPending = Set<Int>()
+        var installedAt: [String: Int] = [:]
         if let visits, !visits.mayReduce, let first = visits.compatible.first,
            visits.compatible.count + visits.conflicts.count + (visits.interrupted ? 1 : 0) == positions,
            proof?.samples?.contains(where: { $0.supersededAt != nil }) != true {
@@ -448,7 +640,6 @@ private struct SelectionRevisions {
             let conflict = reason == .identity ? visits.conflicts.first : nil
             let installs = complete || inherited || visits.interrupted || conflict != nil
                 || (reason == .observation && visits.compatible.count > 1)
-            var previous = checks
             var firstInstalled = false
             for position in visits.compatible {
                 let read = reads[position]
@@ -456,22 +647,18 @@ private struct SelectionRevisions {
                     if complete { throw DuskError.incompatible }
                     continue
                 }
-                // Two aliases can fail on different facts and leave one
-                // identity hold. A compatible pending result may never have
-                // replaced the previous proof of a shared delivery.
+                // A disputed pending read may or may not have been installed.
+                // Later stored status cannot settle which visit changed it.
                 if !complete && (reason == .identity || visits.interrupted || reason == .prerequisiteLimit)
-                    && sharedDelivery(in: read) { continue }
-                guard installs else { continue }
-                if read.prerequisites.contains(where: { check in
-                    if position == first && possiblePending.contains(check.requirement) { return false }
-                    if listed.contains(check.requirement) && !check.verified { return false }
-                    return !previous.contains { $0.requirement == check.requirement && $0.verified == check.verified }
-                }) {
-                    advances.insert(position)
+                    && sharedDelivery(in: read) {
+                    disputedPending.insert(position)
+                    continue
                 }
-                previous = read.prerequisites
+                guard installs else { continue }
+                if read.prerequisites.contains(where: changesCheck) { advances.insert(position) }
                 try accept(read)
                 installed = true
+                for check in read.prerequisites { installedAt[check.requirement] = position }
                 if position == first { firstInstalled = true }
             }
             // A hold can clear on the first visit and recur at a later one.
@@ -485,51 +672,127 @@ private struct SelectionRevisions {
             }
         }
 
+        // The capacity hold blocks confirmation, but a proved amendment can
+        // still replace a pending check in the retained selection.
+        if !installed, direct, reason == .prerequisiteLimit, priorHold == reason,
+           case .refresh(let request) = change,
+           let read = reads.first, choice.matchesTarget(read), respectsPins(read) {
+            let supplied = request.requirements ?? []
+            let proved = !supplied.isEmpty && supplied.allSatisfy { term in
+               guard let key = try? GitHubItem(term.issue).key,
+                     let check = read.prerequisites.first(where: { $0.requirement == key }),
+                     check.verified, let delivery = check.delivery, let item = term.delivery,
+                     let head = term.head, let normalized = try? GitHubItem(item).key
+               else { return false }
+               return delivery.item == normalized && delivery.head == head
+            }
+            let reopening = supplied.isEmpty && read.prerequisites.contains { check in
+                !check.verified && checks.contains(where: {
+                    $0.requirement == check.requirement && $0.verified
+                }) && pins[check.requirement]?.head != nil
+            }
+            if proved || reopening {
+                try accept(read)
+                installed = true
+            }
+        }
         if !installed, let read = confirmed {
-            if read.prerequisites.contains(where: { check in
-                if listed.contains(check.requirement) && !check.verified { return false }
-                return !checks.contains { $0.requirement == check.requirement && $0.verified == check.verified }
-            }) { changed = true }
+            if read.prerequisites.contains(where: changesCheck) { changed = true }
             try accept(read)
         }
         // Related issue reads can follow a successful visit in the same receipt.
-        if relatedBlockers(item, for: choice, reduced: reduced) { changed = true }
+        let related = relatedBlockers(item, for: choice, reduced: reduced, resumeOrder: resumeOrder)
+        if related.definite || related.possible {
+            if related.definite { changed = true }
+            relatedUpdates += 1
+        }
+        let applicable = reads.filter(choice.matchesTarget)
+        if reduced {
+            for check in applicable.flatMap(\.prerequisites)
+                where !check.verified && possiblePending.contains(check.requirement)
+                    && issues[check.requirement] == check.issueID && retainedPending[check.requirement] == nil {
+                retainedPending[check.requirement] = check
+            }
+        }
+        if !complete, case .refresh(let request) = change, request.selection == id,
+           let supplied = request.requirements, let read = reads.first,
+           read.target.repository == choice.target.repository,
+           read.target.pullID == choice.target.pullID, read.target.number == choice.target.number,
+           retainNomination(read, choice: choice, supplied: supplied) {
+            changed = true
+        }
         if !complete {
-            if direct, let progress = item.interruptedIssues?[id], progress.samePull(as: choice) {
+            if let progress = item.interruptedIssues?[id], progress.samePull(as: choice),
+               direct || reduced {
                 // A detail can bind an existing blocker. Only the listing
                 // can add one, and a conflict keeps the earlier identity.
-                for (key, detail) in progress.dependencies where pins[key] == nil {
-                    guard issues[key] == detail.issueID
-                            || (issues[key] == nil && checks.contains { $0.requirement == key })
-                    else { continue }
-                    issues[key] = detail.issueID
-                    pins[key] = detail.delivery
+                let supplied: [Requirement]
+                if case .refresh(let request) = change, request.selection == id {
+                    supplied = request.requirements ?? []
+                } else {
+                    supplied = []
+                }
+                for (key, detail) in progress.dependencies {
+                    if let delivery = detail.delivery,
+                       (choice.candidate.requirements + supplied).contains(where: { term in
+                           guard let item = term.delivery else { return false }
+                           return (try? GitHubItem(term.issue).key) == key
+                               && (try? GitHubItem(item).key) == delivery.item
+                       }), bindPending(key, issue: detail.issueID, delivery: delivery, for: choice) {
+                        changed = true
+                    } else if pins[key] == nil, issues[key] == detail.issueID
+                                || (issues[key] == nil && checks.contains { $0.requirement == key }) {
+                        if issues[key] == nil { issues[key] = detail.issueID; changed = true }
+                    }
                 }
             }
             // An uncertain visit can reopen an existing check. New keys
             // need a listing on the linked issue, checked above.
-            if !installed {
-                let possible = visits?.compatible ?? reads.indices.filter {
+            if !installed || !disputedPending.isEmpty {
+                let possible = installed ? disputedPending.sorted() : visits?.compatible ?? reads.indices.filter {
                     !direct && reason == nil && committed && choice.matchesTarget(reads[$0])
                 }
                 for position in possible where respectsPins(reads[position]) {
                     for check in reads[position].prerequisites where check.outcome == .mergedDelivery && !check.verified {
-                        if checks.contains(where: { $0.requirement == check.requirement }) {
-                            possiblePending.insert(check.requirement)
+                        let key = check.requirement
+                        if let later = installedAt[key], position <= later { continue }
+                        if let old = checks.first(where: { $0.requirement == key }) {
+                            // A later identity hold cannot pay for installing an earlier regression.
+                            if old.verified, disputedPending.contains(position), !possiblePending.contains(key) {
+                                pendingNeedsUpdate.insert(key)
+                            } else if !disputedPending.contains(position), advances.contains(position)
+                                        || (positions == 1 && changed) {
+                                pendingNeedsUpdate.remove(key)
+                            }
+                            possiblePending.insert(key)
                         }
                     }
                 }
             }
         }
         // A reduced refusal names only the selections it actually changed.
-        // Only count a repeat as unchanged when one complete visit
-        // accounts for the result and no related edit can intervene.
+        // A peer's independent read does not turn this selection's repeat into an update.
         let required = reduced ? 1 : max(advances.count, changed ? 1 : 0)
-        let single = positions == 1 && reads.count == 1 && listed.isEmpty && item.interruptedIssues?.isEmpty != false
-        let unchanged = single && required == 0 && confirmed.map(repeats) == true
+        let single = positions == 1 && applicable.count == 1 && listed.isEmpty && !related.possible
+            && item.interruptedIssues?.values.contains(where: { $0.sameIssue(as: choice) }) != true
+        // An omitted visit can leave a recovery between two recorded failures.
+        let noTargetRead = !reads.contains(where: choice.matchesTarget)
+        let failedRead: FailedRead? = if let reason, noTargetRead,
+                                         direct || item.rechecked.contains(id) {
+            FailedRead(reason: reason, digest: digest, checks: checks, listedChecks: listedChecks,
+                       possiblePending: possiblePending, retainedPending: retainedPending,
+                       pendingNeedsUpdate: pendingNeedsUpdate, issues: issues, pins: pins)
+        } else {
+            nil
+        }
+        let repeatedFacts = failedRead != nil && failedRead == lastFailed
+        let repeatedFailure = !omitted && reason != nil && reason == priorHold && noTargetRead
+            && repeatedFacts
+        let unchanged = required == 0 && (repeatedFailure || (single && confirmed.map(repeats) == true))
         try allowUpdates(unchanged ? 0 : positions)
         minimum += required
         lastConfirmed = single ? confirmed : nil
+        lastFailed = failedRead
     }
 }
 
@@ -550,12 +813,13 @@ private struct ReceiptSequence {
                             prerequisites: [Check], admittedAt: Int)] = [:]
     var projects: [ProjectSettings] = []
     var selected: [UUID: Int] = [:]
-    var missingResumeHolds = Set<UUID>()
     var priorHolds: [UUID: DuskError] = [:]
     var revisions: [UUID: SelectionRevisions] = [:]
     var dependencies: [UUID: [String: Int]] = [:]
     var selectionGrants: [UUID: Grant] = [:]
     var selectionUses: [UUID: [Int]] = [:]
+    // Candidate proof terms change only after a successful pre-admission refresh.
+    var selectionTerms: [UUID: [(revision: Int, terms: [Requirement])]] = [:]
 
     // A refusal may arrive after a concurrent write. Keep the permission
     // counters at each source revision and date changes by receipt order.
@@ -608,6 +872,12 @@ private struct ReceiptSequence {
         // A single visit either returned a result or stopped partway.
         // Delegated lookups can reach the same target in different positions.
         if let interrupted = item.interruptedIssues, !interrupted.isEmpty {
+            for (id, progress) in interrupted {
+                if let choice = selections[id], selected[id, default: .max] <= item.sourceRevision,
+                   progress.repository != choice.target.repository {
+                    throw DuskError.incompatible
+                }
+            }
             switch change {
             case .resume:
                 for id in interrupted.keys {
@@ -621,11 +891,6 @@ private struct ReceiptSequence {
             }
         }
         try checkFetches(item, change: change)
-        for id in missingResumeHolds {
-            // A later loss cannot explain an earlier missing result.
-            guard item.selection != id, item.holds[id.uuidString] == nil,
-                  item.confirmations?[id]?.fetchStarted == nil else { throw DuskError.incompatible }
-        }
         var visits: [UUID: PeerVisits] = [:]
         let uncertain = try record(change, reply: reply, item: item, visits: &visits)
         for (id, peer) in visits where !checked.contains(id.uuidString) {
@@ -638,6 +903,12 @@ private struct ReceiptSequence {
                 revisions[id]?.recordEligibility(at: revision)
             }
         }
+        let resumeOrder: [Selection]
+        if case .resume = change, reply.kind == .committed {
+            resumeOrder = item.rechecked.compactMap { selections[$0] }
+        } else {
+            resumeOrder = []
+        }
         for id in item.rechecked + [item.selection].compactMap({ $0 }) {
             guard let choice = selections[id] else { throw DuskError.incompatible }
             recordDependencies(item, for: choice)
@@ -649,13 +920,19 @@ private struct ReceiptSequence {
             guard let original = admissions[id] else { continue }
             if revisions[id] == nil {
                 let read = item.observations.first
-                revisions[id] = SelectionRevisions(minimum: original.revision, maximum: original.revision,
-                                                   checks: original.prerequisites, digest: read?.issue?.digest,
-                                                   lastConfirmed: read)
+                revisions[id] = SelectionRevisions(revision: original.revision,
+                                                   prerequisites: original.prerequisites,
+                                                   digest: read?.issue?.digest, confirmed: read,
+                                                   admissionAssessmentOrder: item.confirmations?[id]?.assessment)
             } else {
-                let reduced = reply.kind != .committed && item.sourceRevision < revision - 1
+                let reduced = reducedRefusal(reply, change: change, item: item)
                 try revisions[id]?.observe(item, change: change, choice: choice, committed: reply.kind == .committed,
-                                           priorHold: prior, reduced: reduced, visits: visits[id])
+                                           priorHold: prior, reduced: reduced, visits: visits[id],
+                                           resumeOrder: resumeOrder)
+            }
+            if reply.kind == .committed, let order = item.confirmations?[id]?.assessment,
+               case .recordAssessment = change {
+                revisions[id]?.admissionAssessmentOrder = order
             }
             revisions[id]?.recordEligibility(at: revision)
         }
@@ -664,14 +941,43 @@ private struct ReceiptSequence {
             revision: revision, request: request, observedAt: item.observedAt,
             sourceRevision: item.sourceRevision, task: item.task, selection: item.selection,
             rechecked: item.rechecked, gap: item.gap)
-        return SelectionReceipt(reference: reference, change: change, reply: reply, item: item, uncertainPeers: uncertain)
+        return SelectionReceipt(reference: reference, change: change, reply: reply, item: item,
+                                uncertainPeers: uncertain)
+    }
+
+    private func reducedRefusal(_ reply: Reply, change: Change, item: Evidence) -> Bool {
+        guard reply.kind == .refused else { return false }
+        if item.sourceRevision < revision - 1 { return true }
+        // A delegated grant can expire between discovery and commit without another write.
+        if case .select(let input) = change, input.grant != nil {
+            return reply.message == DuskError.authority.rawValue
+        }
+        return false
     }
 
     private mutating func record(_ change: Change, reply: Reply, item: Evidence,
                                  visits: inout [UUID: PeerVisits]) throws -> Set<UUID> {
         let committed = reply.kind == .committed
         let reference = reply.reference
-        if committed || item.selection != nil, let expected = change.expected {
+        // Resume can change a selection's hold before a lookup leaves a keyed
+        // progress record. A carried hold does not prove another lookup ran.
+        let newResumeHold: Bool
+        if case .resume = change {
+            newResumeHold = item.rechecked.contains { id in
+                guard let reason = item.holds[id.uuidString] else { return false }
+                return priorHolds[id] != reason
+            }
+        } else {
+            newResumeHold = false
+        }
+        // A failed lookup can retain its source even when reduction removes
+        // the completed observation. Validate the request at that source.
+        let reachedDiscovery = item.selection != nil || !item.observations.isEmpty || item.gap != nil
+            || item.interruptedIssues?.isEmpty == false || newResumeHold
+        if reachedDiscovery, let expected = change.expected {
+            guard expected == sources[item.sourceRevision].expected else { throw DuskError.incompatible }
+        }
+        if committed, let expected = change.expected {
             guard expected.history == portfolio.history, expected.settings == settings, expected.authority == authority
             else { throw DuskError.incompatible }
         }
@@ -691,7 +997,13 @@ private struct ReceiptSequence {
                           original.admittedAt <= item.sourceRevision else { throw DuskError.incompatible }
                 }
             }
-            if item.selection == nil && !committed { return }
+            if item.selection == nil && !committed {
+                if let id = selection, item.rechecked.contains(id), priorHolds[id] != nil,
+                   item.interruptedIssues?[id] != nil, item.holds[id.uuidString] == nil {
+                    throw DuskError.incompatible
+                }
+                return
+            }
             guard let id = item.selection, selection == nil || selection == id,
                   task == nil || task == item.task, item.sourceRevision == revision - 1,
                   selected[id] != nil, let choice = selections[id], item.observations.count <= 1
@@ -704,6 +1016,11 @@ private struct ReceiptSequence {
             } else {
                 guard let read = item.observations.first, choice.matchesTarget(read) else { throw DuskError.incompatible }
                 try checkPrerequisites(read, for: id)
+                switch change {
+                case .refresh: break
+                default:
+                    try checkVerifiedInputs(read, supplied: [], choice: choice, source: item.sourceRevision)
+                }
                 // A successful read can still precede a separate refusal.
                 // Refresh has no further decision after reconciliation.
                 if !committed {
@@ -739,6 +1056,12 @@ private struct ReceiptSequence {
                   !committed || (item.sourceRevision == revision - 1 && Set(item.rechecked) == Set(selected.keys))
             else { throw DuskError.incompatible }
             if committed { try checkResume(item) }
+            for read in item.observations {
+                for id in item.rechecked {
+                    guard let choice = selections[id], choice.matchesTarget(read) else { continue }
+                    try checkVerifiedInputs(read, supplied: [], choice: choice, source: item.sourceRevision)
+                }
+            }
         case .select(let input):
             guard item.task == nil, committed || item.selection == nil else { throw DuskError.incompatible }
             let uncertain = try checkChoice(input, reply: reply, item: item, visits: &visits)
@@ -750,7 +1073,18 @@ private struct ReceiptSequence {
                 || item.interruptedIssues?.isEmpty == false {
                 guard selected[input.selection, default: .max] <= item.sourceRevision,
                       let choice = selections[input.selection] else { throw DuskError.incompatible }
-                if input.requirements != nil { try checkAmendment(input, for: choice, item: item) }
+                if let read = item.observations.first {
+                    guard item.observations.count == 1,
+                          let project = project(choice.project, at: item.sourceRevision),
+                          matches(choice.candidate, read, in: project) else { throw DuskError.incompatible }
+                }
+                if input.requirements != nil {
+                    try checkAmendment(input, for: choice, item: item)
+                }
+                if let read = item.observations.first {
+                    try checkVerifiedInputs(read, supplied: input.requirements ?? [],
+                                            choice: choice, source: item.sourceRevision)
+                }
             }
             try direct(selection: input.selection)
         case .authorizeAdmission(let input): try direct(selection: input.scope.selection)
@@ -849,6 +1183,18 @@ private struct ReceiptSequence {
             }
         case .refresh(let input):
             guard reference == input.selection.uuidString else { throw DuskError.incompatible }
+            if admissions[input.selection] == nil, let proofs = input.requirements,
+               var terms = selectionTerms[input.selection]?.last?.terms {
+                for proof in proofs {
+                    guard let key = try? GitHubItem(proof.issue).key else { throw DuskError.incompatible }
+                    if let index = terms.firstIndex(where: { (try? GitHubItem($0.issue).key) == key }) {
+                        terms[index] = proof
+                    } else {
+                        terms.append(proof)
+                    }
+                }
+                selectionTerms[input.selection, default: []].append((revision, terms))
+            }
         case .recordAssessment(let input):
             guard reference == input.record.task.uuidString else { throw DuskError.incompatible }
         }
@@ -898,10 +1244,9 @@ private extension ReceiptSequence {
             } else if item.holds[id.uuidString] != nil {
                 if reads.isEmpty && item.interruptedIssues?[id] == nil { failures += 1 }
             } else {
-                // A surviving restriction can support a missing reason.
-                // It supplies no detection time and no evidence of recovery.
-                guard choice.gap != nil else { throw DuskError.incompatible }
-                missingResumeHolds.insert(id)
+                // The writer records a reason for each failed resume lookup.
+                // An earlier restriction cannot stand in for that result.
+                throw DuskError.incompatible
             }
         }
         guard unmatched >= 0, unmatched <= failures else { throw DuskError.incompatible }
@@ -955,6 +1300,33 @@ private extension ReceiptSequence {
         }
     }
 
+    /// A verified delivery needs terms available when the read began.
+    /// An installed headed delivery can be checked again without new terms.
+    func checkVerifiedInputs(_ read: ReviewObservation, terms: [Requirement],
+                             pins: [String: Check.Delivery] = [:]) throws {
+        for check in read.prerequisites where check.outcome == .mergedDelivery && check.verified {
+            guard let delivery = check.delivery, let head = delivery.head else {
+                throw DuskError.incompatible
+            }
+            let installed = pins[check.requirement]
+            let headed = installed?.item == delivery.item && installed?.head == head
+            let supplied = terms.contains { term in
+                guard let item = term.delivery else { return false }
+                return (try? GitHubItem(term.issue).key) == check.requirement
+                    && (try? GitHubItem(item).key) == delivery.item && term.head == head
+            }
+            guard headed || supplied else { throw DuskError.incompatible }
+        }
+    }
+
+    func checkVerifiedInputs(_ read: ReviewObservation, supplied: [Requirement],
+                             choice: Selection, source: Int) throws {
+        let terms = selectionTerms[choice.id]?.last(where: { $0.revision <= source })?.terms
+            ?? choice.candidate.requirements
+        let pins = revisions[choice.id]?.checkpoint(at: source)?.pins ?? [:]
+        try checkVerifiedInputs(read, terms: terms + supplied, pins: pins)
+    }
+
     /// A refresh can supply proof for a new blocker. The accepted keys
     /// stay fixed even when a later read cannot verify their deliveries.
     mutating func checkAmendment(_ request: Refresh, for choice: Selection, item: Evidence) throws {
@@ -986,8 +1358,22 @@ private extension ReceiptSequence {
             guard proof.outcome == .mergedDelivery, let key = try? GitHubItem(proof.issue).key,
                   let pull = proof.delivery, let delivery = try? GitHubItem(pull).key, let head = proof.head,
                   !accepted.prerequisites.contains(where: { $0.requirement == key }),
-                  basis.permits(key, delivery: delivery, head: head)
+                  basis.permits(key, delivery: delivery, head: head, revision: prior,
+                                retained: Set(choice.observation.prerequisites.map(\.requirement)))
             else { throw DuskError.incompatible }
+            // A failed lookup can still identify the queried delivery. It
+            // must belong to this request, even when the proof was reduced.
+            if let progress = item.interruptedIssues?[choice.id],
+               let detail = progress.dependencies[key] {
+                if let observed = detail.delivery, observed.item != delivery { throw DuskError.incompatible }
+                if let failed = detail.failedItem, failed != delivery { throw DuskError.incompatible }
+                if let expected = detail.rejectedHead, expected != head { throw DuskError.incompatible }
+            }
+            if let check = returned.first(where: { $0.requirement == key }),
+               let observed = check.delivery {
+                guard observed.item == delivery, !check.verified || observed.head == head
+                else { throw DuskError.incompatible }
+            }
             // When reconciliation fails the observation can be partial.
             if reconciled {
                 // A verified delivery stays pinned even if its issue reopens.
@@ -1175,30 +1561,115 @@ private extension ReceiptSequence {
         }
     }
 
+    /// The failed candidate overwrites an earlier target mismatch. The writer
+    /// then applies completed issue listings, which can restore an identity hold.
+    /// Delivery details apply only to the pull that supplied them.
+    func canConflict(with choice: Selection, in item: Evidence, candidates: [Candidate],
+                     interrupted: ObservationProgress?, allowNomination: Bool) -> Bool {
+        let prior = revisions[choice.id]
+        var identities = prior?.issues ?? [:]
+        var deliveries = prior?.pins ?? [:]
+        for check in prior?.checks ?? [] {
+            if identities[check.requirement] == nil { identities[check.requirement] = check.issueID }
+            if deliveries[check.requirement] == nil { deliveries[check.requirement] = check.delivery }
+        }
+        func conflicts(_ key: String, issue: String?, delivery: Check.Delivery? = nil) -> Bool {
+            if let issue, let known = identities[key], known != issue { return true }
+            if let delivery, let known = deliveries[key] {
+                return known.item != delivery.item || known.conflicts(with: delivery)
+            }
+            return false
+        }
+        for (position, read) in item.observations.enumerated() {
+            let own = read.target.repository == choice.target.repository && read.target.pullID == choice.target.pullID
+            guard read.target.repository == choice.target.repository, let issue = read.issue,
+                  issue.id == choice.target.issueID, issue.number == choice.observation.issue?.number
+            else { continue }
+            for (index, check) in read.prerequisites.enumerated() {
+                let listed = item.listed(at: position, check: index)
+                // An absent mask leaves listing membership unresolved. A zero
+                // bit rules it out, even when the read names the same issue.
+                guard listed != false else { continue }
+                let nominated = own && choice.matchesTarget(read)
+                    && candidates[position].requirements == choice.candidate.requirements
+                if conflicts(check.requirement, issue: check.issueID) {
+                    return true
+                }
+                // An unmasked check can be the earlier native listing when
+                // this read names the same issue. A zero bit rules it out.
+                if listed == true || (listed == nil && (check.outcome == .mergedDelivery
+                    || (check.outcome == nil && check.issueID != nil)))
+                    || (own && choice.matchesTarget(read)) {
+                    identities[check.requirement] = identities[check.requirement] ?? check.issueID
+                    if nominated { deliveries[check.requirement] = deliveries[check.requirement] ?? check.delivery }
+                }
+            }
+        }
+        if let interrupted {
+            if interrupted.sameIssue(as: choice),
+               interrupted.blockers.contains(where: { conflicts($0.key, issue: $0.value) }) { return true }
+            if interrupted.samePull(as: choice),
+               interrupted.dependencies.contains(where: {
+                   conflicts($0.key, issue: $0.value.issueID,
+                             delivery: allowNomination ? $0.value.delivery : nil)
+               }) { return true }
+        }
+        // Before admission the receipt sequence does not have a charged observation as a baseline.
+        // Leave an unresolved identity possible if an applicable read could have supplied it.
+        guard prior == nil else { return false }
+        return interrupted.map {
+            ($0.sameIssue(as: choice) && !$0.blockers.isEmpty)
+                || ($0.samePull(as: choice) && !$0.dependencies.isEmpty)
+        } ?? false
+    }
+
     /// A delegated search stops at the first failure. A bare number can
     /// resolve through a reverse link. An explicit PR fixes the pull number.
-    func checkInterruption(_ candidate: Candidate, in project: Project, item: Evidence, mayReduce: Bool) throws {
+    func checkInterruption(_ candidate: Candidate, candidates: [Candidate], in project: Project,
+                           item: Evidence, mayReduce: Bool) throws {
         // A retry can explain a missing visit or retain a prior restriction.
         // A carried fingerprint cannot supply a new cause for the failure.
         for id in item.rechecked {
-            guard let reason = item.holds[id.uuidString], reason != item.gap,
-                  let choice = selections[id], choice.project == project.id,
+            guard let choice = selections[id], choice.project == project.id,
                   selected[id, default: .max] <= item.sourceRevision else { continue }
             let progress = item.interruptedIssues?[id]
             let known = choice.candidate.numbers.union(choice.observation.numbers)
             guard progress != nil || !known.isDisjoint(with: candidate.numbers) else { continue }
+            guard let reason = item.holds[id.uuidString] else {
+                // A newer selection update can retain the old proposal's
+                // listed blocker without carrying its failed lookup's hold.
+                if mayReduce, item.sourceRevision < revision - 1,
+                   priorHolds[id] == nil,
+                   let progress, progress.sameIssue(as: choice),
+                   let order = progress.issueReadOrder,
+                   let state = revisions[id],
+                   (state.checkpoint(at: item.sourceRevision).map { source in
+                       state.minimum > source.minimum || state.relatedUpdates > source.relatedUpdates
+                           || state.admissionAssessmentOrder.map { $0 > order } == true
+                   } ?? (admissions[id].map { admission in
+                       admission.admittedAt > item.sourceRevision
+                           && state.admissionAssessmentOrder.map { $0 > order } == true
+                   } ?? false)),
+                   progress.blockers.contains(where: { key, issue in
+                       !state.checks.contains(where: { $0.requirement == key })
+                           && state.listedChecks[key] == nil && state.retainedPending[key] == nil
+                           && (state.issues[key] == nil || state.issues[key] == issue)
+                           && choice.observation.prerequisites.contains {
+                               $0.requirement == key && $0.issueID == issue && $0.outcome == .mergedDelivery
+                           }
+                   }) {
+                    continue
+                }
+                if item.confirmations?[id]?.fetchStarted == nil { throw DuskError.incompatible }
+                continue
+            }
+            guard reason != item.gap else { continue }
             if mayReduce && priorHolds[id] == reason { continue }
             if reason == .prerequisiteLimit && choice.gap == reason { continue }
-            // A listing or a dependency can conflict with a retained ID.
-            // Reduction can also keep a restriction on a disputed proof.
-            let related = item.observations.contains {
-                $0.target.repository == choice.target.repository && $0.issue?.id == choice.target.issueID
-                    && $0.issue != nil && $0.issue?.number == choice.observation.issue?.number
-                    && $0.prerequisites.contains { $0.issueID != nil }
+            if reason == .identity && canConflict(with: choice, in: item, candidates: candidates, interrupted: progress,
+                                                  allowNomination: candidate.requirements == choice.candidate.requirements) {
+                continue
             }
-            if reason == .identity && (related
-                || (progress?.sameIssue(as: choice) == true && progress?.blockers.isEmpty == false)
-                || (progress?.samePull(as: choice) == true && progress?.dependencies.isEmpty == false)) { continue }
             if mayReduce && reason == .observation && (progress?.samePull(as: choice) == true
                 || item.observations.contains(where: choice.matchesTarget)) { continue }
             throw DuskError.incompatible
@@ -1248,7 +1719,7 @@ private extension ReceiptSequence {
         }
     }
 
-    func checkChoice(_ input: Choice, reply: Reply, item: Evidence,
+    mutating func checkChoice(_ input: Choice, reply: Reply, item: Evidence,
                      visits: inout [UUID: PeerVisits]) throws -> Set<UUID> {
         let committed = reply.kind == .committed
         let reads = item.observations
@@ -1262,8 +1733,7 @@ private extension ReceiptSequence {
         guard input.expected == basis.expected, let project = project(input.project, at: source)
         else { throw DuskError.incompatible }
 
-        let reduced = !committed && (source != revision - 1
-            || (input.grant != nil && reply.message == DuskError.authority.rawValue))
+        let reduced = reducedRefusal(reply, change: .select(input), item: item)
 
         func available(_ grant: Grant) -> Bool {
             // Discovery and commit have their own clocks. An interrupted
@@ -1295,6 +1765,9 @@ private extension ReceiptSequence {
               (reads.count < candidates.count) == (!committed && item.gap != nil),
               zip(candidates, reads).allSatisfy({ matches($0, $1, in: project) })
         else { throw DuskError.incompatible }
+        for (candidate, read) in zip(candidates, reads) {
+            try checkVerifiedInputs(read, terms: candidate.requirements)
+        }
         // A completed choice resolves every eligible number. A retry can
         // stop before reaching a designation its earlier attempt resolved.
         func alternatives(to named: Grant, scope: SelectionScope) -> [Grant] {
@@ -1370,7 +1843,8 @@ private extension ReceiptSequence {
             }
         }
         if reads.count < candidates.count {
-            try checkInterruption(candidates[reads.count], in: project, item: item, mayReduce: reduced || possibleRetry)
+            try checkInterruption(candidates[reads.count], candidates: candidates, in: project,
+                                  item: item, mayReduce: reduced || possibleRetry)
         }
         // A writer that reduces a stale or expired proposal can retain
         // edits and restrictions. It never transfers a successful fetch.
@@ -1414,6 +1888,7 @@ private extension ReceiptSequence {
               }), !records.selections.contains(where: {
                   selected[$0.id] != nil && $0.project == project.id && $0.observation.overlaps(value)
               }) else { throw DuskError.incompatible }
+        selectionTerms[id, default: []].append((revision, winner.requirements))
         guard let (named, scope) = delegation else {
             guard choice.grant == nil else { throw DuskError.incompatible }
             return []
@@ -1492,6 +1967,8 @@ private struct SelectionHistory {
         // A stale proposal can impose a real hold. Its sample cannot date a
         // loss across an intervening check, even if both show the same second.
         let current = item.sourceRevision >= lastRevision
+        // A failed lookup can bind a new fact without restoring coverage.
+        // The existing loss date survives until a credible recovery.
         let datesLoss = held == nil && current && item.observedAt >= latestSample
         lastRevision = ref.revision
         latestSample = max(latestSample, item.observedAt)

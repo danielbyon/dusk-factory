@@ -94,6 +94,325 @@ private struct Sample {
     }
 }
 
+@Suite struct ReportingAdmissionSourceBoundaries {
+    @Test func aPendingSelectionCanRetainAnEarlierInterruptedListing() throws {
+        var local = try AdmissionFixture()
+        try local.register()
+        try local.select()
+        let first = try local.selection
+        let issue = try #require(first.observation.issue)
+        let earlier = AdmissionFixture.visitBlocker
+        let later = AdmissionFixture.amendment(24)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.issue = issue
+            partial.issueReadOrder = 120
+            partial.blockers[earlier.pending.requirement] = "issue-23"
+            partial.failedDetails[earlier.pending.requirement] = (issueID: "issue-23", order: 121)
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(.refresh(.init(selection: first.id))).decide()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.issue = issue
+            listing.issueReadOrder = 125
+            listing.blockers[later.pending.requirement] = "issue-24"
+            progress = listing
+            read.prerequisites = first.observation.prerequisites + [later.pending]
+            return read
+        })
+        local.time = 125
+        let added = try local.submit(.refresh(.init(selection: first.id)))
+        try #require(added.kind == .committed)
+        try #require(local.selection.revision == 2)
+        guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(reduced)
+        try #require(reduced.kind == .refused && saved.interruptedIssues?[first.id] != nil)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == earlier.pending.requirement && !$0.verified
+        })
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == later.pending.requirement && !$0.verified
+        })
+        try #require(saved.holds[first.id.uuidString] == nil)
+        let pendingRevision = try local.selection.revision
+        local.time = 135
+        local.supplyPrerequisites(first.observation.prerequisites + [earlier.verified, later.verified])
+        let proved = try local.submit(.refresh(.init(selection: first.id, revision: pendingRevision,
+                                                    requirements: [earlier.proof, later.proof])))
+        try #require(proved.kind == .committed)
+        let admission = try local.allowAdmission()
+        try #require(local.submit(.admit(admission)).kind == .committed)
+        try local.checkReceiptViews()
+    }
+
+    @Test func aLaterReassessmentCanSupersedeAnInterruptedListing() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        local.time = 105
+        local.repository = AdmissionFixture.stub(title: "Changed")
+        try local.refresh()
+        local.time = 110
+        local.repository = AdmissionFixture.stub()
+        try local.refresh()
+        let sourceRevision = try local.selection.revision
+        let grant = try local.delegate([AdmissionFixture.item])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.issue = linked
+            partial.issueReadOrder = 120
+            partial.blockers[blocker.requirement] = "issue-23"
+            partial.failedDetails[blocker.requirement] = (issueID: "issue-23", order: 121)
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.issue = try #require(read.issue)
+            sample.issueReadOrder = 130
+            progress = sample
+            return read
+        })
+        local.time = 125
+        try local.refresh()
+        try #require(local.selection.revision == sourceRevision)
+        let relay = try local.relay(.noImpact)
+        try local.fixture.reference.retainTurn(relay.record)
+        try #require(local.submit(.recordAssessment(relay)).kind == .committed)
+        guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(reduced)
+        try #require(reduced.kind == .refused && saved.interruptedIssues?[first.selection] != nil)
+        try #require(saved.holds[first.selection.uuidString] == nil)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == blocker.requirement && !$0.verified
+        })
+        try local.checkReceiptViews()
+    }
+
+    @Test func anIndependentDetailCannotListABlockerBeforeItsNativeRead() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let old = AdmissionFixture.amendment(23)
+        let later = AdmissionFixture.amendment(24)
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [old.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        local.time = 115
+        let normal = AdmissionFixture.stub()
+        local.repository = normal
+        try local.select(Candidate(item: AdmissionFixture.pull(8).item,
+                                   requirements: [later.proof]))
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            let peer = read.target.number == 8
+            if peer {
+                var detail = ObservationProgress(repository: 99, pullID: read.target.pullID, number: 8)
+                detail.issue = linked
+                detail.issueReadOrder = 120
+                var dependency = ObservationProgress.Dependency(issueID: "issue-24", closed: false)
+                dependency.readOrder = 121
+                detail.dependencies[later.pending.requirement] = dependency
+                progress = detail
+            }
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [old.pending]
+                                                    + (peer ? [later.pending] : []))
+        })
+        local.time = 120
+        let independent = try local.submit(.refresh(.init(selection: try #require(
+            local.records.selections.first { $0.target.number == 8 }).id)))
+        let independentEvidence = try local.choiceEvidence(independent)
+        try #require(independent.kind == .refused && independentEvidence.nativeBlockers == nil)
+        try #require(independentEvidence.observations.first?.prerequisites.contains {
+            $0.requirement == later.pending.requirement && !$0.verified
+        } == true)
+        try #require(local.selection.revision == 2)
+        try #require(local.selection.observation.prerequisites.allSatisfy {
+            $0.requirement != later.pending.requirement
+        })
+        local.time = 125
+        local.supplyPrerequisites(first.prerequisites + [old.verified])
+        let proof = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                    requirements: [old.proof])))
+        try #require(proof.kind == .committed)
+        try #require(local.selection.revision == 3)
+        local.time = 130
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.issue = linked
+            listing.issueReadOrder = 130
+            listing.blockers[later.pending.requirement] = "issue-24"
+            progress = listing
+            read.prerequisites = first.prerequisites + [old.verified, later.pending]
+            return read
+        })
+        let listed = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(listed.kind == .committed)
+        try #require(local.choiceEvidence(listed).observations.first?.prerequisites.contains {
+            $0.requirement == later.pending.requirement && !$0.verified
+        } == true)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == later.pending.requirement && !$0.verified
+        })
+        try local.checkReceiptViews()
+    }
+
+    @Test func anInitialVerifiedDeliveryRequiresItsOwnTerms() throws {
+        var sourced = try AdmissionFixture()
+        try sourced.admitWithDelivery()
+        try #require(sourced.selection.observation.prerequisites.first?.verified == true)
+        try sourced.checkReceiptViews()
+
+        var unsourced = try AdmissionFixture()
+        try unsourced.admitWithDelivery(proofInput: false)
+        try #require(unsourced.selection.observation.prerequisites.first?.verified == true)
+        #expect(throws: DuskError.incompatible) { try unsourced.checkReceiptViews() }
+    }
+
+    @Test func repeatAdmissionCannotVerifyAHeadlessBlocker() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let task = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(task.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.observation.prerequisites.last?.verified == false)
+        try local.checkReceiptViews()
+        local.time = 120
+        local.supplyPrerequisites(task.prerequisites + [blocker.verified])
+        let admission = try Admission(expected: local.expected, selection: task.selection,
+                                      revision: local.selection.revision, grant: task.admissionGrant)
+        let repeated = try local.submit(.admit(admission))
+        let saved = try local.choiceEvidence(repeated)
+        try #require(saved.observations.count == 1)
+        try #require(local.selection.observation.prerequisites.last?.verified == true)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func aPreadmissionProofCannotBeBorrowedFromItsFinalCandidate() throws {
+        var local = try AdmissionFixture()
+        let proof = AdmissionFixture.amendment(22)
+        local.supplyPrerequisites([proof.pending])
+        try local.register()
+        try local.select()
+        let selection = try local.selection
+        local.supplyPrerequisites([proof.verified])
+        let amendment = try local.submit(.refresh(.init(selection: selection.id,
+                                                        revision: selection.revision,
+                                                        requirements: [proof.proof])))
+        try #require(amendment.kind == .committed)
+        try #require(local.selection.observation.prerequisites.first?.verified == true)
+        let admission = try local.allowAdmission()
+        try #require(local.submit(.admit(admission)).kind == .committed)
+        try local.checkReceiptViews()
+        let altered = Change.refresh(.init(selection: selection.id))
+        try local.replaceReceiptCommand(amendment, with: altered)
+        try #require(try Wire.encode(local.receiptCommand(amendment)) == Wire.encode(altered))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func aReducedDirectReadMustKeepTheExistingRestriction() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let issue = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.issue = issue
+            partial.issueReadOrder = 110
+            partial.blockers[blocker.requirement] = "issue-23"
+            partial.failedDetails[blocker.requirement] = (issueID: "issue-23", order: 111)
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection))).decide()
+        try local.loseSelection(at: 125)
+        guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(reduced)
+        try #require(reduced.kind == .refused && saved.rechecked.contains(first.selection))
+        try #require(saved.interruptedIssues?[first.selection]?.blockers[blocker.requirement] == "issue-23")
+        try #require(saved.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.observation.prerequisites.contains { $0.requirement == blocker.requirement })
+        try local.checkReceiptViews(lossAt: 125)
+        try local.removeHold(reduced, recipient: first.selection, reason: .observation)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 125) }
+    }
+
+    @Test func aHeldRecheckCanReopenItsInstalledDelivery() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let existing = first.prerequisites + (101..<(101 + 31 - first.prerequisites.count)).map {
+            Check.pendingDelivery("example/review#\($0)", issueID: "issue-\($0)",
+                                  reason: "Blocking issue is open.")
+        }
+        local.time = 110
+        local.supplyPrerequisites(existing)
+        try local.refresh()
+        _ = try local.resumeWithRelatedBlockers(existing, direct: true, lastSlot: true)
+        try #require(local.selection.gap == .prerequisiteLimit)
+        let proof = AdmissionFixture.visitBlocker
+        var checks = try local.selection.observation.prerequisites
+        let slot = try #require(checks.firstIndex { $0.requirement == proof.pending.requirement })
+        checks[slot] = proof.verified
+        local.time = 120
+        local.supplyPrerequisites(checks)
+        let firstProof = try local.submit(.refresh(.init(selection: first.selection,
+                                                         revision: local.selection.revision,
+                                                         requirements: [proof.proof])))
+        try #require(firstProof.kind == .refused)
+        try #require(local.selection.observation.prerequisites[slot].verified)
+        #expect(throws: Never.self, "The held installation is reportable") {
+            try local.checkReceiptViews()
+        }
+        checks[slot] = proof.pending
+        local.time = 125
+        local.supplyPrerequisites(checks)
+        let reopened = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(reopened.kind == .refused)
+        try #require(local.selection.gap == .prerequisiteLimit)
+        let retained = try local.selection.observation.prerequisites[slot]
+        try #require(!retained.verified && retained.delivery?.head == AdmissionFixture.head)
+        #expect(throws: Never.self, "The ordinary recheck reopens the retained proof") {
+            try local.checkReceiptViews()
+        }
+        checks[slot] = proof.verified
+        local.time = 130
+        local.supplyPrerequisites(checks)
+        let current = try local.selection.revision
+        let restored = try local.submit(.refresh(.init(selection: first.selection, revision: current,
+                                                       requirements: [proof.proof])))
+        try #require(restored.kind == .refused)
+        try #require(local.selection.observation.prerequisites[slot].verified)
+        #expect(throws: Never.self, "The current proof request restores verification") {
+            try local.checkReceiptViews()
+        }
+    }
+}
+
 private extension AdmissionFixture {
     func admitPair() throws -> (ReviewTask, ReviewTask) {
         try admit()
@@ -2674,9 +2993,14 @@ private extension Database {
             let (task, peer) = try local.admitPair()
             try local.submit(.pause)
             local.missSelections([7])
+            let earlierReply: Reply?
             if change == "earlier" {
                 local.time = 110
-                try #require(local.submit(.refresh(.init(selection: task.selection))).kind == .refused)
+                let failed = try local.submit(.refresh(.init(selection: task.selection)))
+                try #require(failed.kind == .refused)
+                earlierReply = failed
+            } else {
+                earlierReply = nil
             }
             local.time = 120
             let receipt = try local.submit(.resume(local.expected))
@@ -2684,6 +3008,37 @@ private extension Database {
             let key = "revision=\(revision)"
             let selection = task.selection.uuidString
             let hold = DuskError.observation.rawValue
+            let intact = try local.capture(180)
+            let intactText = String(decoding: try #require(intact.reportViews.fallback), as: UTF8.self)
+            let intactBlock = try taskBlock(task.id, in: intactText)
+            #expect(intactBlock.contains(hold) && !intactBlock.contains(DuskError.identity.rawValue))
+            #expect(try !taskBlock(peer.id, in: intactText).contains(hold))
+            let intactHistory = try intact.selectionCheck(task)
+            #expect(intactHistory.gap?.elapsed == (change == "earlier" ? 70 : 60))
+            #expect(intactHistory.events.count == (change == "earlier" ? 2 : 1))
+            #expect(intactHistory.events.map { Int($0.verified.timeIntervalSince1970) }
+                    == (change == "earlier" ? [110, 120] : [120]))
+            #expect(intactHistory.events.allSatisfy {
+                if case .lostCoverage = $0.kind { return $0.evidence.contains(hold) }
+                return false
+            })
+            if let earlierReply {
+                let earlierEvidence = try local.choiceEvidence(earlierReply)
+                try #require(earlierEvidence.selection == task.selection && earlierEvidence.gap == .observation)
+                try #require(earlierReply.revision != receipt.revision)
+            }
+            #expect(intact.reportViews.choice == .fallback(includeJSON: true))
+            if change == "missing" || change == "earlier" {
+                let original = try local.choiceEvidence(receipt)
+                try #require(original.rechecked.contains(task.selection))
+                try #require(original.holds[selection] == .observation)
+                try local.removeHold(receipt, recipient: task.selection, reason: .observation)
+                let edited = try local.choiceEvidence(receipt)
+                try #require(edited.rechecked == original.rechecked)
+                try #require(edited.observations == original.observations)
+                #expect(throws: DuskError.incompatible) { _ = try local.capture(180) }
+                continue
+            }
             try local.portfolio.database.write { db in
                 switch change {
                 case "generic":
@@ -2695,9 +3050,7 @@ private extension Database {
                 case "future":
                     try db.replaceField("body", in: "evidence", where: key,
                                         from: #""sourceRevision":\#(revision - 1)"#, to: #""sourceRevision":\#(revision + 1)"#)
-                default:
-                    try db.replaceField("body", in: "evidence", where: key,
-                                        from: #""\#(selection)":"\#(hold)""#, to: "")
+                default: throw DuskError.invalidInput
                 }
             }
             if change == "peer" || change == "future" {
@@ -2710,9 +3063,8 @@ private extension Database {
             #expect(block.contains(hold) && !block.contains(DuskError.identity.rawValue))
             #expect(try !taskBlock(peer.id, in: text).contains(hold))
             let history = try snapshot.selectionCheck(task)
-            let expected: TimeInterval? = change == "missing" ? nil : (change == "earlier" ? 70 : 60)
-            #expect(history.gap?.elapsed == expected)
-            #expect(history.events.count == (change == "missing" ? 0 : 1))
+            #expect(history.gap?.elapsed == 60)
+            #expect(history.events.count == 1)
         }
     }
 
@@ -2872,8 +3224,8 @@ private extension AdmissionFixture {
         })
     }
 
-    /// The task keeps the first proof sample. The admission receipt carries a fresh read.
-    mutating func admitWithDelivery() throws {
+    /// Supply delivery terms when the initial selection is meant to verify a merged PR.
+    mutating func admitWithDelivery(proofInput: Bool = true) throws {
         let item = "example/review#8"
         var check = Check(requirement: "example/review#22", result: "Linked merged delivery", verified: true,
                           evidence: Check.Delivery.evidence(item: item, head: Self.head, merge: Self.tree),
@@ -2882,7 +3234,8 @@ private extension AdmissionFixture {
                           proofReadOrder: 10)
         supplyPrerequisites([check])
         try register()
-        try select()
+        try select(proofInput ? Candidate(item: Self.item.item,
+                                          requirements: [Self.amendment(22).proof]) : Self.item)
         let command = try allowAdmission()
         check.proofReadOrder = 20
         supplyPrerequisites([check])
@@ -4510,7 +4863,13 @@ private extension AdmissionFixture {
                 proof.delivery?.merge = AdmissionFixture.tree
                 local.supplyPrerequisites([proof])
                 local.time = 125
-                if action == "direct" { try local.refresh() } else { try local.select(AdmissionFixture.pullAlias) }
+                if action == "direct" {
+                    try local.refresh()
+                } else {
+                    let alias = AdmissionFixture.pullAlias
+                    try local.select(Candidate(item: alias.item, pullRequest: alias.pullRequest,
+                                               requirements: [AdmissionFixture.amendment(22).proof]))
+                }
                 let intact = try local.capture(130)
                 #expect(intact.reportViews.choice == .fallback(includeJSON: true))
                 try local.portfolio.database.write { db in
@@ -5347,15 +5706,14 @@ private extension AdmissionFixture {
             local.time = 120
             local.missSelections([7])
             let reply = try local.submit(.resume(local.expected))
-            let revision = try #require(reply.revision)
             let clean = try local.capture(180)
             #expect(try clean.selectionCheck(task).gap?.elapsed == (earlier ? 70 : 60))
-            try local.portfolio.database.write { db in
-                try db.replaceField("body", in: "evidence", where: "revision=\(revision)",
-                                    from: #""\#(task.selection)":"\#(DuskError.observation.rawValue)""#, to: "")
-            }
-            let current = try local.capture(180)
-            #expect(try current.selectionCheck(task).gap?.elapsed == (earlier ? 70 : nil))
+            #expect(clean.reportViews.choice == .fallback(includeJSON: true))
+            try local.removeHold(reply, recipient: task.selection, reason: .observation)
+            let edited = try local.choiceEvidence(reply)
+            try #require(edited.holds[task.selection.uuidString] == nil)
+            try #require(edited.rechecked.contains(task.selection))
+            #expect(throws: DuskError.incompatible) { _ = try local.capture(180) }
         }
     }
 
@@ -5626,11 +5984,17 @@ private extension AdmissionFixture {
         try #require(retained.verified == !regressed && retained.delivery?.head == Self.head)
         let requests = history == "pending-first" || history == "pending-conflict" ? [first.proof]
             : history == "pending-both" ? [first.proof, second.proof] : [second.proof]
+        let provesSecond = history != "pending-first" && history != "pending-conflict"
         var proof = try Refresh(selection: original.selection, revision: selection.revision, requirements: requests)
         time = 125
-        supplyPrerequisites(original.prerequisites + [first.verified, second.verified])
+        supplyPrerequisites(original.prerequisites + [first.verified,
+                                                     provesSecond ? second.verified : second.pending])
         let reply = try submit(.refresh(proof))
         try #require(reply.kind == .committed)
+        let completed = try #require(choiceEvidence(reply).observations.first)
+        try #require(completed.prerequisites.first { $0.requirement == first.pending.requirement }?.verified == true)
+        try #require(completed.prerequisites.first { $0.requirement == second.pending.requirement }?.verified
+                     == provesSecond)
         let revision = try #require(reply.revision)
         let after = try capture(126, previous: prior)
         try loseSelection(at: 130)
@@ -5651,7 +6015,8 @@ private extension AdmissionFixture {
                                     next: "Verify delivery.", outcome: .mergedDelivery, issueID: "issue-23",
                                     delivery: .init(item: delivery, id: substitution == "delivery" ? "pull-12" : "pull-8",
                                                     head: pin, merge: Self.tree), proofReadOrder: 45)
-            changed.prerequisites = original.prerequisites + [replacement, second.verified]
+            let slot = try #require(changed.prerequisites.firstIndex { $0.requirement == first.pending.requirement })
+            changed.prerequisites[slot] = replacement
             try replaceVisit(reply, reads: [changed])
             proof.requirements = [altered]
         } else {
@@ -5939,7 +6304,7 @@ private extension AdmissionFixture {
         let task = try local.task
         local.supplyPrerequisites(task.prerequisites + [first.pending])
         try local.refresh()
-        local.supplyPrerequisites(task.prerequisites + [first.verified, second.verified])
+        local.supplyPrerequisites(task.prerequisites + [first.verified, second.pending])
         var update = try Refresh(selection: task.selection, revision: local.selection.revision, requirements: [first.proof])
         let reply = try local.submit(.refresh(update))
         try #require(reply.kind == .committed)
@@ -7790,6 +8155,23 @@ private extension AdmissionFixture {
             try db.replaceField("body", in: "evidence", where: "revision=\(revision)", from: original, to: changed)
         }
     }
+
+    /// Rewrite the complete hold map so removing one recipient leaves valid evidence.
+    func removeHold(_ reply: Reply, recipient: UUID, reason: DuskError) throws {
+        let saved = try choiceEvidence(reply)
+        let revision = try #require(reply.revision)
+        var holds = saved.holds
+        try #require(holds[recipient.uuidString] == reason)
+        holds[recipient.uuidString] = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let original = String(decoding: try encoder.encode(saved.holds), as: UTF8.self)
+        let changed = String(decoding: try encoder.encode(holds), as: UTF8.self)
+        try portfolio.database.write { db in
+            try db.replaceField("body", in: "evidence", where: "revision=\(revision)", from: original, to: changed)
+        }
+        try #require(choiceEvidence(reply).holds == holds)
+    }
 }
 
 @Suite struct ReportingAdmissionWindow {
@@ -7876,12 +8258,13 @@ private extension AdmissionFixture {
         var shared = try AdmissionFixture()
         let (reply, _) = try shared.failedChoice(shared: true)
         let first = try shared.task
+        let intact = try shared.capture(3720)
+        let intactHistory = try intact.selectionCheck(first)
+        #expect(intactHistory.gap?.elapsed == 3600)
+        #expect(intactHistory.events.last?.evidence.contains(DuskError.observation.rawValue) == true)
+        #expect(intact.reportViews.choice == .fallback(includeJSON: true))
         try shared.changeInterruption(reply, recipients: [first.selection], reason: nil)
-        let uncertain = try shared.capture(3720)
-        let history = try uncertain.selectionCheck(first)
-        #expect(history.gap == nil)
-        #expect(history.events.last?.evidence.contains(DuskError.observation.rawValue) == true)
-        #expect(uncertain.reportViews.choice == .fallback(includeJSON: true))
+        #expect(throws: DuskError.incompatible) { _ = try shared.capture(3720) }
 
         var local = try AdmissionFixture()
         let (a, b) = try local.admitPair()
@@ -8136,6 +8519,10 @@ private extension AdmissionFixture {
         let member = result != .foreign && result != .empty && result != .detail
         let retained = try selection.observation.prerequisites.contains { $0.requirement == blocker.pending.requirement }
         try #require(retained == member)
+        if result == .foreign {
+            #expect(throws: DuskError.incompatible) { _ = try capture(Int(time)) }
+            return interrupted
+        }
         let before = try capture(Int(time))
         time = loseAgain ? 125 : 120
         let reply: Reply
@@ -8303,7 +8690,7 @@ private extension AdmissionFixture {
         let issue = try #require(selection.observation.issue)
         if cause == "later" {
             time = 114
-            try select(Self.pull(8))
+            try select(Candidate(item: Self.pull(8).item, requirements: [Self.visitBlocker.proof]))
         }
         let before = try capture(115)
         let normal = Self.stub()
@@ -8555,5 +8942,3792 @@ private extension AdmissionFixture {
                 }
             }
         }
+    }
+}
+
+private extension AdmissionFixture {
+    /// Check both deliverable views and keep the cutoff independent of the writer clock.
+    func checkReceiptViews(at cutoff: Int = 3720, lossAt: Int? = nil) throws {
+        let snapshot = try capture(cutoff)
+        let json = try #require(snapshot.reportViews.json)
+        let fallback = try #require(snapshot.reportViews.fallback)
+        try snapshot.coverageJSON.validate(json)
+        try snapshot.fallbackText.validate(fallback)
+        if let lossAt {
+            let elapsed = cutoff - lossAt
+            #expect(try snapshot.selectionCheck(task).gap?.elapsed == Double(elapsed))
+            #expect(String(decoding: json, as: UTF8.self).contains("\"gapAgeSeconds\":\(elapsed)"))
+            let age = elapsed == 3600 ? "60 min" : "\(elapsed).0 s"
+            #expect(String(decoding: fallback, as: UTF8.self).contains("Gap age \(age)"))
+        }
+    }
+
+    mutating func recordPendingReasonAndLoss(changed: Bool, initialLoss: Bool) throws -> Reply? {
+        try admit()
+        let first = try task
+        let blocker = Self.visitBlocker
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        let closed = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                           reason: "Closure alone does not verify delivery.")
+        time = 110
+        supplyPrerequisites(first.prerequisites + [open])
+        try refresh()
+        try #require(selection.revision == 2)
+        time = 112
+        supplyPrerequisites(first.prerequisites + [changed ? closed : open])
+        try refresh()
+        let revision = try selection.revision
+        try #require(revision == (changed ? 3 : 2))
+        let request = Refresh(selection: first.selection, revision: revision, requirements: [blocker.proof])
+        if initialLoss {
+            time = 120
+            let observe = RepositoryClient(register: repository.register, observe: { _, _, _, _ in
+                throw DuskError.observation
+            })
+            repository = observe
+            let result = try submit(.refresh(request))
+            try #require(result.kind == .refused && result.message == DuskError.observation.rawValue)
+            let held = try selection
+            try loseSelection(at: 125)
+            #expect(try selection == held)
+            return result
+        }
+        try loseSelection(at: 125)
+        return nil
+    }
+
+    mutating func recordInterruptedSharedListing(conflict: Bool, expired: Bool) throws -> (Reply, UUID) {
+        try admit()
+        let first = try task
+        let blocker = Self.visitBlocker.pending
+        if conflict {
+            supplyPrerequisites(first.prerequisites + [blocker])
+            try refresh()
+        }
+        let linked = try #require(selection.observation.issue)
+        let peer = Self.pull(10)
+        time = 108
+        try select(peer)
+        try loseSelection(at: 120)
+        time = 124
+        let grant = try delegate([Self.item, peer], until: expired ? 126 : 500)
+        let normal = Self.stub()
+        repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            if candidate.item == peer.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+                partial.record(linked)
+                partial.blockers[blocker.requirement] = conflict ? "other-23" : "issue-23"
+                progress = partial
+                throw DuskError.observation
+            }
+            return try normal.observe(project, candidate, all, &progress)
+        })
+        time = 125
+        let prepared = try prepare(delegated(grant))
+        guard case .recorded(let reply, _) = try portfolio.commit(prepared.decide(), now: { expired ? 126 : 125 })
+        else { throw DuskError.stale }
+        let saved = try choiceEvidence(reply)
+        try #require(reply.kind == .refused && saved.sourceRevision == prepared.current.revision)
+        try #require(reply.revision == prepared.current.revision + 1)
+        try #require(saved.interruptedIssues?[first.selection]?.blockers[blocker.requirement] != nil)
+        let expectedHold: DuskError? = conflict ? (expired ? nil : .identity) : .observation
+        try #require(saved.holds[first.selection.uuidString] == expectedHold)
+        try loseSelection(at: 130)
+        return (reply, first.selection)
+    }
+}
+
+@Suite struct ReportingReceiptReconciliation {
+    @Test(arguments: [false, true])
+    func aRetainedPendingCheckDoesNotAdvanceOnAnIdenticalRead(expired: Bool) throws {
+        var local = try AdmissionFixture()
+        local.supplyPrerequisites([])
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.amendment(22)
+        try #require(local.selection.revision == 1)
+        let grant = try local.delegate([AdmissionFixture.item], until: expired ? 111 : 500)
+        local.time = 110
+        local.supplyPrerequisites([blocker.pending])
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        if !expired { _ = try local.delegate([AdmissionFixture.pull(9)]) }
+        guard case .recorded(let reply, _) = try local.portfolio.commit(proposal, now: { 111 })
+        else { throw DuskError.stale }
+        let expected = expired ? DuskError.authority : .stale
+        try #require(reply.kind == .refused && reply.message == expected.rawValue)
+        let pending = try local.selection
+        try #require(pending.revision == 2 && pending.observation.prerequisites == [blocker.pending])
+        try local.checkReceiptViews(at: 111)
+
+        local.time = 112
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        try local.checkReceiptViews(at: 112)
+
+        local.time = 115
+        local.supplyPrerequisites([blocker.verified])
+        let proof = Refresh(selection: first.selection, revision: 2, requirements: [blocker.proof])
+        try #require(local.submit(.refresh(proof)).kind == .committed)
+        try #require(local.selection.revision == 3)
+        #expect(throws: Never.self, "Proof after the identical read") { try local.checkReceiptViews(at: 115) }
+    }
+
+    @Test(arguments: [30, 31], [false, true])
+    func theDirectVisitCanFillTheLastSlotBeforeTheRelatedListing(count: Int, peerFirst: Bool) throws {
+        var local = try AdmissionFixture()
+        if peerFirst {
+            try local.register()
+            try local.select(AdmissionFixture.pull(8))
+            try local.select()
+            let selected = try #require(local.records.selections.last)
+            let scope = AdmissionScope(selection: selected.id, revision: selected.revision,
+                                       head: selected.target.head.commit, agreement: AdmissionFixture.agreement)
+            let grant = UUID()
+            let permit = try Permission(expected: local.expected, scope: scope, validUntil: 500, useLimit: 1)
+            try #require(local.submit(.authorizeAdmission(permit), newID: grant).kind == .committed)
+            let request = try Admission(expected: local.expected, selection: selected.id,
+                                        revision: selected.revision, grant: grant)
+            try #require(local.submit(.admit(request)).kind == .committed)
+        } else {
+            try local.admit()
+        }
+        let first = try local.task
+        let linked = try #require(local.records.selection(first.selection).observation.issue)
+        let initial = first.prerequisites + (101..<(101 + count - first.prerequisites.count)).map {
+            Check.pendingDelivery("example/review#\($0)", issueID: "issue-\($0)", reason: "Blocking issue is open.")
+        }
+        local.time = 110
+        local.supplyPrerequisites(initial)
+        try #require(local.submit(.refresh(.init(selection: first.selection))).kind == .committed)
+        if !peerFirst {
+            local.time = 114
+            try local.select(AdmissionFixture.pull(8))
+        }
+        let blocker = AdmissionFixture.visitBlocker
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            let number = read.target.number
+            var listing = ObservationProgress(repository: 99, pullID: read.target.pullID, number: number)
+            listing.record(linked)
+            listing.blockers[number == 7 ? blocker.pending.requirement : "example/review#24"] =
+                number == 7 ? "issue-23" : "issue-24"
+            progress = listing
+            if number == 8 { throw DuskError.observation }
+            let base = PullSide(repository: 99, name: AdmissionFixture.name, branch: "main",
+                                commit: String(repeating: "c", count: 64), tree: AdmissionFixture.tree)
+            let target = Target(repository: 99, pullID: "pull-7", number: 7, base: base, head: first.target.head,
+                                checkout: project.checkout, issueID: linked.id, state: .open)
+            return ReviewObservation(target: target, created: read.created, issue: linked,
+                                     prerequisites: initial + [blocker.pending])
+        })
+        local.time = 120
+        try #require(local.submit(.resume(local.expected)).kind == .committed)
+        let held = try local.records.selection(first.selection)
+        let keys = held.observation.prerequisites.map(\.requirement)
+        try #require(keys.contains(blocker.pending.requirement))
+        try #require(keys.contains("example/review#24") == (count == 30))
+        try #require((held.gap == .prerequisiteLimit) == (count == 31))
+        local.time = 125
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var entry = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            entry.record(linked)
+            progress = entry
+            throw DuskError.observation
+        })
+        let proof = Refresh(selection: first.selection, revision: held.revision, requirements: [blocker.proof])
+        let reply = try local.submit(.refresh(proof))
+        let saved = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && saved.interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews()
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func pendingChangesAndRepeatedFailuresKeepTheirOwnLossTimes(changed: Bool, initialLoss: Bool) throws {
+        var local = try AdmissionFixture()
+        _ = try local.recordPendingReasonAndLoss(changed: changed, initialLoss: initialLoss)
+        try local.checkReceiptViews(lossAt: initialLoss ? 120 : 125)
+    }
+
+    @Test func expiryCanReduceARequestAtTheSamePortfolioRevision() throws {
+        var local = try AdmissionFixture()
+        _ = try local.recordInterruptedSharedListing(conflict: false, expired: true)
+        try local.checkReceiptViews()
+    }
+}
+
+@Suite struct ReportingReceiptReconciliationControls {
+    @Test func verifiedDisputedDeliveryCannotSupplyPendingEligibility() throws {
+        for (response, revision) in [(AdmissionFixture.DeliveryRead.open, 4), (.linked, 5)] {
+            var local = try AdmissionFixture()
+            try local.checkSharedDelivery(response, shared: true)
+            let current = try local.selection
+            try #require(current.revision == revision)
+            local.time = 135
+            local.repository = RepositoryClient(register: local.repository.register, observe: { _, _, _, _ in
+                throw DuskError.observation
+            })
+            let blocker = AdmissionFixture.amendment(23)
+            let proof = Refresh(selection: current.id, revision: revision, requirements: [blocker.proof])
+            let reply = try local.submit(.refresh(revision == 5 ? proof : .init(selection: current.id)))
+            try #require(reply.kind == .refused && reply.message == DuskError.observation.rawValue)
+            try local.checkReceiptViews()
+            if revision == 4 {
+                try local.replaceRefresh(proof, at: #require(reply.revision))
+                #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+            }
+        }
+    }
+
+    @Test func aKeyedLookupMustUseItsOwnHistorySettingsAndAuthority() throws {
+        for path in [AdmissionFixture.RequestPath.admission, .assignment] {
+            for field in ["history", "settings", "authority"] {
+                var local = try AdmissionFixture()
+                let expected = try local.expected
+                let saved = try local.delayedTransition(.absent, reason: .observation, clock: 140, path: path)
+                try local.checkReceiptViews()
+                let data = try local.portfolio.database.read { db in
+                    try Data.fetchOne(db, sql: "SELECT normalized FROM receipts WHERE revision=?", arguments: [saved.revision])
+                }
+                let change = try Wire.decode(Change.self, from: #require(data))
+                let source = try #require(change.expected)
+                #expect(source.history == expected.history)
+                let alternate = Preconditions(history: field == "history" ? UUID() : source.history,
+                                               settings: source.settings + (field == "settings" ? 1 : 0),
+                                               authority: source.authority + (field == "authority" ? 1 : 0))
+                let edited: Change
+                switch change {
+                case .admit(let request):
+                    edited = .admit(.init(expected: alternate, selection: request.selection,
+                                          revision: request.revision, grant: request.grant))
+                case .authorizeAssignment(let request):
+                    edited = .authorizeAssignment(.init(expected: alternate, scope: request.scope,
+                                                        validUntil: request.validUntil, useLimit: request.useLimit))
+                default: throw DuskError.invalidInput
+                }
+                try local.portfolio.database.write { db in
+                    try db.changeOneRow("UPDATE receipts SET normalized=? WHERE revision=?",
+                                        arguments: [try Wire.encode(edited), saved.revision])
+                }
+                #expect(throws: DuskError.incompatible, "\(path) \(field)") { _ = try local.capture(3720) }
+            }
+        }
+    }
+
+    @Test func aChangedPendingReasonRulesOutTheEarlierAmendmentRevision() throws {
+        var local = try AdmissionFixture()
+        let result = try local.recordPendingReasonAndLoss(changed: true, initialLoss: true)
+        let reply = try #require(result)
+        try local.checkReceiptViews(lossAt: 120)
+        let stale = Refresh(selection: try local.task.selection, revision: 2,
+                            requirements: [AdmissionFixture.visitBlocker.proof])
+        try local.replaceRefresh(stale, at: #require(reply.revision))
+        #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+    }
+
+    @Test(arguments: [false, true])
+    func anIdentityHoldNeedsAConflictingSharedBlocker(expired: Bool) throws {
+        var local = try AdmissionFixture()
+        let (reply, selection) = try local.recordInterruptedSharedListing(conflict: false, expired: expired)
+        try local.checkReceiptViews()
+        try local.changeInterruption(reply, recipients: [selection], reason: .identity)
+        #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+        var conflict = try AdmissionFixture()
+        _ = try conflict.recordInterruptedSharedListing(conflict: true, expired: expired)
+        try conflict.checkReceiptViews()
+    }
+}
+
+private extension AdmissionFixture {
+    func receiptCommand(_ reply: Reply) throws -> Change {
+        let revision = try #require(reply.revision)
+        let data = try portfolio.database.read { db in
+            try Data.fetchOne(db, sql: "SELECT normalized FROM receipts WHERE revision=?", arguments: [revision])
+        }
+        return try Wire.decode(Change.self, from: #require(data))
+    }
+
+    func replaceReceiptCommand(_ reply: Reply, with change: Change) throws {
+        let revision = try #require(reply.revision)
+        try portfolio.database.write { db in
+            try db.changeOneRow("UPDATE receipts SET normalized=? WHERE revision=?",
+                                arguments: [try Wire.encode(change), revision])
+        }
+    }
+
+    mutating func interruptReceipt(_ change: Change, issue: IssueDigest?, at second: Int64) throws -> Reply {
+        let current = try selection
+        let normal = Self.stub()
+        repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            if let issue {
+                var read = ObservationProgress(repository: current.target.repository,
+                                               pullID: current.target.pullID, number: current.target.number)
+                read.record(issue)
+                progress = read
+            }
+            throw DuskError.observation
+        })
+        time = second
+        return try submit(change)
+    }
+
+    static func receiptRead(_ read: ReviewObservation, changingBase: Bool, issue: IssueDigest,
+                            checks: [Check]) -> ReviewObservation {
+        let original = read.target
+        let base = changingBase
+            ? PullSide(repository: original.repository, name: name, branch: original.base.branch,
+                       commit: String(repeating: "c", count: 64), tree: tree)
+            : original.base
+        let target = Target(repository: original.repository, pullID: original.pullID, number: original.number,
+                            base: base, head: original.head, checkout: original.checkout, issueID: issue.id,
+                            state: original.state)
+        return ReviewObservation(target: target, created: read.created, issue: issue, prerequisites: checks)
+    }
+
+    mutating func resumeWithRelatedBlockers(_ existing: [Check], direct: Bool, lastSlot: Bool) throws -> Reply {
+        let selected = try selection
+        let linked = try #require(selected.observation.issue)
+        let normal = Self.stub()
+        let first = Self.visitBlocker.pending
+        let second = Self.amendment(24).pending
+        time = 115
+        try select(Self.pull(8))
+        repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == selected.target.number {
+                if direct {
+                    var listing = ObservationProgress(repository: 99, pullID: read.target.pullID, number: read.target.number)
+                    listing.record(linked)
+                    listing.blockers[first.requirement] = "issue-23"
+                    progress = listing
+                }
+                return Self.receiptRead(read, changingBase: lastSlot, issue: linked,
+                                        checks: existing + (direct ? [first] : []))
+            }
+            var listing = ObservationProgress(repository: 99, pullID: read.target.pullID, number: read.target.number)
+            listing.record(linked)
+            listing.blockers[direct ? second.requirement : first.requirement] = direct ? "issue-24" : "issue-23"
+            progress = listing
+            throw DuskError.observation
+        })
+        time = 117
+        return try submit(.resume(expected))
+    }
+}
+
+@Suite struct ReportingReceiptEvidence {
+    @Test(arguments: [false, true])
+    func relistingAnUnmappedBlockerPreservesItsRetainedIssueID(omitID: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let key = "example/unmapped#22"
+        let pending = Check.pendingDelivery(key, issueID: "unmapped-22", reason: "Missing verified project mapping.")
+        let normal = AdmissionFixture.stub()
+        for (index, listed) in [true, !omitID, true].enumerated() {
+            local.time = 110 + Int64(index)
+            local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+                var read = try normal.observe(project, candidate, all, &progress)
+                var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                listing.record(linked)
+                if listed { listing.blockers[key] = "unmapped-22" }
+                var check = pending
+                if !listed { check.issueID = nil }
+                read.prerequisites = first.prerequisites + [check]
+                progress = listing
+                return read
+            })
+            let receipt = try local.submit(.refresh(.init(selection: first.selection)))
+            let evidence = try local.choiceEvidence(receipt)
+            try #require(receipt.kind == .committed)
+            try #require(evidence.observations.first?.prerequisites.last?.issueID == (listed ? "unmapped-22" : nil))
+            try #require(local.selection.revision == 2)
+            try #require(local.selection.observation.prerequisites.last == pending)
+        }
+        let term = Requirement(issue: key, outcome: .mergedDelivery,
+                               delivery: "example/unmapped#23", head: AdmissionFixture.head)
+        let receipt = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 2,
+                                                               requirements: [term])), issue: linked, at: 120)
+        let evidence = try local.choiceEvidence(receipt)
+        try #require(evidence.interruptedIssues?[first.selection] != nil && evidence.gap == .observation)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test(arguments: [30, 31])
+    func aListingThatExceedsCapacityCannotSupplyAnAmendment(initialCount: Int) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let existing = first.prerequisites + (101..<(101 + initialCount - first.prerequisites.count)).map {
+            Check.pendingDelivery("example/review#\($0)", issueID: "issue-\($0)", reason: "Blocking issue is open.")
+        }
+        local.time = 110
+        local.supplyPrerequisites(existing)
+        try local.refresh()
+        let resume = try local.resumeWithRelatedBlockers(existing, direct: true, lastSlot: true)
+        let resumeEvidence = try local.choiceEvidence(resume)
+        try #require(resume.kind == .committed && resumeEvidence.nativeBlockers == nil)
+        let stored = try local.selection
+        let retained = Set(stored.observation.prerequisites.map(\.requirement))
+        let fits = initialCount == 30
+        let firstTerm = AdmissionFixture.visitBlocker
+        let secondTerm = AdmissionFixture.amendment(24)
+        try #require(retained.contains(firstTerm.pending.requirement))
+        try #require(retained.contains(secondTerm.pending.requirement) == fits)
+        try #require((stored.gap == .prerequisiteLimit) == !fits)
+        let firstRequest = Refresh(selection: first.selection, revision: stored.revision, requirements: [firstTerm.proof])
+        let secondRequest = Refresh(selection: first.selection, revision: stored.revision, requirements: [secondTerm.proof])
+        let reach = try local.interruptReceipt(.refresh(fits ? secondRequest : firstRequest), issue: linked, at: 120)
+        try #require(local.choiceEvidence(reach).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews()
+        if !fits {
+            let rejected = try local.prepare(.refresh(secondRequest))
+            try #require(rejected.findings.rejection == .stale && rejected.findings.interruptedIssues.isEmpty)
+            try local.replaceRefresh(secondRequest, at: #require(reach.revision))
+            #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aDisputedVisitMustInstallPendingProofBeforeItCanBeAmended(reversed: Bool) throws {
+        for (response, revision) in [(AdmissionFixture.DeliveryRead.open, 4), (.linked, 5)] {
+            var local = try AdmissionFixture()
+            try local.checkSharedDelivery(response, shared: true, reversed: reversed)
+            let stored = try local.selection
+            let verified = response == .open
+            try #require(stored.revision == revision && stored.observation.prerequisites.last?.verified == verified)
+            let term = AdmissionFixture.amendment(23)
+            let request = Refresh(selection: stored.id, revision: revision, requirements: [term.proof])
+            let change = Change.refresh(verified ? .init(selection: stored.id) : request)
+            let rejected = try local.prepare(.refresh(request))
+            if verified { try #require(rejected.findings.rejection == .stale) }
+            let reply = try local.interruptReceipt(change, issue: nil, at: 135)
+            try #require(local.choiceEvidence(reply).gap == .observation)
+            try local.checkReceiptViews()
+            if verified {
+                try local.replaceRefresh(request, at: #require(reply.revision))
+                #expect(throws: DuskError.incompatible, "Reversed visits: \(reversed)") { _ = try local.capture(3720) }
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func reducedDiscoveryMustUseTheAuthorityAtItsSource(resume: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let normal = AdmissionFixture.stub()
+        local.time = 120
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            if resume {
+                var read = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                read.record(linked)
+                read.blockers["example/review#23"] = "issue-23"
+                progress = read
+            }
+            throw DuskError.observation
+        })
+        let source = try local.records
+        let stored = try local.selection
+        let change = resume ? Change.resume(source.expected) :
+            .admit(.init(expected: source.expected, selection: first.selection, revision: stored.revision,
+                         grant: first.admissionGrant))
+        let stale = try local.prepare(change).decide()
+        _ = try local.delegate([AdmissionFixture.pull(9)])
+        guard case .recorded(let reply, _) = try local.portfolio.commit(stale, now: { 125 })
+        else { throw DuskError.stale }
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.sourceRevision == source.revision)
+        try #require(evidence.selection == nil && evidence.observations.isEmpty)
+        try #require((evidence.interruptedIssues?[first.selection] != nil) == resume)
+        try #require(resume || evidence.gap == .observation)
+        try #require(local.selection.gap == .observation)
+        try local.checkReceiptViews()
+        let changed = try local.expected
+        let alternate = resume ? Change.resume(changed) :
+            .admit(.init(expected: changed, selection: first.selection, revision: stored.revision,
+                         grant: first.admissionGrant))
+        try #require(changed.authority != source.expected.authority)
+        let generic = try local.prepare(change)
+        try #require(generic.findings.rejection == .stale && generic.findings.interruptedIssues.isEmpty)
+        let early = try local.submit(change)
+        let earlyEvidence = try local.choiceEvidence(early)
+        try #require(early.kind == .refused && earlyEvidence.gap == nil && earlyEvidence.observations.isEmpty)
+        try local.checkReceiptViews()
+        try local.replaceReceiptCommand(reply, with: alternate)
+        #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+    }
+
+    @Test(arguments: [false, true])
+    func aRepeatedKeyedFailureKeepsTheFirstSupportedLossTime(firstLoss: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let resume = try local.resumeWithRelatedBlockers(first.prerequisites, direct: false, lastSlot: false)
+        let placeholder = try local.selection
+        try #require(resume.kind == .committed && placeholder.revision == 2)
+        let term = AdmissionFixture.visitBlocker
+        let listed = try #require(placeholder.observation.prerequisites.last)
+        try #require(listed.requirement == term.pending.requirement)
+        try #require(listed.evidence == "Listed blocker needs delivery evidence.")
+        let open = Check.pendingDelivery(term.pending.requirement, issueID: "issue-23", reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        let updated = try local.selection
+        try #require(updated.revision == 3 && updated.observation.prerequisites.last == open && updated.gap == nil)
+        let amendment = Refresh(selection: first.selection, revision: 3, requirements: [term.proof])
+        let attempted = firstLoss ? try local.interruptReceipt(.refresh(amendment), issue: linked, at: 120) : nil
+        let beforeRepeat = try local.selection
+        let repeated = try local.interruptReceipt(.refresh(.init(selection: first.selection)), issue: linked, at: 125)
+        let next = try local.choiceEvidence(repeated)
+        try #require(next.interruptedIssues?[first.selection] != nil && next.gap == .observation)
+        let afterRepeat = try local.selection
+        try #require(afterRepeat.revision == 4 && afterRepeat.gap == .observation)
+        if let attempted {
+            let previous = try local.choiceEvidence(attempted)
+            try #require(previous.interruptedIssues?[first.selection]?.issue == next.interruptedIssues?[first.selection]?.issue)
+            try #require(afterRepeat == beforeRepeat)
+        }
+        try local.checkReceiptViews(lossAt: firstLoss ? 120 : 125)
+        if let attempted {
+            let stale = Refresh(selection: first.selection, revision: 2, requirements: [term.proof])
+            try #require(local.prepare(.refresh(stale)).findings.rejection == .stale)
+            try local.replaceRefresh(stale, at: #require(attempted.revision))
+            #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func theLastApplicableVisitDeterminesTheIdentityHold(conflictingBlocker: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        if conflictingBlocker {
+            local.time = 105
+            local.supplyPrerequisites(first.prerequisites + [blocker])
+            try local.refresh()
+        }
+        local.time = 108
+        let peer = AdmissionFixture.pull(10)
+        try local.select(peer)
+        try local.loseSelection(at: 120)
+        local.time = 124
+        let grant = try local.delegate([AdmissionFixture.item, peer])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == peer.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+                partial.record(linked)
+                partial.blockers[blocker.requirement] = conflictingBlocker ? "other-23" : "issue-23"
+                progress = partial
+                throw DuskError.observation
+            }
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                 checks: first.prerequisites + (conflictingBlocker ? [blocker] : []))
+        })
+        local.time = 125
+        let receipt = try local.submit(local.delegated(grant))
+        let saved = try local.choiceEvidence(receipt)
+        let expected = conflictingBlocker ? DuskError.identity : .observation
+        try #require(saved.observations.count == 1 && saved.observations.first?.target.base != first.target.base)
+        try #require(saved.holds[first.selection.uuidString] == expected && saved.gap == .observation)
+        try #require(local.selection.gap == expected)
+        try local.loseSelection(at: 130)
+        try local.checkReceiptViews()
+        if !conflictingBlocker {
+            try local.changeInterruption(receipt, recipients: [first.selection], reason: .identity)
+            #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+        }
+    }
+}
+
+@Suite struct ReportingListingEvidence {
+    @Test(arguments: [30, 31])
+    func aCompletedPeerListingCanPrecedeAnInterruptedDirectListing(initialCount: Int) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let earlier = AdmissionFixture.visitBlocker
+        let later = AdmissionFixture.amendment(24)
+        let existing = first.prerequisites + (101..<(101 + initialCount - first.prerequisites.count)).map {
+            Check.pendingDelivery("example/review#\($0)", issueID: "issue-\($0)", reason: "Blocking issue is open.")
+        }
+        local.time = 110
+        local.supplyPrerequisites(existing)
+        try local.refresh()
+        local.time = 115
+        let peer = AdmissionFixture.pull(8)
+        let grant = try local.delegate([peer, AdmissionFixture.item])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: read.target.pullID, number: read.target.number)
+            listing.record(linked)
+            if candidate.item == peer.item {
+                listing.blockers[earlier.pending.requirement] = "issue-23"
+                progress = listing
+                return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked, checks: [earlier.pending])
+            }
+            listing.blockers[later.pending.requirement] = "issue-24"
+            progress = listing
+            throw DuskError.observation
+        })
+        local.time = 117
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.map(\.target.number) == [8])
+        try #require(evidence.interruptedIssues?[first.selection]?.number == 7)
+        let stored = try local.selection
+        let keys = stored.observation.prerequisites.dropFirst(existing.count).map(\.requirement)
+        try #require(keys.count == (initialCount == 30 ? 2 : 1))
+        #expect(keys.contains(earlier.pending.requirement), "Writer retained \(keys)")
+        #expect(keys.contains(later.pending.requirement) == (initialCount == 30), "Writer retained \(keys)")
+        #expect((stored.gap == .prerequisiteLimit) == (initialCount == 31))
+        let accepted = keys.contains(earlier.pending.requirement) ? earlier : later
+        let attempted = try local.interruptReceipt(.refresh(.init(selection: stored.id, revision: stored.revision,
+                                                                 requirements: [accepted.proof])), issue: linked, at: 120)
+        try #require(local.choiceEvidence(attempted).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews()
+    }
+}
+
+/// Exercise admission histories through the production writer. Check each
+/// saved observation before comparing views or altering a receipt.
+@Suite struct ReportingAdmissionConsistency {
+    @Test(arguments: [false, true])
+    func reducedRetentionKeepsTheIssueIDThroughAnOmittedRead(reduced: Bool) throws {
+        var local = try AdmissionFixture()
+        local.supplyPrerequisites([])
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let key = "example/unmapped#22"
+        let pending = Check.pendingDelivery(key, issueID: "unmapped-22",
+                                            reason: "Missing verified project mapping.")
+        local.time = 110
+        if reduced {
+            let grant = try local.delegate([AdmissionFixture.item], until: 111)
+            local.supplyPrerequisites([pending])
+            let proposal = try local.prepare(local.delegated(grant)).decide()
+            guard case .recorded(let reply, _) = try local.portfolio.commit(proposal, now: { 111 })
+            else { throw DuskError.stale }
+            let retained = try local.selection
+            #expect(reply.kind == .refused)
+            #expect(retained.revision == 2)
+        } else {
+            local.supplyPrerequisites([pending])
+            try local.refresh()
+            try #require(local.selection.revision == 2)
+        }
+        var omitted = pending
+        omitted.issueID = nil
+        local.time = 112
+        local.supplyPrerequisites([omitted])
+        try local.refresh()
+        let afterOmission = try local.selection
+        #expect(afterOmission.revision == 2 && afterOmission.observation.prerequisites == [pending])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[key] = "unmapped-22"
+            read.prerequisites = [pending]
+            progress = listing
+            return read
+        })
+        local.time = 115
+        try local.refresh()
+        let afterRelisting = try local.selection
+        #expect(afterRelisting.revision == 2 && afterRelisting.observation.prerequisites == [pending])
+        let proof = Requirement(issue: key, outcome: .mergedDelivery,
+                                delivery: "example/unmapped#23", head: AdmissionFixture.head)
+        let reply = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 2,
+                                                              requirements: [proof])), issue: linked, at: 120)
+        try #require(local.choiceEvidence(reply).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test func laterPendingProofCannotChangeTheEarlierDispute() throws {
+        var control = try AdmissionFixture()
+        try control.checkSharedDelivery(.linked, shared: true)
+        try #require(control.selection.revision == 5)
+        do { try control.checkReceiptViews() }
+        catch { Issue.record("Linked dispute control: \(error)"); return }
+
+        var local = try AdmissionFixture()
+        try local.checkSharedDelivery(.open, shared: true)
+        let first = try local.task
+        let disputed = try local.selection
+        #expect(disputed.revision == 4 && disputed.observation.prerequisites.last?.verified == true)
+        local.time = 135
+        local.supplyPrerequisites(first.prerequisites + [AdmissionFixture.amendment(23).pending])
+        do { try local.refresh() }
+        catch { Issue.record("Pending recovery writer: \(error)"); return }
+        let recovered = try local.selection
+        try #require(recovered.revision == 5 && recovered.gap == nil)
+        try #require(recovered.observation.prerequisites.last?.verified == false)
+        try local.checkReceiptViews()
+    }
+
+    @Test func unkeyedResumeFailureStillUsesItsDiscoveryAuthority() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let normal = AdmissionFixture.stub()
+        local.time = 120
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, _ in
+            throw DuskError.observation
+        })
+        let source = try local.records
+        let change = Change.resume(source.expected)
+        let proposal = try local.prepare(change).decide()
+        _ = try local.delegate([AdmissionFixture.pull(9)])
+        guard case .recorded(let reply, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.sourceRevision == source.revision)
+        try #require(evidence.gap == nil && evidence.observations.isEmpty)
+        try #require(evidence.interruptedIssues?.isEmpty != false)
+        try #require(evidence.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.gap == .observation)
+        try local.checkReceiptViews()
+        let early = try local.submit(change)
+        let earlyEvidence = try local.choiceEvidence(early)
+        #expect(early.kind == .refused && earlyEvidence.holds.isEmpty)
+        try local.checkReceiptViews()
+        let later = try local.expected
+        try #require(later.authority != source.expected.authority)
+        try local.replaceReceiptCommand(reply, with: .resume(later))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func repeatedOpenDetailCannotFinanceAnEarlierAmendment(firstLoss: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        let normal = AdmissionFixture.stub()
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            guard read.target.number == 8 else { return read }
+            var listing = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                              number: read.target.number)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        local.time = 115
+        try #require(local.submit(.resume(local.expected)).kind == .committed)
+        let placeholder = try local.selection
+        try #require(placeholder.revision == 2)
+        try #require(placeholder.observation.prerequisites.last?.evidence ==
+                     "Listed blocker needs delivery evidence.")
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        let updated = try local.selection
+        #expect(updated.revision == 3 && updated.observation.prerequisites.last == open)
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            partial.dependencies[blocker.pending.requirement] = .init(issueID: "issue-23", closed: false)
+            progress = partial
+            throw DuskError.observation
+        })
+        let amendment = Refresh(selection: first.selection, revision: 3, requirements: [blocker.proof])
+        var attempted: Reply?
+        if firstLoss {
+            local.time = 120
+            attempted = try local.submit(.refresh(amendment))
+            try #require(attempted?.kind == .refused)
+        }
+        let beforeRepeat = try local.selection
+        local.time = 125
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        let evidence = try local.choiceEvidence(repeated)
+        try #require(evidence.interruptedIssues?[first.selection]?.dependencies[blocker.pending.requirement] != nil)
+        let afterRepeat = try local.selection
+        #expect(afterRepeat.revision == 4 && afterRepeat.gap == .observation)
+        if firstLoss { try #require(local.selection == beforeRepeat) }
+        try local.checkReceiptViews(lossAt: firstLoss ? 120 : 125)
+        if let attempted {
+            let stale = Refresh(selection: first.selection, revision: 2, requirements: [blocker.proof])
+            try #require(local.prepare(.refresh(stale)).findings.rejection == .stale)
+            try local.replaceRefresh(stale, at: #require(attempted.revision))
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func completedListingCanReinstateAConflictingIssueID(conflict: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        local.time = 105
+        local.supplyPrerequisites(first.prerequisites + [blocker])
+        try local.refresh()
+        local.time = 108
+        let peer = AdmissionFixture.pull(10)
+        try local.select(peer)
+        try local.loseSelection(at: 120)
+        local.time = 124
+        let grant = try local.delegate([AdmissionFixture.item, peer])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == peer.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+                partial.record(linked)
+                progress = partial
+                throw DuskError.observation
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            let observedID = conflict ? "other-23" : "issue-23"
+            listing.blockers[blocker.requirement] = observedID
+            progress = listing
+            var completed = blocker
+            completed.issueID = observedID
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                checks: first.prerequisites + [completed])
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.count == 1)
+        try #require(evidence.interruptedIssues?.values.first?.blockers.isEmpty == true)
+        let completed = try #require(evidence.observations.first)
+        let index = try #require(completed.prerequisites.firstIndex { $0.requirement == blocker.requirement })
+        #expect(completed.prerequisites[index].issueID == (conflict ? "other-23" : "issue-23"))
+        // This delegated receipt keeps the completed check but no listing mask.
+        #expect(evidence.nativeBlockers == nil)
+        let reason = conflict ? DuskError.identity : .observation
+        let held = try local.selection
+        #expect(evidence.holds[first.selection.uuidString] == reason && held.gap == reason)
+        try local.checkReceiptViews()
+    }
+
+    @Test func unkeyedAliasFailureCannotPreserveAnInventedIdentityHold() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        try local.loseSelection(at: 120)
+        local.time = 124
+        let grant = try local.delegate([AdmissionFixture.item, AdmissionFixture.pairAlias])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            if candidate.item == AdmissionFixture.pairAlias.item { throw DuskError.observation }
+            let read = try normal.observe(project, candidate, all, &progress)
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                checks: first.prerequisites)
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.count == 1)
+        try #require(evidence.interruptedIssues?.isEmpty != false)
+        try #require(evidence.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.gap == .observation)
+        try local.loseSelection(at: 130)
+        try local.checkReceiptViews()
+        try local.changeInterruption(reply, recipients: [first.selection], reason: .identity)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+}
+
+@Suite struct ReportingAdmissionAdjacentHistories {
+    @Test func anotherCompletedCandidateCannotEraseRetainedBlockerIdentity() throws {
+        var local = try AdmissionFixture()
+        local.supplyPrerequisites([])
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let key = "example/unmapped#22"
+        let pending = Check.pendingDelivery(key, issueID: "unmapped-22",
+                                            reason: "Missing verified project mapping.")
+        local.time = 110
+        let grant = try local.delegate([AdmissionFixture.item, AdmissionFixture.pull(9)], until: 111)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 { read.prerequisites = [pending] }
+            return read
+        })
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 111 })
+        else { throw DuskError.stale }
+        let firstEvidence = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && firstEvidence.observations.map(\.target.number) == [7, 9])
+        let retained = try local.selection
+        try #require(retained.revision == 2 && retained.observation.prerequisites == [pending])
+
+        var omitted = pending
+        omitted.issueID = nil
+        local.time = 112
+        local.supplyPrerequisites([omitted])
+        try local.refresh()
+        let omittedRead = try local.selection
+        try #require(omittedRead.revision == 2 && omittedRead.observation.prerequisites == [pending])
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[key] = "unmapped-22"
+            read.prerequisites = [pending]
+            progress = listing
+            return read
+        })
+        local.time = 115
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: key, outcome: .mergedDelivery,
+                                delivery: "example/unmapped#23", head: AdmissionFixture.head)
+        let attempt = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 2,
+                                                               requirements: [proof])), issue: linked, at: 120)
+        try #require(local.choiceEvidence(attempt).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test(arguments: [false, true])
+    func aFailedIssueLookupBindsOnlyItsResolvedPull(firstResolvesElsewhere: Bool) throws {
+        var local = try AdmissionFixture()
+        local.repository = AdmissionFixture.reverseReader([])
+        try local.register()
+        try local.select(.init(item: "example/review#17", requirements: []))
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        let linked = try #require(local.selection.observation.issue)
+        local.time = 110
+        local.repository = AdmissionFixture.reverseReader([blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+
+        let nominated = Check.Delivery(item: "example/review#11", id: "pull-11", head: nil)
+        let normal = AdmissionFixture.stub()
+        func failedReader(_ number: Int) -> RepositoryClient {
+            RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+                var partial = ObservationProgress(repository: 99, pullID: "pull-\(number)", number: number)
+                partial.resolvedPull = ("pull-\(number)", number)
+                partial.reverseReadOrder = DispatchTime.now().uptimeNanoseconds
+                partial.record(linked)
+                partial.blockers[blocker.pending.requirement] = "issue-23"
+                var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+                detail.delivery = nominated
+                partial.dependencies[blocker.pending.requirement] = detail
+                progress = partial
+                throw DuskError.observation
+            })
+        }
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: nominated.item, head: AdmissionFixture.head)
+        local.repository = failedReader(firstResolvesElsewhere ? 10 : 7)
+        local.time = 120
+        let earlier = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                      requirements: [proof])))
+        let afterFirst = try local.selection
+        try #require(earlier.kind == .refused && afterFirst.revision == 3)
+        local.repository = failedReader(7)
+        local.time = 125
+        let later = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                    requirements: [proof])))
+        try #require(later.kind == .refused)
+        let firstRead = try #require(local.choiceEvidence(earlier).interruptedIssues?[first.selection])
+        let secondRead = try #require(local.choiceEvidence(later).interruptedIssues?[first.selection])
+        #expect(firstRead.number == (firstResolvesElsewhere ? 10 : 7))
+        #expect(secondRead.number == 7)
+        let afterSecond = try local.selection
+        #expect(afterSecond.revision == (firstResolvesElsewhere ? 4 : 3))
+        #expect(afterSecond.observation.prerequisites.last?.delivery?.item == nominated.item)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test func aShorterRepeatedFailureCannotAuthorizeAnEarlierProof() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            guard read.target.number == 8 else { return read }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        local.time = 115
+        try #require(local.submit(.resume(local.expected)).kind == .committed)
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        func failingReader(withDetail: Bool) -> RepositoryClient {
+            RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.record(linked)
+                partial.blockers[blocker.pending.requirement] = "issue-23"
+                if withDetail {
+                    partial.dependencies[blocker.pending.requirement] = .init(issueID: "issue-23", closed: false)
+                }
+                progress = partial
+                throw DuskError.observation
+            })
+        }
+        local.repository = failingReader(withDetail: true)
+        local.time = 120
+        let attempted = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                        requirements: [blocker.proof])))
+        let afterFirst = try local.selection
+        try #require(attempted.kind == .refused && afterFirst.revision == 4)
+        local.repository = failingReader(withDetail: false)
+        local.time = 125
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        let partial = try #require(local.choiceEvidence(repeated).interruptedIssues?[first.selection])
+        try #require(partial.dependencies.isEmpty && partial.blockers[blocker.pending.requirement] == "issue-23")
+        try #require(local.choiceEvidence(attempted).gap == .observation)
+        try #require(local.choiceEvidence(repeated).gap == .observation)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews(lossAt: 120)
+        let stale = Refresh(selection: first.selection, revision: 2, requirements: [blocker.proof])
+        try local.replaceRefresh(stale, at: #require(attempted.revision))
+        if let unsupported = try? local.capture(3720) {
+            let age = try unsupported.selectionCheck(first).gap?.elapsed
+            #expect(age == 3595)
+        }
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func aStaleProofRetainsOnlyItsNominatedPull(changeDelivery: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let request = Refresh(selection: first.selection, revision: 2, requirements: [proof])
+        let proposal = try local.prepare(.refresh(request)).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let retained = try local.selection
+        try #require(refused.kind == .refused && retained.revision == 3)
+        try #require(retained.observation.prerequisites.last?.verified == false)
+        try #require(retained.observation.prerequisites.last?.delivery?.item == "example/review#11")
+        try #require(retained.observation.prerequisites.last?.delivery?.head == nil)
+        let linked = try #require(retained.observation.issue)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try #require(local.choiceEvidence(followup).interruptedIssues?[first.selection] != nil)
+        if changeDelivery {
+            let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                    delivery: "example/review#8", head: AdmissionFixture.head)
+            let altered = Refresh(selection: first.selection, revision: 3, requirements: [other])
+            try local.replaceRefresh(altered, at: #require(followup.revision))
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        } else {
+            try local.checkReceiptViews()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aDifferentAliasCannotNominateTheOriginalBlocker(differentIssue: Bool) throws {
+        var local = try AdmissionFixture()
+        let blocker = AdmissionFixture.amendment(22)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [blocker.proof])
+        local.supplyPrerequisites([blocker.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let otherProof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                     delivery: "example/review#9", head: AdmissionFixture.head)
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: [otherProof])
+        local.time = 120
+        let grant = try local.delegate([alias])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            var detail = ObservationProgress.Dependency(issueID: differentIssue ? "other-22" : "issue-22",
+                                                        closed: true)
+            detail.delivery = .init(item: "example/review#9", id: "pull-9", head: nil)
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        let reason: DuskError = differentIssue ? .identity : .observation
+        try #require(reply.kind == .refused && evidence.holds[first.selection.uuidString] == reason)
+        let failed = try #require(evidence.interruptedIssues?[first.selection])
+        #expect(failed.dependencies[blocker.pending.requirement]?.delivery?.item == "example/review#9")
+        #expect(failed.dependencies[blocker.pending.requirement]?.issueID ==
+                (differentIssue ? "other-22" : "issue-22"))
+        try #require(local.selection.gap == reason)
+        try #require(local.selection.observation.prerequisites.first?.delivery?.item == "example/review#8")
+        try local.checkReceiptViews()
+        if !differentIssue {
+            local.time = 130
+            local.supplyPrerequisites([blocker.verified])
+            try local.refresh()
+            try local.changeInterruption(reply, recipients: [first.selection], reason: .identity)
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        }
+    }
+
+    enum AliasVisit: CaseIterable, Sendable {
+        case missingMerge, verifiedOnly, pendingSecond, changedBaseThird
+    }
+
+    @Test(arguments: AliasVisit.allCases)
+    func anAliasRecheckUsesTheSelectionsCompleteProof(visit: AliasVisit) throws {
+        var local = try AdmissionFixture()
+        let original = AdmissionFixture.amendment(22)
+        let blocker = AdmissionFixture.amendment(23)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [original.proof])
+        let issueAlias = Candidate(item: AdmissionFixture.pairAlias.item,
+                                   pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                                   requirements: [original.proof])
+        let pullAlias = Candidate(item: AdmissionFixture.pullAlias.item, requirements: [original.proof])
+        local.supplyPrerequisites([original.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let initial = try local.selection
+        let linked = try #require(initial.observation.issue)
+        let originalChecks = initial.observation.prerequisites
+        try #require(first.prerequisites.first?.delivery?.merge == nil)
+        try #require(originalChecks.first?.delivery?.merge == AdmissionFixture.tree)
+        local.time = 110
+        local.supplyPrerequisites(originalChecks + [blocker.pending])
+        try local.refresh()
+        local.time = 115
+        local.supplyPrerequisites(originalChecks + [blocker.verified])
+        try #require(local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                requirements: [blocker.proof]))).kind == .committed)
+        let proofAtThree = try local.selection
+        try #require(proofAtThree.revision == 3)
+        try #require(proofAtThree.observation.prerequisites.allSatisfy { $0.delivery?.merge == AdmissionFixture.tree })
+        let pin = try #require(blocker.verified.delivery)
+        let pending = Check(requirement: blocker.pending.requirement, result: blocker.verified.result,
+                            verified: false, evidence: "Recheck required.", next: "Verify delivery.",
+                            outcome: .mergedDelivery, issueID: "issue-23",
+                            delivery: .init(item: pin.item, id: pin.id, head: nil), proofReadOrder: 42)
+        let base = visit == .missingMerge ? first.prerequisites : Array(proofAtThree.observation.prerequisites.dropLast())
+        let verified = visit == .missingMerge ? first.prerequisites + [blocker.verified]
+                                              : proofAtThree.observation.prerequisites
+        let candidates: [Candidate]
+        switch visit {
+        case .verifiedOnly: candidates = [direct]
+        case .pendingSecond: candidates = [direct, pullAlias]
+        case .changedBaseThird, .missingMerge: candidates = [direct, pullAlias, issueAlias]
+        }
+        local.time = 129
+        let grant = try local.delegate(candidates)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == pullAlias.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.record(linked)
+                var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+                detail.delivery = pending.delivery
+                detail.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+                detail.observedHead = AdmissionFixture.head
+                detail.merge = AdmissionFixture.tree
+                partial.dependencies[pending.requirement] = detail
+                progress = partial
+                return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                    checks: base + [pending])
+            }
+            return AdmissionFixture.receiptRead(read, changingBase: candidate.item == issueAlias.item,
+                                                issue: linked, checks: verified)
+        })
+        local.time = 130
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(evidence.observations.count == candidates.count)
+        #expect(evidence.observations.map { $0.prerequisites.last?.verified } ==
+                candidates.map { $0.item != pullAlias.item })
+        #expect(evidence.observations.first?.prerequisites.first?.delivery?.merge ==
+                (visit == .missingMerge ? nil : AdmissionFixture.tree))
+        let held = try local.selection
+        switch visit {
+        case .missingMerge:
+            try #require(held.revision == 5 && held.gap == .identity)
+            try #require(held.observation.prerequisites.last?.verified == true)
+            try local.checkReceiptViews()
+        case .verifiedOnly:
+            try #require(held.revision == 3 && held.gap == nil)
+            try #require(held.observation.prerequisites.last?.verified == true)
+            try local.checkReceiptViews()
+        case .pendingSecond:
+            try #require(held.revision == 4 && held.observation.prerequisites.last?.verified == false)
+            #expect(held.gap == .observation)
+            try local.checkReceiptViews()
+        case .changedBaseThird:
+            try #require(held.revision == 5 && held.gap == .identity)
+            try #require(held.observation.prerequisites.last?.verified == false)
+            let attempted = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 5,
+                                                                     requirements: [blocker.proof])), issue: linked,
+                                                     at: 135)
+            try #require(local.choiceEvidence(attempted).interruptedIssues?[first.selection] != nil)
+            try local.checkReceiptViews()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func anUnmaskedCompletedListingCanConflictWithAClaimedPeerID(conflict: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        local.time = 108
+        let peer = AdmissionFixture.pull(10)
+        try local.select(peer)
+        local.time = 124
+        let grant = try local.delegate([AdmissionFixture.item, peer])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == peer.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+                partial.record(linked)
+                partial.blockers[blocker.requirement] = conflict ? "other-23" : "issue-23"
+                progress = partial
+                throw DuskError.observation
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[blocker.requirement] = "issue-23"
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                checks: first.prerequisites + [blocker])
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.count == 1)
+        try #require(evidence.nativeBlockers == nil)
+        #expect(evidence.observations.first?.prerequisites.last?.issueID == "issue-23")
+        let partial = try #require(evidence.interruptedIssues?[first.selection])
+        #expect(partial.blockers[blocker.requirement] == (conflict ? "other-23" : "issue-23"))
+        let reason: DuskError = conflict ? .identity : .observation
+        let held = try local.selection
+        #expect(held.gap == reason && evidence.holds[first.selection.uuidString] == reason)
+        #expect(held.observation.prerequisites.contains { $0.requirement == blocker.requirement
+            && $0.issueID == "issue-23" })
+        try local.checkReceiptViews()
+    }
+}
+
+/// Check report reconstruction after completed reads, interrupted reads, and later recovery.
+@Suite struct ReportingAdmissionFurtherHistories {
+    @Test func aFailedListingDoesNotRestartAnExistingGap() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            guard read.target.number == 8 else { return read }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        local.time = 115
+        try #require(local.submit(.resume(local.expected)).kind == .committed)
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        func failedRead(listed: Bool) -> RepositoryClient {
+            RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.record(linked)
+                if listed {
+                    partial.blockers[blocker.pending.requirement] = "issue-23"
+                    partial.dependencies[blocker.pending.requirement] = .init(issueID: "issue-23", closed: false)
+                }
+                progress = partial
+                throw DuskError.observation
+            })
+        }
+        local.repository = failedRead(listed: true)
+        local.time = 120
+        let attempt = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                      requirements: [blocker.proof])))
+        try #require(attempt.kind == .refused)
+        try #require(local.selection.revision == 4)
+        local.repository = failedRead(listed: false)
+        local.time = 125
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        let partial = try #require(local.choiceEvidence(repeated).interruptedIssues?[first.selection])
+        try #require(partial.blockers.isEmpty && partial.dependencies.isEmpty)
+        let afterRepeated = try local.selection
+        try #require(afterRepeated.revision == 4 && afterRepeated.gap == .observation)
+        try local.checkReceiptViews(lossAt: 120)
+        let stale = Refresh(selection: first.selection, revision: 2, requirements: [blocker.proof])
+        try local.replaceRefresh(stale, at: #require(attempt.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func aStalePeerProofRetainsItsNominatedPull(changeDelivery: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        let resume = try local.resumeWithRelatedBlockers(first.prerequisites, direct: false, lastSlot: false)
+        try #require(resume.kind == .committed)
+        try #require(local.selection.revision == 2)
+        try #require(local.selection.observation.prerequisites.last?.requirement == blocker.pending.requirement)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection, revision: 2,
+                                                         requirements: [proof]))).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let retained = try local.selection
+        try #require(refused.kind == .refused && retained.revision == 3)
+        try #require(retained.observation.prerequisites.last?.delivery?.item == "example/review#11")
+        try #require(retained.observation.prerequisites.last?.delivery?.head == nil)
+        let linked = try #require(retained.observation.issue)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        if changeDelivery {
+            let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                    delivery: "example/review#12", head: AdmissionFixture.head)
+            try local.replaceRefresh(.init(selection: first.selection, revision: 3,
+                                           requirements: [other]), at: #require(followup.revision))
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        } else {
+            try local.checkReceiptViews()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aMatchingDesignationKeepsAnInstalledProof(useIssueAlias: Bool) throws {
+        var local = try AdmissionFixture()
+        let original = AdmissionFixture.amendment(22)
+        let blocker = AdmissionFixture.amendment(23)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [original.proof])
+        local.supplyPrerequisites([original.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        local.time = 110
+        local.supplyPrerequisites([original.verified, blocker.pending])
+        try local.refresh()
+        local.time = 115
+        local.supplyPrerequisites([original.verified, blocker.verified])
+        let proof = Refresh(selection: first.selection, revision: 2, requirements: [blocker.proof])
+        try #require(local.submit(.refresh(proof)).kind == .committed)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == AdmissionFixture.head)
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: [original.proof])
+        local.time = 120
+        try local.select(useIssueAlias ? alias : direct)
+        try #require(local.selection.observation.prerequisites.last?.verified == true)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == AdmissionFixture.head)
+        try local.checkReceiptViews()
+    }
+
+    @Test func anEarlierPendingAliasCannotSurviveLaterVerification() throws {
+        var local = try AdmissionFixture()
+        let original = AdmissionFixture.amendment(22)
+        let blocker = AdmissionFixture.amendment(23)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [original.proof])
+        let issueAlias = Candidate(item: AdmissionFixture.pairAlias.item,
+                                   pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                                   requirements: [original.proof])
+        let pullAlias = Candidate(item: AdmissionFixture.pullAlias.item, requirements: [original.proof])
+        local.supplyPrerequisites([original.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let originalChecks = try local.selection.observation.prerequisites
+        local.time = 110
+        local.supplyPrerequisites(originalChecks + [blocker.pending])
+        try local.refresh()
+        local.time = 115
+        local.supplyPrerequisites(originalChecks + [blocker.verified])
+        try #require(local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                requirements: [blocker.proof]))).kind == .committed)
+        let verified = try local.selection.observation.prerequisites
+        try #require(local.selection.revision == 3)
+        try #require(verified.allSatisfy { $0.delivery?.merge == AdmissionFixture.tree })
+        let pin = try #require(blocker.verified.delivery)
+        let pending = Check(requirement: blocker.pending.requirement, result: blocker.verified.result,
+                            verified: false, evidence: "Recheck required.", next: "Verify delivery.",
+                            outcome: .mergedDelivery, issueID: "issue-23",
+                            delivery: .init(item: pin.item, id: pin.id, head: nil), proofReadOrder: 42)
+        local.time = 129
+        let grant = try local.delegate([pullAlias, direct, issueAlias])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == pullAlias.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.record(linked)
+                var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+                detail.delivery = pending.delivery
+                detail.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+                detail.observedHead = AdmissionFixture.head
+                detail.merge = AdmissionFixture.tree
+                partial.dependencies[pending.requirement] = detail
+                progress = partial
+                return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                    checks: Array(verified.dropLast()) + [pending])
+            }
+            return AdmissionFixture.receiptRead(read, changingBase: candidate.item == issueAlias.item,
+                                                issue: linked, checks: verified)
+        })
+        local.time = 130
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        let held = try local.selection
+        try #require(evidence.observations.count == 3 && held.revision == 6 && held.gap == .identity)
+        try #require(evidence.observations.map { $0.prerequisites.last?.verified } == [false, true, true])
+        try #require(held.observation.prerequisites.last?.verified == true)
+        try local.checkReceiptViews()
+        let interrupted = try local.interruptReceipt(.refresh(.init(selection: first.selection)), issue: linked, at: 135)
+        try #require(local.choiceEvidence(interrupted).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews()
+        try local.replaceRefresh(.init(selection: first.selection, revision: 6,
+                                       requirements: [blocker.proof]), at: #require(interrupted.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func anIndependentListingCanConflictWithAPeerClaim(conflict: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        local.time = 108
+        let peer = AdmissionFixture.pull(10)
+        try local.select(peer)
+        let independent = Candidate(item: AdmissionFixture.item.item,
+                                    requirements: [.init(issue: blocker.requirement, result: "Independent review")])
+        local.time = 124
+        let grant = try local.delegate([independent, peer])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == peer.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+                partial.record(linked)
+                partial.blockers[blocker.requirement] = conflict ? "other-23" : "issue-23"
+                progress = partial
+                throw DuskError.observation
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[blocker.requirement] = "issue-23"
+            progress = listing
+            let check = Check(requirement: blocker.requirement, result: "Independent review", verified: false,
+                              evidence: "Independent result unverified.", next: "Verify independent result.",
+                              issueID: "issue-23")
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                checks: first.prerequisites + [check])
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.count == 1 && evidence.nativeBlockers == nil)
+        try #require(evidence.observations.first?.prerequisites.last?.outcome == nil)
+        try #require(evidence.observations.first?.prerequisites.last?.issueID == "issue-23")
+        try #require(evidence.interruptedIssues?[first.selection]?.blockers[blocker.requirement] ==
+                     (conflict ? "other-23" : "issue-23"))
+        let reason: DuskError = conflict ? .identity : .observation
+        try #require(local.selection.gap == reason && evidence.holds[first.selection.uuidString] == reason)
+        try local.checkReceiptViews()
+    }
+
+    @Test func aCompletedDifferentTermsAliasCannotInventAnIdentityHold() throws {
+        var local = try AdmissionFixture()
+        let blocker = AdmissionFixture.amendment(22)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [blocker.proof])
+        local.supplyPrerequisites([blocker.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let otherProof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                     delivery: "example/review#9", head: AdmissionFixture.head)
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: [otherProof])
+        let other = Check(requirement: blocker.verified.requirement, result: blocker.verified.result,
+                          verified: true,
+                          evidence: Check.Delivery.evidence(item: "example/review#9", head: AdmissionFixture.head,
+                                                            merge: AdmissionFixture.tree),
+                          next: blocker.verified.next, outcome: blocker.verified.outcome,
+                          issueID: blocker.verified.issueID,
+                          delivery: .init(item: "example/review#9", id: "pull-9",
+                                          head: AdmissionFixture.head, merge: AdmissionFixture.tree),
+                          proofReadOrder: blocker.verified.proofReadOrder)
+        let completedOther = other
+        local.time = 120
+        let grant = try local.delegate([alias, direct])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == alias.item {
+                var observed = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                                   number: read.target.number)
+                observed.record(linked)
+                observed.blockers[blocker.pending.requirement] = "issue-22"
+                var detail = ObservationProgress.Dependency(issueID: "issue-22", closed: true)
+                detail.delivery = completedOther.delivery
+                detail.observedHead = AdmissionFixture.head
+                detail.merge = AdmissionFixture.tree
+                detail.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+                detail.linkReadOrder = DispatchTime.now().uptimeNanoseconds
+                observed.dependencies[blocker.pending.requirement] = detail
+                progress = observed
+                return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked, checks: [completedOther])
+            }
+            throw DuskError.observation
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.count == 1)
+        try #require(evidence.observations.first?.prerequisites.last?.delivery?.item == "example/review#9")
+        try #require(evidence.observations.first?.prerequisites.last?.evidence
+                     == Check.Delivery.evidence(item: "example/review#9", head: AdmissionFixture.head,
+                                                 merge: AdmissionFixture.tree))
+        try #require(evidence.observations.first?.prerequisites.last?.issueID == "issue-22")
+        try #require(evidence.interruptedIssues == nil)
+        try #require(evidence.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.gap == .observation)
+        try #require(local.selection.observation.prerequisites.first?.delivery?.item == "example/review#8")
+        try #require(local.selection.observation.prerequisites.first?.evidence == blocker.verified.evidence)
+        try #require(local.selection.observation.prerequisites.first?.issueID == "issue-22")
+        try local.checkReceiptViews()
+        local.time = 130
+        local.supplyPrerequisites([blocker.verified])
+        try local.refresh()
+        try #require(local.selection.gap == nil)
+        try #require(local.selection.observation.prerequisites.first?.delivery?.item == "example/review#8")
+        try #require(local.selection.observation.prerequisites.first?.issueID == "issue-22")
+        try local.checkReceiptViews()
+        try local.changeInterruption(reply, recipients: [first.selection], reason: .identity)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func twoMatchingAliasesPreserveARetainedUnmappedIssue() throws {
+        var local = try AdmissionFixture()
+        local.supplyPrerequisites([])
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let key = "example/unmapped#22"
+        let pending = Check.pendingDelivery(key, issueID: "unmapped-22",
+                                            reason: "Missing verified project mapping.")
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: AdmissionFixture.item.requirements)
+        local.time = 110
+        let grant = try local.delegate([AdmissionFixture.item, alias], until: 111)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            read.prerequisites = [pending]
+            return read
+        })
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 111 })
+        else { throw DuskError.stale }
+        let evidence = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && evidence.observations.count == 2)
+        try #require(evidence.observations.allSatisfy { $0.target.number == 7 && $0.prerequisites == [pending] })
+        let retained = try local.selection
+        try #require(retained.revision == 2 && retained.observation.prerequisites == [pending])
+        var omitted = pending
+        omitted.issueID = nil
+        local.time = 112
+        local.supplyPrerequisites([omitted])
+        try local.refresh()
+        let afterOmission = try local.selection
+        try #require(afterOmission.revision == 2 && afterOmission.observation.prerequisites == [pending])
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[key] = "unmapped-22"
+            read.prerequisites = [pending]
+            progress = listing
+            return read
+        })
+        local.time = 115
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: key, outcome: .mergedDelivery,
+                                delivery: "example/unmapped#23", head: AdmissionFixture.head)
+        let attempt = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 2,
+                                                               requirements: [proof])), issue: linked, at: 120)
+        try #require(local.choiceEvidence(attempt).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test(arguments: [false, true])
+    func recoveryKeepsTheCompletedListingIdentity(conflict: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        local.time = 108
+        let peer = AdmissionFixture.pull(10)
+        try local.select(peer)
+        local.time = 124
+        let grant = try local.delegate([AdmissionFixture.item, peer])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if candidate.item == peer.item {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+                partial.record(linked)
+                partial.blockers[blocker.requirement] = conflict ? "other-23" : "issue-23"
+                progress = partial
+                throw DuskError.observation
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[blocker.requirement] = "issue-23"
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                checks: first.prerequisites + [blocker])
+        })
+        local.time = 125
+        let held = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(held)
+        try #require(held.kind == .refused && evidence.observations.count == 1)
+        let reason: DuskError = conflict ? .identity : .observation
+        try #require(local.selection.gap == reason && evidence.holds[first.selection.uuidString] == reason)
+        try #require(local.selection.observation.prerequisites.last?.issueID == "issue-23")
+        try local.checkReceiptViews()
+        local.time = 130
+        local.supplyPrerequisites(first.prerequisites + [blocker])
+        try local.refresh()
+        try #require(local.selection.gap == nil)
+        try #require(local.selection.observation.prerequisites.last?.issueID == "issue-23")
+        try local.checkReceiptViews()
+    }
+}
+
+/// Compare retained writer facts with the receipt history used by both report views.
+@Suite struct ReportingAdmissionRetainedHistories {
+    @Test(arguments: [false, true])
+    func aFailedLinkLookupCannotFinanceAnEarlierAmendment(beforeIssue: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            guard read.target.number == 8 else { return read }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        local.time = 115
+        try #require(local.submit(.resume(local.expected)).kind == .committed)
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            partial.dependencies[blocker.pending.requirement] = .init(issueID: "issue-23", closed: false)
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let attempted = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                        requirements: [blocker.proof])))
+        try #require(attempted.kind == .refused)
+        try #require(local.selection.revision == 4)
+        let target = try local.selection.target
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+            partial.pull = ((target.base.repository, target.base.name, target.base.branch, target.base.commit),
+                            (target.head.repository, target.head.name, target.head.branch, target.head.commit),
+                            target.state)
+            partial.linkReadOrder = DispatchTime.now().uptimeNanoseconds
+            if !beforeIssue { partial.record(linked) }
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 125
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        let failed = try #require(local.choiceEvidence(repeated).interruptedIssues?[first.selection])
+        let after = try local.selection
+        try #require(failed.samePull(as: after))
+        #expect(failed.issue == (beforeIssue ? nil : linked))
+        try #require(failed.blockers.isEmpty && failed.dependencies.isEmpty)
+        try #require(after.revision == 4 && after.gap == .observation)
+        try local.checkReceiptViews(lossAt: 120)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 2,
+                                       requirements: [blocker.proof]), at: #require(attempted.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func aStaleProofKeepsANominationFromEitherPeerListing(completedPeer: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 115
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 {
+                return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                    checks: first.prerequisites)
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            progress = listing
+            if !completedPeer { throw DuskError.observation }
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        let resume = try local.submit(.resume(local.expected))
+        let resumeEvidence = try local.choiceEvidence(resume)
+        let stored = try local.selection
+        try #require(resume.kind == .committed && stored.revision == 2)
+        try #require(stored.observation.prerequisites.last?.issueID == "issue-23")
+        #expect(resumeEvidence.observations.count == (completedPeer ? 2 : 1))
+        if completedPeer { try #require(resumeEvidence.nativeBlockers == nil) }
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection, revision: 2,
+                                                         requirements: [proof]))).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let reduced = try local.choiceEvidence(refused)
+        let retained = try local.selection
+        try #require(refused.kind == .refused && reduced.observations.count == 1 && retained.revision == 3)
+        try #require(retained.observation.prerequisites.last?.delivery?.item == "example/review#11")
+        try #require(retained.observation.prerequisites.last?.delivery?.head == nil)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try local.checkReceiptViews()
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 3,
+                                       requirements: [other]), at: #require(followup.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func anInterruptedProofRetainsItsObjectAcrossAConcurrentRefusal(stale: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+            detail.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+            detail.pullReadOrder = DispatchTime.now().uptimeNanoseconds
+            detail.observedHead = AdmissionFixture.head
+            detail.linkReadOrder = DispatchTime.now().uptimeNanoseconds
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection, revision: 2,
+                                                         requirements: [proof]))).decide()
+        if stale { try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused) }
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { stale ? 125 : 120 })
+        else { throw DuskError.stale }
+        let evidence = try local.choiceEvidence(refused)
+        let retained = try local.selection
+        try #require(refused.kind == .refused && retained.revision == 3)
+        try #require(evidence.observations.isEmpty && evidence.interruptedIssues?[first.selection] != nil)
+        try #require(evidence.rechecked.contains(first.selection) == stale)
+        #expect(evidence.selection == (stale ? nil : first.selection))
+        try #require(retained.observation.prerequisites.last?.delivery?.item == "example/review#11")
+        try #require(retained.observation.prerequisites.last?.delivery?.head == nil)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try local.checkReceiptViews()
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 3,
+                                       requirements: [other]), at: #require(followup.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func aProofRequestMustNameTheDeliveryThatWasRead(staleCompleted: Bool) throws {
+        var local = try AdmissionFixture()
+        let blocker = AdmissionFixture.visitBlocker
+        if staleCompleted {
+            try local.admit()
+        } else {
+            local.repository = AdmissionFixture.reverseReader([])
+            try local.register()
+            try local.select(.init(item: "example/review#17", requirements: []))
+            try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        }
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        local.time = 110
+        if staleCompleted {
+            local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        } else {
+            local.repository = AdmissionFixture.reverseReader([blocker.pending])
+        }
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let original = Refresh(selection: first.selection, revision: 2, requirements: [proof])
+        let firstReply: Reply
+        if staleCompleted {
+            var verified = blocker.verified
+            verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                      head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+            local.time = 120
+            local.supplyPrerequisites(first.prerequisites + [verified])
+            let proposal = try local.prepare(.refresh(original)).decide()
+            try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+            guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 125 })
+            else { throw DuskError.stale }
+            firstReply = reduced
+            let read = try #require(local.choiceEvidence(reduced).observations.first)
+            try #require(read.prerequisites.last?.delivery?.item == "example/review#11")
+        } else {
+            let normal = AdmissionFixture.stub()
+            local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.resolvedPull = ("pull-7", 7)
+                partial.reverseReadOrder = DispatchTime.now().uptimeNanoseconds
+                partial.record(linked)
+                partial.blockers[blocker.pending.requirement] = "issue-23"
+                var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+                detail.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+                partial.dependencies[blocker.pending.requirement] = detail
+                progress = partial
+                throw DuskError.observation
+            })
+            local.time = 120
+            firstReply = try local.submit(.refresh(original))
+            let detail = try #require(local.choiceEvidence(firstReply)
+                .interruptedIssues?[first.selection]?.dependencies[blocker.pending.requirement])
+            try #require(detail.delivery?.item == "example/review#11")
+        }
+        let retained = try local.selection
+        try #require(firstReply.kind == .refused && retained.revision == 3)
+        try #require(retained.observation.prerequisites.last?.delivery?.item == "example/review#11")
+        local.time = 130
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try #require(followup.kind == .refused)
+        try local.checkReceiptViews()
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 2,
+                                       requirements: [other]), at: #require(firstReply.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func anOverwrittenAliasConflictCannotBecomeTheFinalHold(conflictingObject: Bool) throws {
+        var local = try AdmissionFixture()
+        let blocker = AdmissionFixture.amendment(22)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [blocker.proof])
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: [blocker.proof])
+        local.supplyPrerequisites([blocker.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        var observed = blocker.verified
+        observed.delivery = .init(item: "example/review#8",
+                                  id: conflictingObject ? "other-pull-8" : "pull-8",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        let completed = observed
+        local.time = 120
+        let grant = try local.delegate([alias, direct])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            guard candidate.item == alias.item else { throw DuskError.observation }
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.pending.requirement] = "issue-22"
+            var detail = ObservationProgress.Dependency(issueID: "issue-22", closed: true)
+            detail.delivery = completed.delivery
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked, checks: [completed])
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.count == 1)
+        try #require(evidence.observations.first?.prerequisites.first?.delivery?.id ==
+                     (conflictingObject ? "other-pull-8" : "pull-8"))
+        try #require(evidence.interruptedIssues == nil)
+        try #require(evidence.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.gap == .observation)
+        try #require(local.selection.observation.prerequisites.first?.delivery?.id == "pull-8")
+        try local.checkReceiptViews()
+        local.time = 130
+        local.supplyPrerequisites([blocker.verified])
+        try local.refresh()
+        try #require(local.selection.gap == nil)
+        try #require(local.selection.observation.prerequisites.first?.delivery?.id == "pull-8")
+        try local.checkReceiptViews()
+        try local.changeInterruption(reply, recipients: [first.selection], reason: .identity)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func conflictingReducedAliasesKeepTheFirstListedIssue(conflict: Bool) throws {
+        var local = try AdmissionFixture()
+        local.supplyPrerequisites([])
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let key = "example/unmapped#22"
+        let pending = Check.pendingDelivery(key, issueID: "unmapped-22",
+                                            reason: "Missing verified project mapping.")
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: AdmissionFixture.item.requirements)
+        local.time = 110
+        let grant = try local.delegate([AdmissionFixture.item, alias], until: 111)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            let id = conflict && candidate.item == alias.item ? "other-22" : "unmapped-22"
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[key] = id
+            var check = pending
+            check.issueID = id
+            read.prerequisites = [check]
+            progress = listing
+            return read
+        })
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 111 })
+        else { throw DuskError.stale }
+        let evidence = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && evidence.observations.count == 2)
+        try #require(evidence.observations.map { $0.prerequisites.first?.issueID } ==
+                     ["unmapped-22", conflict ? "other-22" : "unmapped-22"])
+        let held = try local.selection
+        try #require(held.revision == 2 && held.observation.prerequisites == [pending])
+        #expect(held.gap == (conflict ? .identity : nil))
+        var omitted = pending
+        omitted.issueID = nil
+        local.time = 112
+        local.supplyPrerequisites([omitted])
+        try local.refresh()
+        let afterOmission = try local.selection
+        let revision = conflict ? 3 : 2
+        try #require(afterOmission.revision == revision && afterOmission.gap == nil)
+        try #require(afterOmission.observation.prerequisites == [pending])
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            var listing = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            listing.record(linked)
+            listing.blockers[key] = "unmapped-22"
+            read.prerequisites = [pending]
+            progress = listing
+            return read
+        })
+        local.time = 115
+        try local.refresh()
+        try #require(local.selection.revision == revision)
+        let proof = Requirement(issue: key, outcome: .mergedDelivery,
+                                delivery: "example/unmapped#23", head: AdmissionFixture.head)
+        let attempt = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: revision,
+                                                               requirements: [proof])), issue: linked, at: 120)
+        try #require(local.choiceEvidence(attempt).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test(arguments: [false, true])
+    func aDelegatedInterruptionRequiresItsRecipientHold(omitHold: Bool) throws {
+        var local = try AdmissionFixture()
+        let blocker = AdmissionFixture.amendment(22)
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [blocker.proof])
+        local.supplyPrerequisites([blocker.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let otherProof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                     delivery: "example/review#9", head: AdmissionFixture.head)
+        let alias = Candidate(item: AdmissionFixture.pairAlias.item,
+                              pullRequest: AdmissionFixture.pairAlias.pullRequest,
+                              requirements: [otherProof])
+        local.time = 120
+        let grant = try local.delegate([alias])
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            var detail = ObservationProgress.Dependency(issueID: "issue-22", closed: true)
+            detail.delivery = .init(item: "example/review#9", id: "pull-9", head: nil)
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 125
+        let reply = try local.submit(local.delegated(grant))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(reply.kind == .refused && evidence.observations.isEmpty)
+        try #require(evidence.rechecked == [first.selection] && evidence.gap != nil)
+        try #require(evidence.interruptedIssues?[first.selection] != nil)
+        try #require(evidence.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.gap == .observation)
+        try local.checkReceiptViews(lossAt: 125)
+        local.time = 130
+        local.supplyPrerequisites([blocker.verified])
+        try local.refresh()
+        try #require(local.selection.gap == nil)
+        try local.checkReceiptViews()
+        if omitHold {
+            try local.changeInterruption(reply, recipients: [first.selection], reason: nil)
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        }
+    }
+}
+
+/// Check the reasons a reader must retain across interrupted admission decisions.
+@Suite struct ReportingAdmissionReasonControls {
+    @Test func anUnrelatedInterruptedAliasLeavesTheConfirmedSelectionUnheld() throws {
+        var local = try AdmissionFixture()
+        let (reply, _) = try local.failedChoice(shared: false)
+        let first = try local.task
+        let evidence = try local.choiceEvidence(reply)
+        try #require(evidence.holds[first.selection.uuidString] == nil)
+        try #require(evidence.interruptedIssues?[first.selection] == nil)
+        let snapshot = try local.capture(3720)
+        #expect(try snapshot.selectionCheck(first).gap?.elapsed == 3590)
+        #expect(snapshot.reportViews.choice == .fallback(includeJSON: true))
+    }
+
+    @Test func anIndependentResumeCannotLoseOnlyOneFailedRecipientsReason() throws {
+        var local = try AdmissionFixture()
+        let (first, second) = try local.admitPair()
+        try local.submit(.pause)
+        local.time = 125
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, candidate, _, _ in
+            throw candidate.item == AdmissionFixture.item.item ? DuskError.unsafePath : DuskError.observation
+        })
+        let reply = try local.submit(.resume(local.expected))
+        let evidence = try local.choiceEvidence(reply)
+        try #require(evidence.observations.isEmpty)
+        try #require(Set(evidence.rechecked) == [first.selection, second.selection])
+        try #require(evidence.holds[first.selection.uuidString] == .unsafePath)
+        try #require(evidence.holds[second.selection.uuidString] == .observation)
+        let intact = try local.capture(3725)
+        #expect(try intact.selectionCheck(first).gap?.elapsed == 3600)
+        #expect(try intact.selectionCheck(second).gap?.elapsed == 3600)
+        #expect(intact.reportViews.choice == .fallback(includeJSON: true))
+        try local.removeHold(reply, recipient: first.selection, reason: .unsafePath)
+        #expect(throws: DuskError.incompatible) { _ = try local.capture(3725) }
+    }
+
+    @Test(arguments: [0, 1], [false, true])
+    func aRetryCannotEraseASharedFailedRecipientsHold(writes: Int, removePeer: Bool) throws {
+        var local = try AdmissionFixture()
+        let (reply, first, peer) = try local.sharedInterruption(writes: writes, shared: true)
+        let removed = removePeer ? peer : first
+        let evidence = try local.choiceEvidence(reply)
+        try #require(evidence.holds[first.uuidString] == .observation)
+        try #require(evidence.holds[peer.uuidString] == .observation)
+        try #require(evidence.interruptedIssues?[first] != nil)
+        try local.changeInterruption(reply, recipients: [removed], reason: nil)
+        #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+    }
+
+    @Test(arguments: [0, 1])
+    func anUnsharedFailureDoesNotHoldTheOtherSelection(writes: Int) throws {
+        var local = try AdmissionFixture()
+        let (reply, first, peer) = try local.sharedInterruption(writes: writes, shared: false)
+        let evidence = try local.choiceEvidence(reply)
+        try #require(evidence.holds[first.uuidString] == nil)
+        try #require(evidence.holds[peer.uuidString] == .observation)
+        try #require(evidence.interruptedIssues?[first] == nil)
+        let snapshot = try local.capture(3720)
+        #expect(try snapshot.selectionCheck(try local.task).gap?.elapsed == 3590)
+        #expect(snapshot.reportViews.choice == .fallback(includeJSON: true))
+        try local.changeInterruption(reply, recipients: [peer], reason: nil)
+        #expect(throws: DuskError.incompatible) { _ = try local.capture(3720) }
+    }
+
+    @Test func aResolvedPeerCannotRewriteTheRequestedDelivery() throws {
+        var local = try AdmissionFixture()
+        local.repository = AdmissionFixture.reverseReader([])
+        try local.register()
+        try local.select(.init(item: "example/review#17", requirements: []))
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.repository = AdmissionFixture.reverseReader([blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let normal = AdmissionFixture.stub()
+        func interrupted(_ number: Int) -> RepositoryClient {
+            RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+                var partial = ObservationProgress(repository: 99, pullID: "pull-\(number)", number: number)
+                partial.issue = linked
+                partial.issueReadOrder = 10
+                partial.resolvedPull = ("pull-\(number)", number)
+                partial.reverseReadOrder = 5
+                partial.blockers[blocker.pending.requirement] = "issue-23"
+                var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+                detail.readOrder = 20
+                detail.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+                partial.dependencies[blocker.pending.requirement] = detail
+                progress = partial
+                throw DuskError.observation
+            })
+        }
+        local.time = 120
+        local.repository = interrupted(10)
+        let firstReply = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                         requirements: [proof])))
+        try #require(firstReply.kind == .refused)
+        try #require(local.selection.revision == 3)
+        let firstRead = try #require(local.choiceEvidence(firstReply).interruptedIssues?[first.selection])
+        try #require(firstRead.number == 10 && firstRead.dependencies[blocker.pending.requirement]?.delivery?.item == proof.delivery)
+        local.time = 125
+        local.repository = interrupted(7)
+        let secondReply = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                          requirements: [proof])))
+        try #require(secondReply.kind == .refused)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews(lossAt: 120)
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 2,
+                                       requirements: [other]), at: #require(firstReply.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+    }
+
+    @Test func aChangedBaseReadCannotRewriteItsProofRequest() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        let confirmed = verified
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.issue = linked
+            partial.issueReadOrder = 10
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+            detail.readOrder = 20
+            detail.pullReadOrder = 30
+            detail.linkReadOrder = 40
+            detail.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+            detail.observedHead = AdmissionFixture.head
+            detail.merge = AdmissionFixture.tree
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            return AdmissionFixture.receiptRead(read, changingBase: true, issue: linked,
+                                                checks: first.prerequisites + [confirmed])
+        })
+        local.time = 120
+        let refused = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                      requirements: [proof])))
+        let saved = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && saved.observations.count == 1)
+        try #require(saved.observations[0].target.base.commit != first.target.base.commit)
+        try #require(saved.observations[0].prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.gap == .identity)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == nil)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try local.checkReceiptViews()
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 2,
+                                       requirements: [other]), at: #require(refused.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        try #require(local.choiceEvidence(followup).interruptedIssues?[first.selection] != nil)
+    }
+
+    @Test func aReducedProofCannotChangeItsRecipient() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        local.time = 108
+        try local.select(AdmissionFixture.pull(9))
+        let peer = try #require(local.records.selections.last)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        local.time = 115
+        let peerRefresh = try local.submit(.refresh(.init(selection: peer.id)))
+        try #require(peerRefresh.kind == .committed)
+        let peerAtTwo = try #require(local.records.selections.last)
+        try #require(peerAtTwo.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection, revision: 2,
+                                                        requirements: [proof]))).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let reduced = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && reduced.selection == nil)
+        try #require(reduced.observations.count == 1 && reduced.observations[0].target.number == 7)
+        try #require(reduced.rechecked.contains(first.selection))
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try local.checkReceiptViews()
+        try local.replaceRefresh(.init(selection: peer.id, revision: peerAtTwo.revision,
+                                       requirements: [proof]), at: #require(refused.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+        try #require(local.choiceEvidence(followup).interruptedIssues?[first.selection] != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func aCompletedPendingReadKeepsItsDeliveryNomination(verifyLater: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var pending = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                            reason: "The expected linked delivery is unverified.")
+        pending.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+        let nominated = pending
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            var read = try normal.observe(project, candidate, all, &progress)
+            read.prerequisites = first.prerequisites + [nominated]
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.issue = linked
+            partial.issueReadOrder = 10
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+            detail.readOrder = 20
+            detail.pullReadOrder = 30
+            detail.linkReadOrder = 40
+            detail.delivery = nominated.delivery
+            detail.observedHead = AdmissionFixture.head
+            detail.merge = AdmissionFixture.tree
+            detail.rejectedHead = AdmissionFixture.head
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            return read
+        })
+        local.time = 120
+        let refused = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                      requirements: [proof])))
+        let completed = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && completed.observations.count == 1)
+        try #require(completed.observations[0].prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == nil)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        if verifyLater {
+            var verified = blocker.verified
+            verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                      head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+            local.time = 135
+            local.supplyPrerequisites(first.prerequisites + [verified])
+            try #require(local.submit(.refresh(.init(selection: first.selection,
+                                                      revision: local.selection.revision,
+                                                      requirements: [proof]))).kind == .committed)
+            try #require(local.selection.observation.prerequisites.last?.verified == true)
+        }
+        try local.checkReceiptViews()
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 3,
+                                       requirements: [other]), at: #require(followup.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func aLaterVerificationCannotRewriteAStalePendingRequest(verifyLater: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection, revision: 2,
+                                                        requirements: [proof]))).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let reduced = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && reduced.observations.count == 1)
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == nil)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        if verifyLater {
+            local.time = 135
+            local.supplyPrerequisites(first.prerequisites + [verified])
+            try #require(local.submit(.refresh(.init(selection: first.selection,
+                                                      revision: local.selection.revision,
+                                                      requirements: [proof]))).kind == .committed)
+            try #require(local.selection.observation.prerequisites.last?.verified == true)
+        }
+        try local.checkReceiptViews()
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 3,
+                                       requirements: [other]), at: #require(followup.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func anUnmaskedPeerNominationSurvivesLaterVerification(verifyLater: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 {
+                var direct = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                direct.record(linked)
+                progress = direct
+                return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                    checks: first.prerequisites)
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            listing.listingReadOrder = DispatchTime.now().uptimeNanoseconds
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        local.time = 115
+        let resume = try local.submit(.resume(local.expected))
+        let peerRead = try local.choiceEvidence(resume)
+        try #require(resume.kind == .committed && peerRead.observations.count == 2)
+        try #require(peerRead.nativeBlockers == nil)
+        try #require(peerRead.observations.contains(where: { $0.target.number == 8
+            && $0.prerequisites.last?.issueID == "issue-23" }))
+        let confirmation = try #require(peerRead.confirmations?[first.selection])
+        let samples = try #require(confirmation.samples)
+        try #require(samples.count == 2 && samples[0].order < samples[1].order)
+        try #require(#require(confirmation.fetchStarted) <= samples[0].order)
+        try #require(confirmation.issue == samples[0].order && confirmation.fingerprint == samples[1].order)
+        try #require(local.selection.revision == 2)
+        try #require(local.selection.observation.prerequisites.last?.issueID == "issue-23")
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection, revision: 2,
+                                                        requirements: [proof]))).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let reduced = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && reduced.observations.count == 1)
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == nil)
+        let followup = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                requirements: [proof])), issue: linked, at: 130)
+        try #require(local.choiceEvidence(followup).interruptedIssues?[first.selection] != nil)
+        var completion: Reply?
+        if verifyLater {
+            local.time = 135
+            local.supplyPrerequisites(first.prerequisites + [verified])
+            let verifiedReply = try local.submit(.refresh(.init(selection: first.selection,
+                                                                 revision: local.selection.revision,
+                                                                 requirements: [proof])))
+            try #require(verifiedReply.kind == .committed)
+            completion = verifiedReply
+            let final = try local.selection
+            try #require(final.revision == 5)
+            try #require(final.observation.prerequisites.last?.verified == true && final.gap == nil)
+            try #require(final.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        }
+        try local.checkReceiptViews()
+        if let completion {
+            let original = try local.receiptCommand(completion)
+            let ordinary = Change.refresh(.init(selection: first.selection))
+            try local.replaceReceiptCommand(completion, with: ordinary)
+            let decoded = try Wire.encode(local.receiptCommand(completion))
+            let expected = try Wire.encode(ordinary)
+            try #require(decoded == expected)
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+            try local.replaceReceiptCommand(completion, with: original)
+            try local.checkReceiptViews()
+        }
+        let other = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#12", head: AdmissionFixture.head)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 3,
+                                       requirements: [other]), at: #require(followup.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func repeatedReadsOfAnAcceptedBlockerDoNotAdvanceTheSelection(detailFirst: Bool) throws {
+        var local = try AdmissionFixture()
+        let accepted = AdmissionFixture.amendment(22)
+        let added = AdmissionFixture.visitBlocker
+        let direct = Candidate(item: AdmissionFixture.item.item, requirements: [accepted.proof])
+        local.supplyPrerequisites([accepted.verified])
+        try local.register()
+        try local.select(direct)
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let checks = try local.selection.observation.prerequisites
+        let normal = AdmissionFixture.stub()
+        func failure(withDetail: Bool) -> RepositoryClient {
+            RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.issue = linked
+                partial.issueReadOrder = 10
+                if withDetail {
+                    partial.blockers[accepted.pending.requirement] = "issue-22"
+                    var detail = ObservationProgress.Dependency(issueID: "issue-22", closed: true)
+                    detail.readOrder = 20
+                    detail.pullReadOrder = 30
+                    detail.failedItem = "example/review#8"
+                    detail.rejectedHead = AdmissionFixture.head
+                    partial.dependencies[accepted.pending.requirement] = detail
+                }
+                progress = partial
+                throw DuskError.observation
+            })
+        }
+        local.time = 110
+        local.repository = failure(withDetail: detailFirst)
+        let earlier = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(earlier.kind == .refused)
+        try #require(local.selection.revision == 2)
+        local.time = 115
+        local.repository = failure(withDetail: !detailFirst)
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(repeated.kind == .refused)
+        try #require(local.selection.revision == 2)
+        try #require(local.selection.observation.prerequisites == checks)
+        local.time = 118
+        local.supplyPrerequisites(checks + [added.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let attempted = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                 requirements: [added.proof])), issue: linked, at: 120)
+        try #require(local.selection.revision == 4)
+        try #require(local.selection.gap == .observation)
+        try #require(local.choiceEvidence(attempted).interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews(lossAt: 120)
+    }
+
+    @Test(arguments: [false, true])
+    func aShallowerRepeatedFailureCannotFinanceAnEarlierProof(laterIdentifiesPull: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            guard read.target.number == 8 else {
+                var direct = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                direct.record(linked)
+                progress = direct
+                return read
+            }
+            var listing = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+            listing.record(linked)
+            listing.blockers[blocker.pending.requirement] = "issue-23"
+            listing.listingReadOrder = DispatchTime.now().uptimeNanoseconds
+            progress = listing
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [blocker.pending])
+        })
+        local.time = 115
+        let resumed = try local.submit(.resume(local.expected))
+        try #require(resumed.kind == .committed)
+        let confirmation = try #require(local.choiceEvidence(resumed).confirmations?[first.selection])
+        let samples = try #require(confirmation.samples)
+        try #require(samples.count == 2 && samples[0].order < samples[1].order)
+        try #require(#require(confirmation.fetchStarted) <= samples[0].order)
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        local.time = 120
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, _ in
+            throw DuskError.observation
+        })
+        let attempted = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                        requirements: [proof])))
+        try #require(attempted.kind == .refused)
+        try #require(local.selection.revision == 4)
+        let target = try local.selection.target
+        local.time = 125
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            if laterIdentifiesPull {
+                var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+                partial.pullReadOrder = 10
+                partial.pull = ((target.base.repository, target.base.name, target.base.branch, target.base.commit),
+                                (target.head.repository, target.head.name, target.head.branch, target.head.commit),
+                                target.state)
+                partial.linkReadOrder = 20
+                progress = partial
+            }
+            throw DuskError.observation
+        })
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        let after = try local.selection
+        try #require(repeated.kind == .refused && after.revision == 4 && after.gap == .observation)
+        let evidence = try local.choiceEvidence(repeated)
+        #expect(evidence.interruptedIssues?[first.selection]?.issue == nil)
+        try local.checkReceiptViews(lossAt: 120)
+        try local.replaceRefresh(.init(selection: first.selection, revision: 2,
+                                       requirements: [proof]), at: #require(attempted.revision))
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+    }
+}
+
+@Suite struct ReportingAdmissionRequestBoundaries {
+    @Test func anEmptyFailedResumeCannotFinanceAnEarlierProof() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let peer = try #require(local.records.selections.first { $0.target.number == 8 })
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.record(linked)
+            if read.target.number == 8 { sample.blockers[blocker.pending.requirement] = "issue-23" }
+            progress = sample
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + (read.target.number == 8 ? [blocker.pending] : []))
+        })
+        local.time = 115
+        let listing = try local.submit(.resume(local.expected))
+        let listed = try local.choiceEvidence(listing)
+        try #require(listing.kind == .committed && listed.observations.count == 2)
+        try #require(listed.nativeBlockers == nil)
+        try #require(local.selection.revision == 2)
+        let samples = try #require(listed.confirmations?[first.selection]?.samples)
+        try #require(samples.count == 2 && samples[0].order < samples[1].order)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let failed = RepositoryClient(register: normal.register, observe: { _, _, _, _ in
+            throw DuskError.observation
+        })
+        local.time = 120
+        local.repository = failed
+        let attempted = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                        requirements: [proof])))
+        let firstFailure = try local.choiceEvidence(attempted)
+        try #require(attempted.kind == .refused)
+        try #require(firstFailure.interruptedIssues?[first.selection] == nil)
+        try #require(local.selection.revision == 4)
+        try #require(local.selection.gap == .observation)
+        local.time = 125
+        local.missSelections([7, 8])
+        let resumed = try local.submit(.resume(local.expected))
+        let secondFailure = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && secondFailure.rechecked.contains(first.selection))
+        try #require(secondFailure.rechecked.contains(peer.id))
+        try #require(secondFailure.interruptedIssues?[first.selection] == nil)
+        try #require(secondFailure.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews(lossAt: 120)
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [proof]))
+        try local.replaceReceiptCommand(attempted, with: changed)
+        let stored = try Wire.encode(local.receiptCommand(attempted))
+        let expectedCommand = try Wire.encode(changed)
+        try #require(stored == expectedCommand)
+        try #require(local.choiceEvidence(attempted).observations == firstFailure.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+    }
+
+    @Test func aSuccessfulPeerCannotFinanceAnotherSelectionRevision() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        try local.select(AdmissionFixture.pull(8))
+        let peer = try #require(local.records.selections.first { $0.target.number == 8 })
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.record(linked)
+            if read.target.number == 8 { sample.blockers[blocker.pending.requirement] = "issue-23" }
+            progress = sample
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + (read.target.number == 8 ? [blocker.pending] : []))
+        })
+        local.time = 115
+        let listing = try local.submit(.resume(local.expected))
+        let listed = try local.choiceEvidence(listing)
+        try #require(listing.kind == .committed && listed.observations.count == 2)
+        try #require(listed.nativeBlockers == nil)
+        try #require(local.selection.revision == 2)
+        let samples = try #require(listed.confirmations?[first.selection]?.samples)
+        try #require(samples.count == 2 && samples[0].order < samples[1].order)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let failed = RepositoryClient(register: normal.register, observe: { _, _, _, _ in
+            throw DuskError.observation
+        })
+        local.time = 120
+        local.repository = failed
+        let attempted = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                        requirements: [proof])))
+        let firstFailure = try local.choiceEvidence(attempted)
+        try #require(attempted.kind == .refused)
+        try #require(firstFailure.interruptedIssues?[first.selection] == nil)
+        try #require(local.selection.revision == 4)
+        try #require(local.selection.gap == .observation)
+        local.time = 125
+        local.missSelections([7])
+        let resumed = try local.submit(.resume(local.expected))
+        let secondFailure = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && secondFailure.rechecked.contains(first.selection))
+        try #require(secondFailure.rechecked.contains(peer.id))
+        try #require(secondFailure.observations.count == 1)
+        try #require(secondFailure.observations[0].target.number == 8)
+        try #require(secondFailure.confirmations?[peer.id]?.fetchStarted != nil)
+        try #require(secondFailure.interruptedIssues?[first.selection] == nil)
+        try #require(secondFailure.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews(lossAt: 120)
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [proof]))
+        try local.replaceReceiptCommand(attempted, with: changed)
+        let stored = try Wire.encode(local.receiptCommand(attempted))
+        let expectedCommand = try Wire.encode(changed)
+        try #require(stored == expectedCommand)
+        try #require(local.choiceEvidence(attempted).observations == firstFailure.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+    }
+
+    @Test func anUnchangedResumeFailureCannotSupplyAProofRevision() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        let linked = try #require(local.selection.observation.issue)
+        local.time = 108
+        try local.select(AdmissionFixture.pull(9))
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let attempted = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                                 requirements: [proof])), issue: linked, at: 120)
+        try #require(attempted.kind == .refused)
+        try #require(local.selection.revision == 4)
+        try #require(local.selection.gap == .observation)
+        local.time = 125
+        local.missSelections([7, 9])
+        let resumed = try local.submit(.resume(local.expected))
+        let saved = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed)
+        try #require(saved.rechecked.contains(first.selection))
+        try #require(saved.holds[first.selection.uuidString] == .observation)
+        try #require(saved.interruptedIssues?[first.selection] == nil)
+        try #require(local.selection.revision == 4)
+        try #require(local.selection.gap == .observation)
+        try local.checkReceiptViews(lossAt: 120)
+        let original = try local.choiceEvidence(attempted)
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [proof]))
+        try local.replaceReceiptCommand(attempted, with: changed)
+        let stored = try Wire.encode(local.receiptCommand(attempted))
+        let expectedCommand = try Wire.encode(changed)
+        try #require(stored == expectedCommand)
+        try #require(local.choiceEvidence(attempted).observations == original.observations)
+        try #require(local.choiceEvidence(attempted).holds == original.holds)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+    }
+
+    @Test func aHeadlessNominationNeedsAProofCommandBeforeVerification() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        let linked = try #require(local.selection.observation.issue)
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let proof = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                delivery: "example/review#11", head: AdmissionFixture.head)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+            detail.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let refused = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                      requirements: [proof])))
+        try #require(refused.kind == .refused)
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.item == proof.delivery)
+        try #require(local.selection.observation.prerequisites.last?.delivery?.head == nil)
+        _ = try local.interruptReceipt(.refresh(.init(selection: first.selection, revision: 3,
+                                                     requirements: [proof])), issue: linked, at: 125)
+        var verified = blocker.verified
+        verified.delivery = .init(item: "example/review#11", id: "pull-11",
+                                  head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+        local.time = 135
+        local.supplyPrerequisites(first.prerequisites + [verified])
+        let revision = try local.selection.revision
+        let completion = try local.submit(.refresh(.init(selection: first.selection, revision: revision,
+                                                        requirements: [proof])))
+        let completed = try local.choiceEvidence(completion)
+        try #require(completion.kind == .committed)
+        try #require(local.selection.observation.prerequisites.last?.verified == true)
+        try #require(completed.observations.count == 1)
+        try local.checkReceiptViews()
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(repeated.kind == .committed)
+        try local.checkReceiptViews()
+        let changed = Change.refresh(.init(selection: first.selection))
+        try local.replaceReceiptCommand(completion, with: changed)
+        let stored = try Wire.encode(local.receiptCommand(completion))
+        let expectedCommand = try Wire.encode(changed)
+        try #require(stored == expectedCommand)
+        try #require(local.choiceEvidence(completion).observations == completed.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test(arguments: [false, true])
+    func aStaleDetailFailureKeepsOnlyItsRetainedEffect(advanceSelection: Bool) throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let listed = AdmissionFixture.visitBlocker.pending
+        let independent = AdmissionFixture.amendment(24).pending
+        local.time = 115
+        let grant = try local.delegate([AdmissionFixture.item], until: 500)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[listed.requirement] = "issue-23"
+            partial.failedDetails[listed.requirement] = (issueID: "issue-23",
+                                                         order: DispatchTime.now().uptimeNanoseconds)
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        if advanceSelection {
+            local.time = 125
+            local.supplyPrerequisites(first.prerequisites + [independent])
+            try local.refresh()
+            try #require(local.selection.revision == 2)
+        } else {
+            try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+            try #require(local.selection.revision == 1)
+        }
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && saved.rechecked.contains(first.selection))
+        try #require(saved.interruptedIssues?[first.selection]?.blockers[listed.requirement] == "issue-23")
+        try #require(local.selection.observation.prerequisites.contains { $0.requirement == listed.requirement })
+        if advanceSelection {
+            try #require(local.selection.observation.prerequisites.contains { $0.requirement == independent.requirement })
+            try #require(saved.holds[first.selection.uuidString] == nil)
+            #expect(throws: Never.self, "A stale reduced listing retains the pending issue without a hold") {
+                try local.checkReceiptViews()
+            }
+            try local.loseSelection(at: 140)
+            try #require(local.selection.gap == .observation)
+            #expect(throws: Never.self, "A later loss cannot invalidate the earlier reduced listing") {
+                try local.checkReceiptViews(lossAt: 140)
+            }
+            let proof = AdmissionFixture.visitBlocker
+            var checks = try local.selection.observation.prerequisites
+            let slot = try #require(checks.firstIndex { $0.requirement == listed.requirement })
+            checks[slot] = proof.verified
+            local.time = 145
+            local.supplyPrerequisites(checks)
+            let current = try local.selection.revision
+            let restored = try local.submit(.refresh(.init(selection: first.selection, revision: current,
+                                                           requirements: [proof.proof])))
+            try #require(restored.kind == .committed)
+            try #require(local.selection.observation.prerequisites[slot].verified)
+            #expect(throws: Never.self, "A proved blocker can recover after the later loss") {
+                try local.checkReceiptViews()
+            }
+        } else {
+            try #require(saved.holds[first.selection.uuidString] == .observation)
+            try local.checkReceiptViews(lossAt: 120)
+            try local.removeHold(refused, recipient: first.selection, reason: .observation)
+            #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+        }
+    }
+
+    @Test func aCompletedForeignPullCannotNominateTheSelectedPull() throws {
+        var local = try AdmissionFixture()
+        local.repository = AdmissionFixture.reverseReader([])
+        try local.register()
+        try local.select(.init(item: "example/review#17", requirements: []))
+        try #require(local.submit(.admit(local.allowAdmission())).kind == .committed)
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.repository = AdmissionFixture.reverseReader([blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let original = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                   delivery: "example/review#11", head: AdmissionFixture.head)
+        var nominated = blocker.pending
+        nominated.delivery = .init(item: "example/review#11", id: "pull-11", head: nil)
+        let returned = nominated
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, _, all, progress in
+            var read = try normal.observe(project, AdmissionFixture.pull(10), all, &progress)
+            var partial = ObservationProgress(repository: 99, pullID: "pull-10", number: 10)
+            partial.resolvedPull = ("pull-10", 10)
+            partial.reverseReadOrder = DispatchTime.now().uptimeNanoseconds
+            partial.record(linked)
+            partial.blockers[blocker.pending.requirement] = "issue-23"
+            var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true)
+            detail.delivery = returned.delivery
+            partial.dependencies[blocker.pending.requirement] = detail
+            progress = partial
+            read = AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + [returned])
+            return read
+        })
+        local.time = 120
+        let refused = try local.submit(.refresh(.init(selection: first.selection, revision: 2,
+                                                      requirements: [original])))
+        let completed = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && completed.observations.count == 1)
+        try #require(completed.observations[0].target.number == 10)
+        try #require(local.selection.revision == 3)
+        try #require(local.selection.gap == .identity)
+        let replacement = Requirement(issue: blocker.pending.requirement, outcome: .mergedDelivery,
+                                      delivery: "example/review#12", head: AdmissionFixture.head)
+        local.time = 125
+        local.repository = AdmissionFixture.reverseReader([blocker.pending])
+        let next = try local.submit(.refresh(.init(selection: first.selection, revision: 3,
+                                                   requirements: [replacement])))
+        try #require(next.kind == .refused)
+        let submitted = try Wire.encode(local.receiptCommand(next))
+        let expectedRequest = try Wire.encode(Change.refresh(.init(selection: first.selection,
+                                                                   revision: 3, requirements: [replacement])))
+        try #require(submitted == expectedRequest)
+        try #require(local.choiceEvidence(next).interruptedIssues?[first.selection] == nil)
+        try #require(local.choiceEvidence(next).observations.first?.target.number == 7)
+        try #require(local.selection.observation.prerequisites.last?.delivery == nil)
+        #expect(throws: Never.self, "A completed foreign pull cannot nominate the selected pull") {
+            try local.checkReceiptViews()
+        }
+    }
+
+    @Test func anUnlinkedExplicitRefreshKeepsItsRecipient() throws {
+        var local = try AdmissionFixture()
+        let normal = AdmissionFixture.stub()
+        func unlinked(_ changeBase: Bool) -> RepositoryClient {
+            RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+                let read = try normal.observe(project, candidate, all, &progress)
+                let target = read.target
+                let base = changeBase && target.number == 7
+                    ? PullSide(repository: target.repository, name: AdmissionFixture.name,
+                               branch: target.base.branch, commit: String(repeating: "c", count: 64),
+                               tree: AdmissionFixture.tree)
+                    : target.base
+                let changed = Target(repository: target.repository, pullID: target.pullID,
+                                     number: target.number, base: base, head: target.head,
+                                     checkout: target.checkout, issueID: nil, state: target.state)
+                return ReviewObservation(target: changed, created: read.created,
+                                         issue: nil, prerequisites: read.prerequisites)
+            })
+        }
+        local.repository = unlinked(false)
+        try local.admit()
+        let first = try local.task
+        local.time = 110
+        try local.select(AdmissionFixture.pull(9))
+        let peer = try #require(local.records.selections.first { $0.target.number == 9 })
+        try #require(local.selection.observation.issue == nil)
+        try #require(peer.observation.issue == nil)
+        local.repository = unlinked(true)
+        local.time = 120
+        let proposal = try local.prepare(.refresh(.init(selection: first.selection))).decide()
+        try #require(local.submit(.revoke(.init(grant: UUID()))).kind == .refused)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 125 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused && saved.selection == nil)
+        try #require(saved.observations.count == 1 && saved.observations[0].target.number == 7)
+        try #require(local.selection.gap == .identity)
+        try local.checkReceiptViews()
+        let changed = Change.refresh(.init(selection: peer.id))
+        try local.replaceReceiptCommand(refused, with: changed)
+        let stored = try Wire.encode(local.receiptCommand(refused))
+        let expectedCommand = try Wire.encode(changed)
+        try #require(stored == expectedCommand)
+        try #require(local.choiceEvidence(refused).observations == saved.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+}
+
+@Suite struct ReportingAdmissionProofInputs {
+    @Test func aNewVerifiedBlockerNeedsItsOwnProofTerms() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let task = try local.task
+        let first = AdmissionFixture.amendment(23)
+        let second = AdmissionFixture.amendment(24)
+        local.time = 110
+        local.supplyPrerequisites(task.prerequisites + [first.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let unsolicited = Check(requirement: second.verified.requirement, result: second.verified.result,
+                                verified: true,
+                                evidence: Check.Delivery.evidence(item: "example/review#9",
+                                                                  head: AdmissionFixture.head,
+                                                                  merge: AdmissionFixture.tree),
+                                next: second.verified.next, outcome: second.verified.outcome,
+                                issueID: second.verified.issueID,
+                                delivery: .init(item: "example/review#9", id: "pull-9",
+                                                head: AdmissionFixture.head, merge: AdmissionFixture.tree),
+                                proofReadOrder: second.verified.proofReadOrder)
+        local.time = 120
+        local.supplyPrerequisites(task.prerequisites + [first.verified, unsolicited])
+        let request = Refresh(selection: task.selection, revision: 2, requirements: [first.proof])
+        let result = try local.submit(.refresh(request))
+        let saved = try local.choiceEvidence(result)
+        try #require(result.kind == .committed && saved.observations.count == 1)
+        try #require(saved.observations[0].prerequisites.contains {
+            $0.requirement == first.pending.requirement && $0.verified
+        })
+        try #require(saved.observations[0].prerequisites.contains {
+            $0.requirement == second.pending.requirement && $0.verified
+        })
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == second.pending.requirement && $0.verified
+        })
+        let stored = try Wire.encode(local.receiptCommand(result))
+        let expected = try Wire.encode(Change.refresh(request))
+        try #require(stored == expected)
+        // This injected success has no native proof for the additional key.
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func anUnlistedKeyCannotReplaceAnInterruptedProof() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let task = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let first = AdmissionFixture.amendment(23)
+        let second = AdmissionFixture.amendment(24)
+        local.time = 110
+        local.supplyPrerequisites(task.prerequisites + [first.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let original = Refresh(selection: task.selection, revision: 2, requirements: [first.proof])
+        let attempted = try local.interruptReceipt(.refresh(original), issue: linked, at: 120)
+        let evidence = try local.choiceEvidence(attempted)
+        try #require(attempted.kind == .refused)
+        try #require(evidence.interruptedIssues?[task.selection] != nil)
+        try #require(local.selection.observation.prerequisites.allSatisfy { $0.requirement != second.pending.requirement })
+        try local.checkReceiptViews(lossAt: 120)
+        let changed = Change.refresh(.init(selection: task.selection, revision: 2,
+                                           requirements: [second.proof]))
+        try local.replaceReceiptCommand(attempted, with: changed)
+        let stored = try Wire.encode(local.receiptCommand(attempted))
+        let expected = try Wire.encode(changed)
+        try #require(stored == expected)
+        try #require(local.choiceEvidence(attempted).observations == evidence.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 120) }
+    }
+}
+
+@Suite struct ReportingAdmissionHistoricalBoundaries {
+    @Test func aNewerAdmissionAssessmentCanSupersedeAnInterruptedListing() throws {
+        var local = try AdmissionFixture()
+        try local.register()
+        try local.select()
+        let first = try local.selection
+        let linked = try #require(first.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        let grant = try local.delegate([AdmissionFixture.item], until: 500)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.requirement] = "issue-23"
+            partial.failedDetails[blocker.requirement] = (issueID: "issue-23",
+                                                          order: try #require(partial.issueReadOrder))
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.record(try #require(read.issue))
+            progress = sample
+            return read
+        })
+        local.time = 125
+        let admission = try local.submit(.admit(local.allowAdmission()))
+        try #require(admission.kind == .committed)
+        guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(reduced)
+        try #require(reduced.kind == .refused && saved.rechecked.contains(first.id))
+        try #require(saved.interruptedIssues?[first.id]?.blockers[blocker.requirement] == "issue-23")
+        try #require(saved.holds[first.id.uuidString] == nil)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == blocker.requirement && !$0.verified
+        })
+        try local.checkReceiptViews()
+    }
+
+    @Test func aCompletedPeerCanAdvanceBeforeAnInterruptedListingCommits() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let listed = AdmissionFixture.visitBlocker.pending
+        let independent = AdmissionFixture.amendment(24).pending
+        local.time = 115
+        try local.select(AdmissionFixture.pull(8))
+        let grant = try local.delegate([AdmissionFixture.item], until: 500)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[listed.requirement] = "issue-23"
+            partial.failedDetails[listed.requirement] = (issueID: "issue-23",
+                                                         order: try #require(partial.issueReadOrder))
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            let peer = read.target.number == 8
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.record(linked)
+            if peer { sample.blockers[independent.requirement] = "issue-24" }
+            progress = sample
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + (peer ? [independent] : []))
+        })
+        local.time = 125
+        let resumed = try local.submit(.resume(local.expected))
+        let peerRead = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && peerRead.observations.count == 2)
+        try #require(peerRead.nativeBlockers == nil)
+        try #require(local.selection.revision == 2)
+        guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(reduced)
+        try #require(reduced.kind == .refused && saved.interruptedIssues?[first.selection] != nil)
+        try #require(saved.holds[first.selection.uuidString] == nil)
+        let retained = try local.selection.observation.prerequisites
+        try #require(retained.contains { $0.requirement == listed.requirement && !$0.verified })
+        try #require(retained.contains { $0.requirement == independent.requirement && !$0.verified })
+        try local.checkReceiptViews()
+    }
+
+    @Test func aPreadmissionPeerAdvanceCanSupersedeAnInterruptedListing() throws {
+        var local = try AdmissionFixture()
+        try local.register()
+        try local.select()
+        let first = try local.selection
+        let linked = try #require(first.observation.issue)
+        let listed = AdmissionFixture.visitBlocker.pending
+        let independent = AdmissionFixture.amendment(24).pending
+        local.time = 115
+        let normal = AdmissionFixture.stub()
+        local.repository = normal
+        try local.select(AdmissionFixture.pull(8))
+        let grant = try local.delegate([AdmissionFixture.item], until: 500)
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.issue = linked
+            partial.issueReadOrder = 110
+            partial.blockers[listed.requirement] = "issue-23"
+            partial.failedDetails[listed.requirement] = (issueID: "issue-23", order: 111)
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        local.repository = normal
+        local.time = 121
+        let admission = try local.allowAdmission()
+        try #require(local.submit(.admit(admission)).kind == .committed)
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            let peer = read.target.number == 8
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.issue = linked
+            sample.issueReadOrder = peer ? 121 : 120
+            if peer { sample.blockers[independent.requirement] = "issue-24" }
+            progress = sample
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.observation.prerequisites + (peer ? [independent] : []))
+        })
+        local.time = 125
+        let resumed = try local.submit(.resume(local.expected))
+        let peerRead = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && peerRead.observations.count == 2)
+        try #require(peerRead.nativeBlockers == nil)
+        try #require(local.selection.revision == 2)
+        guard case .recorded(let reduced, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(reduced)
+        try #require(reduced.kind == .refused && saved.interruptedIssues?[first.id] != nil)
+        try #require(saved.holds[first.id.uuidString] == nil)
+        let retained = try local.selection.observation.prerequisites
+        try #require(retained.contains { $0.requirement == listed.requirement && !$0.verified })
+        try #require(retained.contains { $0.requirement == independent.requirement && !$0.verified })
+        try local.checkReceiptViews()
+    }
+
+    @Test func aReducedListingMustPreserveAnInterveningLoss() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker.pending
+        local.time = 115
+        let grant = try local.delegate([AdmissionFixture.item], until: 500)
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { _, _, _, progress in
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(linked)
+            partial.blockers[blocker.requirement] = "issue-23"
+            partial.failedDetails[blocker.requirement] = (issueID: "issue-23",
+                                                          order: try #require(partial.issueReadOrder))
+            progress = partial
+            throw DuskError.observation
+        })
+        local.time = 120
+        let proposal = try local.prepare(local.delegated(grant)).decide()
+        try local.loseSelection(at: 125)
+        try #require(local.selection.gap == .observation)
+        guard case .recorded(let refused, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(refused)
+        try #require(refused.kind == .refused)
+        try #require(saved.rechecked.contains(first.selection))
+        try #require(saved.interruptedIssues?[first.selection]?.blockers[blocker.requirement] == "issue-23")
+        try #require(saved.holds[first.selection.uuidString] == .observation)
+        try #require(local.selection.gap == .observation)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == blocker.requirement && $0.issueID == "issue-23" && !$0.verified
+        })
+        try local.checkReceiptViews(lossAt: 125)
+        try local.removeHold(refused, recipient: first.selection, reason: .observation)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews(lossAt: 125) }
+    }
+
+    @Test func aDelayedProofNeedsTermsFromItsOwnDiscovery() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        let next = AdmissionFixture.amendment(24).pending
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified, next])
+        let original = Refresh(selection: first.selection, revision: 2, requirements: [blocker.proof])
+        let proposal = try local.prepare(.refresh(original)).decide()
+        local.time = 125
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified])
+        let competing = try local.submit(.refresh(original))
+        try #require(competing.kind == .committed)
+        try #require(local.selection.revision == 3)
+        guard case .recorded(let delayed, _) = try local.portfolio.commit(proposal, now: { 130 })
+        else { throw DuskError.stale }
+        let saved = try local.choiceEvidence(delayed)
+        try #require(delayed.kind == .refused && saved.observations.count == 1)
+        try #require(saved.observations[0].prerequisites.contains {
+            $0.requirement == next.requirement && !$0.verified
+        })
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == next.requirement && !$0.verified
+        })
+        try local.checkReceiptViews()
+        let altered = Change.refresh(.init(selection: first.selection))
+        try local.replaceReceiptCommand(delayed, with: altered)
+        try #require(try Wire.encode(local.receiptCommand(delayed)) == Wire.encode(altered))
+        try #require(local.choiceEvidence(delayed).observations == saved.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func aHeadlessBlockerCannotVerifyThroughResume() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified])
+        let resumed = try local.submit(.resume(local.expected))
+        let saved = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && saved.observations.count == 1)
+        try #require(saved.observations[0].prerequisites.last?.verified == true)
+        try #require(local.selection.observation.prerequisites.last?.verified == true)
+        // The scripted observation stores a proof the native observer could not obtain without terms.
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func anInstalledProofSurvivesAStandingCapacityHold() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let existing = first.prerequisites + (101..<(101 + 31 - first.prerequisites.count)).map {
+            Check.pendingDelivery("example/review#\($0)", issueID: "issue-\($0)",
+                                  reason: "Blocking issue is open.")
+        }
+        local.time = 110
+        local.supplyPrerequisites(existing)
+        try local.refresh()
+        let limited = try local.resumeWithRelatedBlockers(existing, direct: true, lastSlot: true)
+        try #require(limited.kind == .committed)
+        try #require(local.selection.gap == .prerequisiteLimit)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == AdmissionFixture.visitBlocker.pending.requirement && !$0.verified
+        })
+        try local.checkReceiptViews()
+        let proof = AdmissionFixture.visitBlocker
+        let before = try local.selection
+        var checks = before.observation.prerequisites
+        let slot = try #require(checks.firstIndex { $0.requirement == proof.pending.requirement })
+        checks[slot] = proof.verified
+        local.time = 120
+        local.supplyPrerequisites(checks)
+        let amended = try local.submit(.refresh(.init(selection: first.selection,
+                                                       revision: before.revision,
+                                                       requirements: [proof.proof])))
+        let amendmentEvidence = try local.choiceEvidence(amended)
+        try #require(amended.kind == .refused)
+        try #require(amendmentEvidence.observations.count == 1)
+        try #require(local.selection.gap == .prerequisiteLimit)
+        try #require(local.selection.observation.prerequisites[slot].verified)
+        #expect(throws: Never.self, "The held proof must remain reportable") {
+            try local.checkReceiptViews()
+        }
+        local.time = 125
+        let repeated = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(repeated.kind == .refused)
+        try #require(local.selection.gap == .prerequisiteLimit)
+        try #require(local.selection.observation.prerequisites[slot].verified)
+        #expect(throws: Never.self, "The ordinary recheck must retain the held proof") {
+            try local.checkReceiptViews()
+        }
+    }
+
+    @Test func aPeerListedBlockerDoesNotGainARevisionFromAnUnchangedResume() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 108
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            let peer = read.target.number == 8
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.record(linked)
+            if peer { sample.blockers[blocker.pending.requirement] = "issue-23" }
+            progress = sample
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + (peer ? [blocker.pending] : []))
+        })
+        local.time = 115
+        let listing = try local.submit(.resume(local.expected))
+        let listed = try local.choiceEvidence(listing)
+        try #require(listing.kind == .committed && listed.observations.count == 2)
+        try #require(listed.nativeBlockers == nil)
+        try #require(local.selection.revision == 2)
+        let samples = try #require(listed.confirmations?[first.selection]?.samples)
+        try #require(samples.count == 2 && samples[0].order < samples[1].order)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Refresh(selection: first.selection, revision: 3, requirements: [blocker.proof])
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified])
+        let completed = try local.submit(.refresh(proof))
+        let source = try local.choiceEvidence(completed)
+        try #require(completed.kind == .committed)
+        try #require(local.selection.revision == 4)
+        let installed = try local.selection.observation.prerequisites
+        local.time = 125
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 {
+                var retained = read
+                retained.prerequisites = installed
+                return retained
+            }
+            return read
+        })
+        let resumed = try local.submit(.resume(local.expected))
+        let saved = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && saved.observations.count == 2)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews()
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [blocker.proof]))
+        try local.replaceReceiptCommand(completed, with: changed)
+        try #require(try Wire.encode(local.receiptCommand(completed)) == Wire.encode(changed))
+        try #require(local.choiceEvidence(completed).observations == source.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func aPeerListedProofCannotBorrowAKeyedPeerFailure() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 108
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            let peer = read.target.number == 8
+            var sample = ObservationProgress(repository: 99, pullID: read.target.pullID,
+                                             number: read.target.number)
+            sample.issue = linked
+            sample.issueReadOrder = peer ? 111 : 110
+            if peer { sample.blockers[blocker.pending.requirement] = "issue-23" }
+            progress = sample
+            return AdmissionFixture.receiptRead(read, changingBase: false, issue: linked,
+                                                checks: first.prerequisites + (peer ? [blocker.pending] : []))
+        })
+        local.time = 115
+        let listing = try local.submit(.resume(local.expected))
+        let listed = try local.choiceEvidence(listing)
+        try #require(listing.kind == .committed && listed.observations.count == 2)
+        try #require(listed.nativeBlockers == nil)
+        try #require(local.selection.revision == 2)
+        let samples = try #require(listed.confirmations?[first.selection]?.samples)
+        try #require(samples.count == 2 && samples[0].order < samples[1].order)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Refresh(selection: first.selection, revision: 3, requirements: [blocker.proof])
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified])
+        let completed = try local.submit(.refresh(proof))
+        let source = try local.choiceEvidence(completed)
+        try #require(completed.kind == .committed)
+        try #require(local.selection.revision == 4)
+        let installed = try local.selection.observation.prerequisites
+        local.time = 125
+        let peer = try #require(local.records.selections.first { $0.target.number == 8 })
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            if try GitHubItem(candidate.pullRequest ?? candidate.item).number == 8 {
+                progress = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+                throw DuskError.observation
+            }
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 {
+                var retained = read
+                retained.prerequisites = installed
+                return retained
+            }
+            return read
+        })
+        let resumed = try local.submit(.resume(local.expected))
+        let saved = try local.choiceEvidence(resumed)
+        try #require(resumed.kind == .committed && saved.observations.count == 1 && saved.interruptedIssues?[peer.id] != nil)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews()
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [blocker.proof]))
+        try local.replaceReceiptCommand(completed, with: changed)
+        try #require(try Wire.encode(local.receiptCommand(completed)) == Wire.encode(changed))
+        try #require(local.choiceEvidence(completed).observations == source.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func anUnchangedSuccessfulPeerCannotPayForAnEarlierProof() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 108
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Refresh(selection: first.selection, revision: 3, requirements: [blocker.proof])
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified])
+        let completed = try local.submit(.refresh(proof))
+        let original = try local.choiceEvidence(completed)
+        try #require(completed.kind == .committed)
+        try #require(local.selection.revision == 4)
+        let installed = try local.selection.observation.prerequisites
+        local.time = 125
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 {
+                var retained = read
+                retained.prerequisites = installed
+                return retained
+            }
+            return read
+        })
+        let resume = try local.submit(.resume(local.expected))
+        let saved = try local.choiceEvidence(resume)
+        try #require(resume.kind == .committed && saved.observations.count == 2)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews()
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [blocker.proof]))
+        try local.replaceReceiptCommand(completed, with: changed)
+        try #require(try Wire.encode(local.receiptCommand(completed)) == Wire.encode(changed))
+        try #require(local.choiceEvidence(completed).observations == original.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func anUnchangedRecipientCannotBorrowAKeyedPeerFailure() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let blocker = AdmissionFixture.visitBlocker
+        local.time = 108
+        try local.select(AdmissionFixture.pull(8))
+        let normal = AdmissionFixture.stub()
+        let peer = try #require(local.records.selections.first { $0.target.number == 8 })
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [blocker.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let open = Check.pendingDelivery(blocker.pending.requirement, issueID: "issue-23",
+                                         reason: "Blocking issue is open.")
+        local.time = 118
+        local.supplyPrerequisites(first.prerequisites + [open])
+        try local.refresh()
+        try #require(local.selection.revision == 3)
+        let proof = Refresh(selection: first.selection, revision: 3, requirements: [blocker.proof])
+        local.time = 120
+        local.supplyPrerequisites(first.prerequisites + [blocker.verified])
+        let completed = try local.submit(.refresh(proof))
+        let original = try local.choiceEvidence(completed)
+        try #require(completed.kind == .committed)
+        try #require(local.selection.revision == 4)
+        let installed = try local.selection.observation.prerequisites
+        local.time = 125
+        local.repository = RepositoryClient(register: normal.register, observe: { project, candidate, all, progress in
+            if try GitHubItem(candidate.pullRequest ?? candidate.item).number == 8 {
+                progress = ObservationProgress(repository: 99, pullID: "pull-8", number: 8)
+                throw DuskError.observation
+            }
+            let read = try normal.observe(project, candidate, all, &progress)
+            if read.target.number == 7 {
+                var retained = read
+                retained.prerequisites = installed
+                return retained
+            }
+            return read
+        })
+        let resume = try local.submit(.resume(local.expected))
+        let saved = try local.choiceEvidence(resume)
+        try #require(resume.kind == .committed && saved.observations.count == 1 && saved.interruptedIssues?[peer.id] != nil)
+        try #require(local.selection.revision == 4)
+        try local.checkReceiptViews()
+        let changed = Change.refresh(.init(selection: first.selection, revision: 2,
+                                           requirements: [blocker.proof]))
+        try local.replaceReceiptCommand(completed, with: changed)
+        try #require(try Wire.encode(local.receiptCommand(completed)) == Wire.encode(changed))
+        try #require(local.choiceEvidence(completed).observations == original.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
+    }
+
+    @Test func aLaterBlockerCannotAuthorizeAnEarlierInterruptedProof() throws {
+        var local = try AdmissionFixture()
+        try local.admit()
+        let first = try local.task
+        let linked = try #require(local.selection.observation.issue)
+        let old = AdmissionFixture.amendment(23)
+        let later = AdmissionFixture.amendment(24)
+        local.time = 110
+        local.supplyPrerequisites(first.prerequisites + [old.pending])
+        try local.refresh()
+        try #require(local.selection.revision == 2)
+        let request = Refresh(selection: first.selection, revision: 2, requirements: [old.proof])
+        let attempted = try local.interruptReceipt(.refresh(request), issue: linked, at: 120)
+        let saved = try local.choiceEvidence(attempted)
+        try #require(attempted.kind == .refused && saved.interruptedIssues?[first.selection] != nil)
+        try local.checkReceiptViews(lossAt: 120)
+        local.time = 125
+        local.supplyPrerequisites(first.prerequisites + [old.pending, later.pending])
+        let addition = try local.submit(.refresh(.init(selection: first.selection)))
+        try #require(addition.kind == .committed)
+        try #require(local.selection.observation.prerequisites.contains {
+            $0.requirement == later.pending.requirement && !$0.verified
+        })
+        try local.checkReceiptViews()
+        let altered = Change.refresh(.init(selection: first.selection, revision: 2,
+                                            requirements: [later.proof]))
+        try local.replaceReceiptCommand(attempted, with: altered)
+        try #require(try Wire.encode(local.receiptCommand(attempted)) == Wire.encode(altered))
+        try #require(local.choiceEvidence(attempted).observations == saved.observations)
+        #expect(throws: DuskError.incompatible) { try local.checkReceiptViews() }
     }
 }
