@@ -13,7 +13,9 @@ private func pinned(_ issue: Int, pull: Int? = nil) -> Requirement {
 
 /// Resolve only nominated deliveries. Pull 8 also reads the issue linked to pull 7.
 private func linkedRepository(
-    verified: [Int] = [], pending: [Int] = [], edit: Bool = false, reopened: Int? = nil
+    verified: [Int] = [], pending: [Int] = [], edit: Bool = false, reopened: Int? = nil,
+    linkOrder: (@Sendable (String) throws -> UInt64)? = nil,
+    pullOrder: (@Sendable (String) throws -> UInt64)? = nil
 ) -> RepositoryClient {
     let base = AdmissionFixture.stub()
     return RepositoryClient(register: base.register, observe: { project, candidate, projects, progress in
@@ -37,11 +39,15 @@ private func linkedRepository(
             }
             let proof = Check.Delivery(item: item, id: "pull-\(try GitHubItem(item).number)",
                                        head: AdmissionFixture.head, merge: AdmissionFixture.tree)
+            let pullReadOrder = try pullOrder?(term.issue) ?? RepositoryClient.nextRead()
+            let confirmationLink: UInt64
+            if let linkOrder { confirmationLink = try linkOrder(term.issue) }
+            else { confirmationLink = RepositoryClient.nextRead() }
             if number == 17 {
                 read.dependencyIssues = [IssueRead(repository: 99, issue: issue, order: order)]
             }
             read.dependencies[term.issue] = .init(issueID: id, closed: true, readOrder: order,
-                pullReadOrder: RepositoryClient.nextRead(), linkReadOrder: RepositoryClient.nextRead(), delivery: proof,
+                pullReadOrder: pullReadOrder, linkReadOrder: confirmationLink, delivery: proof,
                 merge: AdmissionFixture.tree, observedHead: AdmissionFixture.head)
             return Check(requirement: term.issue, result: "Linked merged delivery", verified: true,
                          evidence: Check.Delivery.evidence(item: item, head: AdmissionFixture.head, merge: AdmissionFixture.tree),
@@ -176,28 +182,29 @@ extension DispatchTransactions {
                 func term(_ issue: Int) -> Requirement { pinnedHead ? pinned(issue) : nomination(issue) }
                 f.repository = links([22], [])
                 try f.register()
-                try f.select(Candidate(item: "example/review#7", requirements: pinnedHead ? [term(22)] : []))
+                try f.select(Candidate(item: "example/review#7", requirements: [term(22)]))
                 try #require(f.submit(.admit(f.allowAdmission())).kind == .committed)
                 let selection = try f.selection.id
                 f.repository = links([22], [23, 24])
                 try f.refresh()
                 try #require(f.selection.revision == 2)
-                f.repository = links([22, 23], [24])
+                f.repository = implicit ? links([22], [23, 24]) : links([22, 23], [24])
                 let first = Refresh(selection: selection, revision: implicit ? nil : 2,
                                     requirements: implicit ? nil : [term(23)])
                 try #require(f.submit(.refresh(first)).kind == .committed)
-                try #require(f.selection.revision == 3)
+                let firstRevision = implicit ? 2 : 3
+                try #require(f.selection.revision == firstRevision)
                 f.repository = links([22], [23, 24])
                 switch change {
                 case .none: break
                 case .rejected:
-                    let request = Refresh(selection: selection, revision: 3, requirements: [term(24)])
+                    let request = Refresh(selection: selection, revision: firstRevision, requirements: [term(24)])
                     try #require(f.submit(.refresh(request)).kind == .refused)
                     try #require(f.selection.gap == .held)
                 case .refusedAssignment:
                     try #require(f.submit(f.assignment()).kind == .refused)
                 case .lost, .restored:
-                    try f.refresh()
+                    if !implicit { try f.refresh() }
                     if change == .restored {
                         let prior = try #require(f.selection.observation.prerequisites.first { $0.requirement == term(23).issue })
                         try #require(!prior.verified && prior.delivery?.head == AdmissionFixture.head)
@@ -210,12 +217,15 @@ extension DispatchTransactions {
                     try f.refresh()
                 }
                 let prior = try f.selection
-                let expected = change == .none ? 3 : change == .restored || (reread && change == .rejected) ? 5 : 4
+                let expected = change == .restored || (reread && change == .rejected) ? 5
+                    : firstRevision + (change == .none || (implicit && change == .lost)
+                        || (implicit && change == .refusedAssignment) ? 0 : 1)
                 try #require(prior.revision == expected)
-                try #require(prior.observation.prerequisites.first { $0.requirement == term(23).issue }?.verified == !lost)
+                try #require(prior.observation.prerequisites.first { $0.requirement == term(23).issue }?.verified
+                             == (!lost && !implicit))
                 f.repository = links([22, 23, 24], [])
-                let last = Refresh(selection: selection, revision: expected,
-                                   requirements: lost ? [term(24), term(23)] : [term(24)])
+                let finalTerms = lost || implicit ? [term(24), term(23)] : [term(24)]
+                let last = Refresh(selection: selection, revision: expected, requirements: finalTerms)
                 try #require(f.submit(.refresh(last)).kind == .committed)
                 let revision = try f.records.revision
                 try #require(f.submit(f.assignment()).kind == .committed)
@@ -243,7 +253,7 @@ extension DispatchTransactions {
     func staleObservationCanIdentifyAPendingLink(_ altered: Bool) throws {
         try recover("altered \(altered)", valid: !altered) { f in
             f.repository = observedLinks([22], pending: [])
-            try f.admit()
+            try admitWithProofs(&f, [22])
             let selection = try f.selection.id
             var other = f
             other.repository = observedLinks([22], pending: [23])
@@ -309,7 +319,7 @@ extension DispatchTransactions {
         try recover("\(order), pending \(pending)", valid: order != .exchanged) { f in
             let normal = observedLinks([22], pending: [])
             f.repository = normal
-            let attempt = try f.ambiguousAttempt()
+            let attempt = try f.ambiguousAttempt(requirements: [22])
             let permission = try Change.authorizeRetry(f.retry(attempt, until: 360))
             if order != .after { try #require(f.submit(permission).kind == .committed) }
             let id = try f.selection.id
@@ -763,7 +773,7 @@ extension DispatchTransactions {
 
     @Test(arguments: UnrelatedRead.allCases)
     func aPeerNeedsTheSameIssueAndAnActualListing(_ mismatch: UnrelatedRead) throws {
-        try recover("\(mismatch)", valid: true) { f in
+        try recover("\(mismatch)", valid: mismatch != .repository) { f in
             let peer = try selectPeer(&f)
             let original = try f.selection
             let linked = try #require(original.observation.issue)
@@ -1713,7 +1723,10 @@ extension DispatchTransactions {
     // can fail after the issue, pull and merge have all been identified.
     private enum InterruptedLookup { case early, pull, backlink }
 
-    private func incompleteProof(_ issue: IssueDigest, at stage: InterruptedLookup, pull: Int = 7) -> RepositoryClient {
+    private func incompleteProof(
+        _ issue: IssueDigest, at stage: InterruptedLookup, pull: Int = 7, additionalBlockers: [Int] = [],
+        merge: String = AdmissionFixture.tree
+    ) -> RepositoryClient {
         RepositoryClient(register: AdmissionFixture.stub().register, observe: { _, candidate, _, progress in
             var read = ObservationProgress(repository: 99, pullID: "pull-\(pull)", number: pull)
             if stage != .early {
@@ -1722,6 +1735,9 @@ extension DispatchTransactions {
                 read.record(issue)
                 read.listingReadOrder = RepositoryClient.nextRead()
                 read.blockers[term.issue] = "issue-23"
+                for number in additionalBlockers {
+                    read.blockers[pinned(number).issue] = "issue-\(number)"
+                }
                 var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true, rejectedHead: term.head)
                 detail.pullReadOrder = RepositoryClient.nextRead()
                 if stage == .pull {
@@ -1729,13 +1745,188 @@ extension DispatchTransactions {
                 } else {
                     detail.delivery = .init(item: item, id: "pull-\(try GitHubItem(item).number)", head: nil)
                     detail.observedHead = term.head
-                    detail.merge = AdmissionFixture.tree
+                    detail.merge = merge
                     detail.linkReadOrder = RepositoryClient.nextRead()
                 }
                 read.dependencies[term.issue] = detail
             }
             progress = read
             throw DuskError.observation
+        })
+    }
+
+    private func interruptedMerge(
+        _ issue: IssueDigest, conflict: String, conflictingIssue: String? = nil
+    ) -> RepositoryClient {
+        RepositoryClient(register: AdmissionFixture.stub().register, observe: { _, candidate, _, progress in
+            let terms = candidate.requirements.filter { $0.delivery != nil }
+            guard terms.count == 2 else { throw DuskError.invalidInput }
+            var read = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            read.record(issue)
+            read.listingReadOrder = RepositoryClient.nextRead()
+            for term in terms {
+                guard let item = term.delivery else { throw DuskError.invalidInput }
+                let number = try GitHubItem(term.issue).number
+                let issueID = "issue-\(number)"
+                read.blockers[term.issue] = issueID
+                var detail = ObservationProgress.Dependency(issueID: issueID, closed: true)
+                detail.pullReadOrder = RepositoryClient.nextRead()
+                detail.delivery = .init(item: item, id: "pull-\(try GitHubItem(item).number)", head: nil)
+                detail.observedHead = term.head
+                detail.merge = term.issue == (conflictingIssue ?? terms[0].issue) ? conflict : AdmissionFixture.tree
+                detail.linkReadOrder = RepositoryClient.nextRead()
+                read.dependencies[term.issue] = detail
+            }
+            let blocker = pinned(24).issue
+            read.blockers[blocker] = "issue-24"
+            read.failedDetails[blocker] = (issueID: "issue-24", order: RepositoryClient.nextRead())
+            progress = read
+            throw DuskError.observation
+        })
+    }
+
+    private enum GrantRosterRead: Sendable, Equatable { case interrupted, complete }
+
+    private func grantRosterRepository(issue: IssueDigest, read: GrantRosterRead) -> RepositoryClient {
+        let base = AdmissionFixture.stub()
+        let verified = linkedRepository(verified: [23])
+        return RepositoryClient(register: base.register, observe: { project, candidate, projects, progress in
+            let number = try GitHubItem(candidate.pullRequest ?? candidate.item).number
+            if number == 10 {
+                var observation = try base.observe(project, candidate, projects, &progress)
+                observation.prerequisites = []
+                var prefix = ObservationProgress(repository: observation.target.repository,
+                    pullID: observation.target.pullID, number: observation.target.number)
+                if let item = observation.issue { prefix.record(item) }
+                prefix.listingReadOrder = RepositoryClient.nextRead()
+                prefix.checkoutReadOrder = RepositoryClient.nextRead()
+                progress = prefix
+                return observation
+            }
+            guard number == 7 else { throw DuskError.invalidInput }
+            if read == .complete {
+                let observation = try verified.observe(project, candidate, projects, &progress)
+                progress?.checkoutReadOrder = RepositoryClient.nextRead()
+                return observation
+            }
+            guard let term = candidate.requirements.first(where: { $0.delivery != nil }),
+                  let item = term.delivery else { throw DuskError.invalidInput }
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(issue)
+            partial.listingReadOrder = RepositoryClient.nextRead()
+            partial.blockers[term.issue] = "issue-23"
+            var detail = ObservationProgress.Dependency(issueID: "issue-23", closed: true,
+                                                        rejectedHead: term.head)
+            detail.pullReadOrder = RepositoryClient.nextRead()
+            detail.failedItem = item
+            partial.dependencies[term.issue] = detail
+            progress = partial
+            throw DuskError.observation
+        })
+    }
+
+    private func registerLaterProject(_ f: inout AdmissionFixture) throws {
+        let added = Project(
+            id: "later", repository: Repository(id: 100, name: "example/tools", defaultBranch: "main"),
+            primaryBranch: "main", account: "example",
+            checkout: Checkout(
+                host: "Mac", root: "/fixture-later", gitDirectory: "/fixture-later/.git",
+                commonDirectory: "/fixture-later/.git", branch: "topic",
+                origin: "https://github.com/example/tools", commit: AdmissionFixture.head,
+                tree: AdmissionFixture.tree),
+            routing: Routing(model: "default", effort: "high"))
+        let base = AdmissionFixture.stub()
+        f.repository = RepositoryClient(register: { _, _ in [AdmissionFixture.project, added] },
+                                        observe: base.observe)
+        let settings = Settings(format: 1, account: "example", projects: [
+            ProjectSettings(id: "review", repository: AdmissionFixture.name, checkout: "/fixture"),
+            ProjectSettings(id: "later", repository: "example/tools", checkout: "/fixture-later")
+        ])
+        let registration = try Registration(
+            history: f.fixture.reference.history, revision: f.records.settingsRevision,
+            path: "/settings.json", settings: settings)
+        try #require(f.submit(.register(registration)).kind == .committed)
+    }
+
+    private func interruptedCheckout(
+        _ issue: IssueDigest, closed: Bool = false, priorProof: Requirement? = nil
+    ) -> RepositoryClient {
+        let base = AdmissionFixture.stub()
+        return RepositoryClient(register: base.register, observe: { project, candidate, projects, progress in
+            guard try GitHubItem(candidate.pullRequest ?? candidate.item).number == 7 else {
+                throw DuskError.invalidInput
+            }
+            var observation = try base.observe(project, candidate, projects, &progress)
+            observation.prerequisites = []
+            var partial = ObservationProgress(repository: 99, pullID: "pull-7", number: 7)
+            partial.record(issue)
+            partial.listingReadOrder = RepositoryClient.nextRead()
+            if let priorProof {
+                guard let item = priorProof.delivery else { throw DuskError.invalidInput }
+                let number = try GitHubItem(priorProof.issue).number
+                let blocker = IssueDigest(id: "issue-\(number)", number: number,
+                    digest: IssueDigest.fingerprint(title: "Dependency", body: "Terms"))
+                let detailOrder = RepositoryClient.nextRead()
+                partial.dependencyIssues.append(IssueRead(repository: 99, issue: blocker, order: detailOrder))
+                var detail = ObservationProgress.Dependency(issueID: blocker.id, closed: true, readOrder: detailOrder)
+                detail.pullReadOrder = RepositoryClient.nextRead()
+                detail.delivery = .init(item: item, id: "pull-\(try GitHubItem(item).number)", head: nil)
+                detail.observedHead = priorProof.head
+                detail.merge = AdmissionFixture.tree
+                detail.linkReadOrder = RepositoryClient.nextRead()
+                partial.dependencies[priorProof.issue] = detail
+            }
+            let key = pinned(23).issue
+            let blocker = IssueDigest(id: "issue-23", number: 23,
+                digest: IssueDigest.fingerprint(title: "Dependency", body: "Terms"))
+            partial.blockers[key] = blocker.id
+            let detailOrder = RepositoryClient.nextRead()
+            partial.dependencyIssues.append(IssueRead(repository: 99, issue: blocker, order: detailOrder))
+            partial.dependencies[key] = .init(issueID: blocker.id, closed: closed, readOrder: detailOrder)
+            partial.checkoutReadOrder = RepositoryClient.nextRead()
+            progress = partial
+            throw DuskError.observation
+        })
+    }
+
+    private func checkedRepository(
+        checkoutOrder: @escaping @Sendable () throws -> UInt64?, verified: [Requirement] = []
+    ) -> RepositoryClient {
+        let base = AdmissionFixture.stub()
+        return RepositoryClient(register: base.register, observe: { project, candidate, projects, progress in
+            var observation = try base.observe(project, candidate, projects, &progress)
+            var read = ObservationProgress(repository: observation.target.repository,
+                pullID: observation.target.pullID, number: observation.target.number)
+            if let issue = observation.issue { read.record(issue) }
+            read.listingReadOrder = RepositoryClient.nextRead()
+            var checks: [Check] = []
+            for term in verified {
+                guard let item = term.delivery, let head = term.head else { throw DuskError.invalidInput }
+                let number = try GitHubItem(term.issue).number
+                let issueID = "issue-\(number)"
+                let detailOrder = RepositoryClient.nextRead()
+                var detail = ObservationProgress.Dependency(issueID: issueID, closed: true, readOrder: detailOrder)
+                detail.pullReadOrder = RepositoryClient.nextRead()
+                let delivery = Check.Delivery(item: item, id: "pull-\(try GitHubItem(item).number)",
+                    head: head, merge: AdmissionFixture.tree)
+                detail.delivery = .init(item: item, id: delivery.id, head: nil)
+                detail.observedHead = head
+                detail.merge = AdmissionFixture.tree
+                detail.linkReadOrder = RepositoryClient.nextRead()
+                read.blockers[term.issue] = issueID
+                read.dependencyIssues.append(IssueRead(repository: observation.target.repository,
+                    issue: IssueDigest(id: issueID, number: number,
+                        digest: IssueDigest.fingerprint(title: "Dependency", body: "Terms")), order: detailOrder))
+                read.dependencies[term.issue] = detail
+                checks.append(Check(requirement: term.issue, result: "Linked merged delivery", verified: true,
+                    evidence: Check.Delivery.evidence(item: item, head: head, merge: AdmissionFixture.tree),
+                    next: "Recheck on refresh.", outcome: .mergedDelivery, issueID: issueID,
+                    delivery: delivery, proofReadOrder: detailOrder))
+            }
+            observation.prerequisites = checks
+            if let sample = try checkoutOrder() { read.checkoutReadOrder = sample }
+            progress = read
+            return observation
         })
     }
 
@@ -3346,9 +3537,11 @@ extension DispatchTransactions {
                 let number = redirect ? 9 : 7
                 var read = ObservationProgress(repository: 99, pullID: "pull-\(number)", number: number)
                 read.barePull = (7, redirect ? nil : target.pullID)
-                read.reverseReadOrder = RepositoryClient.nextRead()
                 if redirect {
                     read.reverseIssue = ("issue-7", 7)
+                }
+                read.reverseReadOrder = RepositoryClient.nextRead()
+                if redirect {
                     read.resolvedPull = ("pull-9", 9)
                 }
                 let base = target.base
@@ -4184,6 +4377,376 @@ extension DispatchTransactions {
         }
     }
 
+    enum GrantedPullLookup: CaseIterable {
+        case intact, substituted, unknownProject, unknownProjectAddedLater, unknownClaimed
+    }
+
+    @Test(arguments: GrantedPullLookup.allCases)
+    func anInterruptedLookupStaysWithItsExplicitPull(_ path: GrantedPullLookup) throws {
+        let term = pinned(23, pull: 11)
+        let pullSeven = Candidate(item: "https://github.com/example/review/pull/7", requirements: [term])
+        let pullNineteen = Candidate(item: "https://github.com/example/review/pull/19", requirements: [term])
+        let sevenItem = try GitHubItem(pullSeven.item)
+        let nineteenItem = try GitHubItem(pullNineteen.item)
+        try #require(pullSeven.pullRequest == nil && pullNineteen.pullRequest == nil)
+        try #require(sevenItem.kind == .pull && nineteenItem.kind == .pull)
+        var claimedPartial: ObservationProgress?
+        try checkVisit("explicit pull interruption", valid: path != .substituted && path != .unknownClaimed,
+            alter: { db, facts in
+                if path == .substituted {
+                    let replacement = try #require(facts.grants.first { grant in
+                        guard case .selection(let scope) = grant.scope else { return false }
+                        return scope.candidates == [pullNineteen] && grant.revokedAt == nil
+                    })
+                    try db.execute(sql: """
+                        UPDATE receipts SET normalized=CAST(json_set(CAST(normalized AS TEXT), '$.select._0.grant', ?) AS BLOB)
+                        WHERE revision=?
+                        """, arguments: [replacement.id.uuidString, facts.revision])
+                    try #require(db.changesCount == 1)
+                } else if path == .unknownClaimed {
+                    let id = try #require(facts.selections.first?.id)
+                    let partial = try #require(claimedPartial)
+                    try changeVisits(db, at: facts.revision) { evidence, _, roster, holds in
+                        evidence.interruptedIssues = [id: partial]
+                        roster = [id]
+                        holds = [id.uuidString: .observation]
+                    }
+                }
+            }) { f in
+            f.repository = linkedRepository(verified: [23])
+            try f.register()
+            try f.select(pullSeven)
+            let selected = try f.selection
+            let sevenGrant = try f.delegate([pullSeven])
+            let nineteenGrant = try f.delegate([pullNineteen])
+            let grants = try f.records.grants
+            let seven = try #require(grants.first { $0.id == sevenGrant })
+            let nineteen = try #require(grants.first { $0.id == nineteenGrant })
+            try #require(seven.revokedAt == nil && nineteen.revokedAt == nil)
+            guard case .selection(let sevenScope) = seven.scope,
+                  case .selection(let nineteenScope) = nineteen.scope else { throw DuskError.authority }
+            try #require(sevenScope.candidates == [pullSeven] && nineteenScope.candidates == [pullNineteen])
+            try #require(pullSeven.requirements == pullNineteen.requirements)
+
+            if path == .unknownProject || path == .unknownClaimed || path == .unknownProjectAddedLater {
+                let project = path == .unknownProjectAddedLater ? "later" : "missing"
+                if path == .unknownClaimed {
+                    f.repository = incompleteProof(try #require(selected.observation.issue), at: .pull)
+                    let partialRead = try f.prepare(f.delegated(sevenGrant))
+                    claimedPartial = try #require(partialRead.findings.interruptedIssues[selected.id])
+                }
+                let unknown = try Choice(expected: f.expected, project: project, candidate: pullSeven)
+                let refused = try f.prepare(.select(unknown))
+                try #require(refused.findings.observed.isEmpty)
+                try #require(refused.findings.interruptedIssues.isEmpty)
+                guard case .recorded(let reply, let after) = try f.environment.persist(refused.decide()) else {
+                    throw DuskError.stale
+                }
+                let saved = try savedEvidence(f, for: reply)
+                try #require(reply.kind == .refused)
+                try #require(after.selection(selected.id) == selected && after.uses.isEmpty)
+                if path == .unknownProjectAddedLater { try registerLaterProject(&f) }
+                try #require(saved.rechecked.isEmpty && saved.holds.isEmpty)
+                try #require(saved.observations.isEmpty && saved.interruptedIssues?.isEmpty != false)
+                let finalSelection = try f.selection
+                let finalRecords = try f.records
+                try #require(finalSelection == selected && finalRecords.uses.isEmpty)
+                return
+            }
+
+            f.repository = incompleteProof(try #require(selected.observation.issue), at: .pull)
+            let input = try f.prepare(f.delegated(sevenGrant))
+            try #require(input.findings.failedCandidate == pullSeven)
+            let partial = try #require(input.findings.interruptedIssues[selected.id])
+            try #require(partial.repository == selected.target.repository && partial.number == 7)
+            try #require(partial.dependencies[term.issue]?.failedItem == term.delivery)
+            guard case .recorded(let reply, _) = try f.environment.persist(input.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: reply)
+            try #require(reply.kind == .refused && saved.interruptedIssues?[selected.id] != nil)
+            try #require(saved.rechecked == [selected.id] && saved.holds == [selected.id.uuidString: .observation])
+        }
+    }
+
+    enum StaleResumeLookup: CaseIterable { case matching, otherRepository, otherPull }
+
+    @Test(arguments: StaleResumeLookup.allCases)
+    func aStaleResumeChecksItsInterruptedPull(_ path: StaleResumeLookup) throws {
+        try checkVisit("stale resume interrupted read", valid: path == .matching, alter: { db, facts in
+            guard path != .matching else { return }
+            let id = try #require(facts.selections.first?.id)
+            try changeVisits(db, at: facts.revision) { evidence, _, _, _ in
+                let partial = try #require(evidence.interruptedIssues?[id])
+                let replacement = ObservationProgress(
+                    repository: path == .otherRepository ? 101 : partial.repository,
+                    pullID: partial.pullID,
+                    number: path == .otherPull ? 9 : partial.number)
+                var retained = replacement
+                retained.issue = partial.issue
+                retained.issueReadOrder = partial.issueReadOrder
+                retained.blockers = partial.blockers
+                retained.dependencies = partial.dependencies
+                evidence.interruptedIssues?[id] = retained
+            }
+        }) { f in
+            let term = pinned(23, pull: 11)
+            let candidate = Candidate(item: "https://github.com/example/review/pull/7", requirements: [term])
+            f.repository = linkedRepository(verified: [23])
+            try f.register()
+            try f.select(candidate)
+            let selected = try f.selection
+            let issue = try #require(selected.observation.issue)
+
+            f.repository = incompleteProof(issue, at: .backlink)
+            let initialRefusal = try f.submit(.refresh(Refresh(selection: selected.id)))
+            let heldEvidence = try savedEvidence(f, for: initialRefusal)
+            let held = try f.records.selection(selected.id)
+            try #require(initialRefusal.kind == .refused && held.gap == .observation)
+            try #require(heldEvidence.rechecked.isEmpty && heldEvidence.holds.isEmpty)
+
+            try #require(f.submit(.pause).kind == .committed)
+            let paused = try f.records
+            let pausedSelection = try paused.selection(selected.id)
+            try #require(paused.paused && pausedSelection.gap == .observation)
+
+            f.repository = incompleteProof(issue, at: .backlink)
+            let resume = try f.prepare(.resume(f.expected))
+            let partial = try #require(resume.findings.interruptedIssues[selected.id])
+            try #require(partial.repository == selected.target.repository && partial.number == 7)
+            try #require(partial.dependencies[term.issue]?.delivery?.id == "pull-11")
+
+            let intervening = try f.submit(.revoke(Revocation(grant: UUID())))
+            try #require(intervening.kind == .refused)
+            let afterIntervening = try f.records
+            try #require(afterIntervening.paused)
+
+            guard case .recorded(let refused, let after) = try f.environment.persist(resume.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            let current = try after.selection(selected.id)
+            try #require(refused.kind == .refused && refused.message == DuskError.stale.rawValue)
+            try #require(saved.sourceRevision == resume.current.revision)
+            try #require(saved.interruptedIssues?[selected.id] != nil)
+            try #require(saved.rechecked.isEmpty && saved.holds.isEmpty)
+            try #require(current.gap == .observation && current.observation == held.observation)
+            try #require(after.paused)
+        }
+    }
+
+    enum UnchangedVisitHistory: CaseIterable { case intact, holdOmitted }
+
+    @Test(arguments: UnchangedVisitHistory.allCases)
+    func anUnchangedVisitCannotSupersedeAnInterruptedBacklink(_ path: UnchangedVisitHistory) throws {
+        let term = pinned(23, pull: 11)
+        var delayedRevision: Int?
+        try checkVisit("unchanged visit after interrupted backlink", valid: path == .intact, alter: { db, facts in
+            guard path == .holdOmitted else { return }
+            let revision = try #require(delayedRevision)
+            let id = try #require(facts.selections.first?.id)
+            try changeVisits(db, at: revision) { evidence, _, ids, holds in
+                try #require(ids == [id])
+                try #require(evidence.interruptedIssues?[id]?.dependencies[term.issue] != nil)
+                try #require(holds.removeValue(forKey: id.uuidString) == .observation)
+            }
+        }) { f in
+            let first = try pendingDelivery(&f)
+            let issue = try #require(first.observation.issue)
+            try #require(first.revision == 2)
+
+            f.repository = pendingRepository(listing: [23])
+            let unchanged = try f.prepare(.refresh(Refresh(selection: first.id, revision: first.revision)))
+            let ordinaryRead = try #require(unchanged.findings.observed.first)
+            try #require(ordinaryRead.value.target == first.target)
+
+            f.repository = incompleteProof(issue, at: .backlink)
+            let late = try f.prepare(.refresh(Refresh(
+                selection: first.id, revision: first.revision, requirements: [term])))
+            let failed = try #require(late.findings.interruptedIssues[first.id]?.dependencies[term.issue])
+            try #require(failed.delivery?.id == "pull-11" && failed.linkReadOrder != nil)
+
+            guard case .recorded(let ordinary, _) = try f.environment.persist(unchanged.decide()) else {
+                throw DuskError.stale
+            }
+            try #require(ordinary.kind == .committed)
+            try #require(f.selection == first)
+            let ordinaryEvidence = try savedEvidence(f, for: ordinary)
+            try #require(ordinaryEvidence.confirmations?[first.id]?.deliveries?[term.issue] == nil)
+
+            guard case .recorded(let refused, let current) = try f.environment.persist(late.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            try #require(refused.kind == .refused && refused.message == DuskError.stale.rawValue)
+            try #require(saved.sourceRevision == late.current.revision)
+            try #require(saved.rechecked == [first.id] && saved.holds == [first.id.uuidString: .observation])
+            let held = try current.selection(first.id)
+            try #require(held.revision == 3 && held.gap == .observation && !held.ready)
+            delayedRevision = refused.revision
+
+            f.repository = linkedRepository(verified: [23])
+            try #require(f.submit(.refresh(Refresh(selection: first.id, revision: 3, requirements: [term]))).kind
+                         == .committed)
+            let verified = try f.selection
+            try #require(verified.revision == 4 && verified.ready && verified.gap == nil)
+            try #require(verified.observation.prerequisites.first?.delivery?.head == term.head)
+        }
+    }
+
+    enum AdvancedInterruptedVisit: CaseIterable { case refresh, select }
+
+    @Test(arguments: AdvancedInterruptedVisit.allCases)
+    func anAdvancedSelectionCanOmitAGenericInterruptedHold(_ path: AdvancedInterruptedVisit) throws {
+        try checkVisit("advanced selection after interrupted listing \(path)", valid: true) { f in
+            f.repository = pendingRepository(listing: [])
+            try f.register()
+            let candidate = Candidate(item: "https://github.com/example/review/pull/7", requirements: [])
+            try f.select(candidate)
+            let selected = try f.selection
+            let issue = try #require(selected.observation.issue)
+            let term = pinned(23, pull: 11)
+            let interrupted = RepositoryClient(register: AdmissionFixture.stub().register,
+                observe: { _, _, _, progress in
+                    var read = ObservationProgress(repository: selected.target.repository,
+                        pullID: selected.target.pullID, number: selected.target.number)
+                    read.record(issue)
+                    read.listingReadOrder = RepositoryClient.nextRead()
+                    read.blockers[term.issue] = "issue-23"
+                    read.failedDetails[term.issue] = ("issue-23", RepositoryClient.nextRead())
+                    progress = read
+                    throw DuskError.observation
+                })
+            var delayed = f
+            delayed.repository = interrupted
+            let failureReader = delayed
+            let failedChange: Change
+            switch path {
+            case .refresh:
+                failedChange = .refresh(Refresh(selection: selected.id, revision: selected.revision))
+            case .select:
+                failedChange = .select(try Choice(expected: f.expected, project: "review", candidate: candidate))
+            }
+            let late = try failureReader.prepare(failedChange)
+            try #require(late.findings.interruptedIssues[selected.id]?.blockers[term.issue] == "issue-23")
+
+            f.repository = pendingRepository(listing: [24])
+            let advanced = try f.submit(.refresh(Refresh(selection: selected.id)))
+            try #require(advanced.kind == .committed)
+            let middle = try f.selection
+            try #require(middle.revision == selected.revision + 1 && middle.gap == nil)
+            try #require(middle.observation.prerequisites.map(\.issueID) == ["issue-24"])
+            try #require(middle.observation.prerequisites.allSatisfy { !$0.verified })
+
+            guard case .recorded(let refused, let after) = try f.environment.persist(late.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            let current = try after.selection(selected.id)
+            try #require(refused.kind == .refused && refused.message == DuskError.stale.rawValue)
+            try #require(saved.rechecked == [selected.id] && saved.holds.isEmpty)
+            try #require(current.revision == middle.revision + 1 && current.gap == nil)
+            try #require(Set(current.observation.prerequisites.map(\.issueID)) == ["issue-23", "issue-24"])
+            try #require(current.observation.prerequisites.allSatisfy { !$0.verified })
+        }
+    }
+
+    enum BacklinkOrder: CaseIterable { case earlier, tied, later }
+
+    @Test(arguments: BacklinkOrder.allCases)
+    func anInterveningBacklinkMustFollowTheInterruptedRead(_ order: BacklinkOrder) throws {
+        let term = pinned(23, pull: 11)
+        let shouldSupersede = order == .later
+        var delayedRevision: Int?
+        try checkVisit("backlink order \(order)", valid: shouldSupersede, alter: { db, facts in
+            guard !shouldSupersede else { return }
+            let revision = try #require(delayedRevision)
+            let id = try #require(facts.selections.first?.id)
+            try changeVisits(db, at: revision) { evidence, _, ids, holds in
+                try #require(ids == [id])
+                try #require(evidence.interruptedIssues?[id]?.dependencies[term.issue] != nil)
+                try #require(holds.removeValue(forKey: id.uuidString) == .observation)
+            }
+        }) { f in
+            let first = try pendingDelivery(&f)
+            let issue = try #require(first.observation.issue)
+            let request = Refresh(selection: first.id, revision: first.revision, requirements: [term])
+            let lookup = f
+            var interrupted = lookup
+            interrupted.repository = incompleteProof(issue, at: .backlink, additionalBlockers: [24])
+            let failureReader = interrupted
+            let tick = try #require(failureReader.repository.sample)
+            let delayed = LockIsolated<Prepared?>(nil)
+            let failureStart = LockIsolated<UInt64?>(nil)
+
+            @Sendable func failure() throws -> Prepared {
+                let beforeFetch = tick()
+                failureStart.setValue(beforeFetch)
+                let input = try failureReader.prepare(.refresh(request))
+                let partial = try #require(input.findings.interruptedIssues[first.id])
+                let dependency = try #require(partial.dependencies[term.issue])
+                let pullRead = try #require(dependency.pullReadOrder)
+                let linkRead = try #require(dependency.linkReadOrder)
+                let issueRead = try #require(partial.issueReadOrder)
+                let listingRead = try #require(partial.listingReadOrder)
+                try #require(partial.blockers[pinned(24).issue] == "issue-24")
+                try #require(beforeFetch < issueRead && issueRead < listingRead)
+                try #require(listingRead < dependency.readOrder && dependency.readOrder < pullRead)
+                try #require(pullRead < linkRead)
+                return input
+            }
+
+            let linkIsEarlier = order == .earlier
+            let linkIsTied = order == .tied
+            f.repository = linkedRepository(verified: [23], linkOrder: { key in
+                try #require(key == term.issue)
+                let earlierLink = linkIsEarlier ? RepositoryClient.nextRead() : nil
+                let nested = try failure()
+                delayed.setValue(nested)
+                let failedLink = try #require(nested.findings.interruptedIssues[first.id]?
+                    .dependencies[term.issue]?.linkReadOrder)
+                if linkIsTied { return failedLink }
+                if let earlierLink { return earlierLink }
+                return RepositoryClient.nextRead()
+            })
+            let confirmed = try f.prepare(.refresh(request))
+            let failed = try #require(delayed.value)
+            let completed = try #require(confirmed.findings.observed.first)
+            let dependency = try #require(completed.progress.dependencies[term.issue])
+            let confirmedIssue = try #require(completed.progress.issueReadOrder)
+            let confirmedPull = try #require(dependency.pullReadOrder)
+            let confirmedOrder = try #require(dependency.linkReadOrder)
+            let partial = try #require(failed.findings.interruptedIssues[first.id])
+            let failedDependency = try #require(partial.dependencies[term.issue])
+            let failedIssue = try #require(partial.issueReadOrder)
+            let failedListing = try #require(partial.listingReadOrder)
+            let failedPull = try #require(failedDependency.pullReadOrder)
+            let failedOrder = try #require(failedDependency.linkReadOrder)
+            let beforeFetch = try #require(failureStart.value)
+            try #require(completed.fetchStarted < confirmedIssue && confirmedIssue < dependency.readOrder)
+            try #require(dependency.readOrder < confirmedPull && confirmedPull < beforeFetch)
+            try #require(beforeFetch < failedIssue && failedIssue < failedListing)
+            try #require(failedListing < failedDependency.readOrder && failedDependency.readOrder < failedPull)
+            try #require(failedPull < failedOrder)
+            switch order {
+            case .earlier: try #require(confirmedOrder < failedOrder)
+            case .tied: try #require(confirmedOrder == failedOrder)
+            case .later: try #require(confirmedOrder > failedOrder)
+            }
+
+            guard case .recorded(let confirmedReply, _) = try f.environment.persist(confirmed.decide()),
+                  case .recorded(let refused, _) = try f.environment.persist(failed.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            try #require(confirmedReply.kind == .committed)
+            try #require(refused.kind == .refused && refused.message == DuskError.stale.rawValue)
+            try #require((saved.holds[first.id.uuidString] == .observation) == !shouldSupersede)
+            try #require(saved.rechecked == [first.id])
+            delayedRevision = refused.revision
+        }
+    }
+
     enum LaterVerification: CaseIterable { case recorded, omitted, superseded }
 
     @Test(arguments: LaterVerification.allCases)
@@ -4234,6 +4797,460 @@ extension DispatchTransactions {
             try #require(verified.revision == (path == .superseded ? 3 : 4) && verified.ready && verified.gap == nil)
             try #require(verified.observation.prerequisites.first?.delivery?.head == term.head)
             try #require(final.uses == late.current.uses && final.intents.isEmpty)
+        }
+    }
+}
+
+extension DispatchTransactions {
+    enum SelectionGrantBinding: CaseIterable {
+        case intact, spentAtSource, pairedIssue, completedPrefix
+        case settingsBefore, settingsClaimed, settingsAfter
+    }
+
+    @Test(arguments: SelectionGrantBinding.allCases)
+    func aSelectionGrantUsesItsSourceOrderedCandidates(_ path: SelectionGrantBinding) throws {
+        if path == .settingsBefore || path == .settingsClaimed || path == .settingsAfter {
+            try checkSelectionGrantSettings(path)
+            return
+        }
+        let term = pinned(23, pull: 11)
+        let primary = Candidate(item: "https://github.com/example/review/pull/7", requirements: [term])
+        var replacementGrant: UUID?
+        try checkVisit("source ordered selection grant \(path)", valid: path == .intact, alter: { db, facts in
+            guard path != .intact else { return }
+            let replacement = try #require(replacementGrant)
+            try db.execute(sql: """
+                UPDATE receipts SET normalized=CAST(json_set(CAST(normalized AS TEXT), '$.select._0.grant', ?) AS BLOB)
+                WHERE revision=?
+                """, arguments: [replacement.uuidString, facts.revision])
+            try #require(db.changesCount == 1)
+        }) { f in
+            try f.register()
+            let active: UUID
+            if path == .spentAtSource {
+                let spent = try f.delegate([primary])
+                f.repository = linkedRepository(verified: [23])
+                try #require(f.submit(f.delegated(spent)).kind == .committed)
+                replacementGrant = spent
+                active = try f.delegate([primary])
+            } else {
+                f.repository = linkedRepository(verified: [23])
+                try f.select(primary)
+                switch path {
+                case .pairedIssue:
+                    let paired = Candidate(item: "https://github.com/example/review/issues/17",
+                        pullRequest: primary.item, requirements: [term])
+                    let other = Candidate(item: "https://github.com/example/review/issues/19",
+                        pullRequest: primary.item, requirements: [term])
+                    replacementGrant = try f.delegate([other])
+                    active = try f.delegate([paired])
+                case .completedPrefix:
+                    let ten = Candidate(item: "https://github.com/example/review/pull/10", requirements: [])
+                    let thirteen = Candidate(item: "https://github.com/example/review/pull/13", requirements: [])
+                    replacementGrant = try f.delegate([thirteen, primary])
+                    active = try f.delegate([ten, primary])
+                case .intact:
+                    active = try f.delegate([primary])
+                case .spentAtSource:
+                    throw DuskError.incompatible
+                case .settingsBefore, .settingsClaimed, .settingsAfter:
+                    throw DuskError.incompatible
+                }
+            }
+
+            let selected = try f.selection
+            let issue = try #require(selected.observation.issue)
+            f.repository = path == .completedPrefix
+                ? grantRosterRepository(issue: issue, read: .interrupted)
+                : incompleteProof(issue, at: .pull)
+            let input = try f.prepare(f.delegated(active))
+            let partial = try #require(input.findings.interruptedIssues[selected.id])
+            try #require(partial.repository == selected.target.repository && partial.number == 7)
+            if path == .completedPrefix {
+                try #require(input.findings.observed.map(\.value.target.number) == [10])
+            } else {
+                try #require(input.findings.observed.isEmpty)
+            }
+            guard case .recorded(let refused, let after) = try f.environment.persist(input.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            try #require(refused.kind == .refused && saved.interruptedIssues?[selected.id] != nil)
+            try #require(saved.rechecked == [selected.id] && saved.holds == [selected.id.uuidString: .observation])
+            try #require(after.uses.count == (path == .spentAtSource ? 1 : 0))
+        }
+    }
+
+    private func checkSelectionGrantSettings(_ path: SelectionGrantBinding) throws {
+        var replacementGrant: UUID?
+        let term = pinned(23, pull: 11)
+        let primary = Candidate(item: "https://github.com/example/review/pull/7", requirements: [term])
+
+        func prepareSelection(_ f: inout AdmissionFixture) throws -> (selection: Selection, grant: UUID, issue: IssueDigest) {
+            try f.register()
+            f.repository = pendingRepository(listing: [23])
+            let selectedReply = try f.submit(.select(Choice(expected: f.expected, project: "review", candidate: primary)))
+            try #require(selectedReply.kind == .committed)
+            let selectedEvidence = try savedEvidence(f, for: selectedReply)
+            let pending = try #require(selectedEvidence.observations.first?.prerequisites.first {
+                $0.requirement == term.issue
+            })
+            try #require(pending.outcome == .mergedDelivery && !pending.verified && pending.issueID == "issue-23")
+            let selection = try f.selection
+            let grant = try f.delegate([primary])
+            let issue = try #require(selection.observation.issue)
+            return (selection, grant, issue)
+        }
+
+        if path == .settingsClaimed {
+            try checkVisit("source settings current grant parent", valid: true) { f in
+                let initial = try prepareSelection(&f)
+                try registerLaterProject(&f)
+                let currentGrant = try f.delegate([primary])
+                f.repository = incompleteProof(initial.issue, at: .pull)
+                let interrupted = try f.prepare(f.delegated(currentGrant))
+                try #require(interrupted.findings.interruptedIssues[initial.selection.id]?.number == 7)
+                guard case .recorded(let reply, let after) = try f.environment.persist(interrupted.decide()) else {
+                    throw DuskError.stale
+                }
+                let saved = try savedEvidence(f, for: reply)
+                try #require(reply.kind == .refused && saved.rechecked == [initial.selection.id])
+                try #require(saved.holds == [initial.selection.id.uuidString: .observation])
+                try #require(after.uses.isEmpty)
+            }
+        }
+
+        try checkVisit("source settings for selection grant \(path)", valid: path != .settingsClaimed,
+            alter: { db, facts in
+                guard path == .settingsClaimed else { return }
+                let replacement = try #require(replacementGrant)
+                try db.execute(sql: """
+                    UPDATE receipts SET normalized=CAST(json_set(CAST(normalized AS TEXT), '$.select._0.grant', ?) AS BLOB)
+                    WHERE revision=?
+                    """, arguments: [replacement.uuidString, facts.revision])
+                try #require(db.changesCount == 1)
+            }) { f in
+            let initial = try prepareSelection(&f)
+
+            f.repository = incompleteProof(initial.issue, at: .pull)
+            if path == .settingsAfter {
+                let interrupted = try f.prepare(f.delegated(initial.grant))
+                try #require(interrupted.findings.interruptedIssues[initial.selection.id]?.number == 7)
+                try registerLaterProject(&f)
+                guard case .recorded(let reply, let after) = try f.environment.persist(interrupted.decide()) else {
+                    throw DuskError.stale
+                }
+                let saved = try savedEvidence(f, for: reply)
+                try #require(reply.kind == .refused && saved.rechecked == [initial.selection.id])
+                try #require(saved.holds == [initial.selection.id.uuidString: .observation])
+                try #require(Set(after.projects.map(\.id)) == ["review", "later"])
+                return
+            }
+
+            if path == .settingsClaimed {
+                try registerLaterProject(&f)
+                let currentGrant = try f.delegate([primary])
+                f.repository = incompleteProof(initial.issue, at: .pull)
+                let interrupted = try f.prepare(f.delegated(currentGrant))
+                try #require(interrupted.findings.interruptedIssues[initial.selection.id]?.number == 7)
+                replacementGrant = initial.grant
+                guard case .recorded(let reply, let after) = try f.environment.persist(interrupted.decide()) else {
+                    throw DuskError.stale
+                }
+                let saved = try savedEvidence(f, for: reply)
+                try #require(reply.kind == .refused && saved.rechecked == [initial.selection.id])
+                try #require(saved.holds == [initial.selection.id.uuidString: .observation])
+                try #require(after.uses.isEmpty)
+                return
+            }
+            try registerLaterProject(&f)
+            let stale = try f.prepare(f.delegated(initial.grant))
+            try #require(stale.findings.observed.isEmpty)
+            try #require(stale.findings.interruptedIssues.isEmpty)
+            guard case .recorded(let reply, let after) = try f.environment.persist(stale.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: reply)
+            try #require(reply.kind == .refused && saved.rechecked.isEmpty && saved.holds.isEmpty)
+            try #require(after.selection(initial.selection.id) == initial.selection && after.uses.isEmpty)
+        }
+    }
+
+    @Test func aSelectionGrantSpentAfterItsSourceCanExplainAnInterruption() throws {
+        let term = pinned(23, pull: 11)
+        let primary = Candidate(item: "https://github.com/example/review/pull/7", requirements: [term])
+        try checkVisit("source eligible grant spent later", valid: true) { f in
+            f.repository = linkedRepository(verified: [23])
+            try f.register()
+            try f.select(primary)
+            let selected = try f.selection
+            let issue = try #require(selected.observation.issue)
+            let ten = Candidate(item: "https://github.com/example/review/pull/10", requirements: [])
+            let grant = try f.delegate([ten, primary])
+
+            f.repository = grantRosterRepository(issue: issue, read: .interrupted)
+            let interrupted = try f.prepare(f.delegated(grant))
+            try #require(interrupted.current.uses.isEmpty)
+            try #require(interrupted.findings.observed.map(\.value.target.number) == [10])
+            try #require(interrupted.findings.interruptedIssues[selected.id]?.number == 7)
+
+            f.repository = grantRosterRepository(issue: issue, read: .complete)
+            let consumed = try f.submit(f.delegated(grant))
+            let afterUse = try f.records
+            try #require(consumed.kind == .committed && afterUse.uses.count == 1)
+            try #require(afterUse.selections.map(\.target.number) == [7, 10])
+            guard case .recorded(let refused, let afterRefusal) = try f.environment.persist(interrupted.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            try #require(refused.kind == .refused && saved.sourceRevision == interrupted.current.revision)
+            try #require(refused.revision == consumed.revision.map { $0 + 1 })
+            try #require(afterRefusal.uses == afterUse.uses)
+            try #require(saved.interruptedIssues?[selected.id]?.number == 7)
+        }
+    }
+
+    enum MergeConfirmationOrder: CaseIterable {
+        case earlier, tied, later, between
+        case siblingEarlier, siblingTied, siblingLater
+    }
+
+    @Test(arguments: MergeConfirmationOrder.allCases)
+    func aSavedMergeNeedsLaterConfirmationOfTheSamePull(_ order: MergeConfirmationOrder) throws {
+        let term = pinned(22, pull: 10)
+        let siblingOrder = order == .siblingEarlier || order == .siblingTied || order == .siblingLater
+        let sibling = pinned(23, pull: order == .between || siblingOrder ? 10 : 11)
+        let interruptedAt = order == .between ? sibling.issue : term.issue
+        let conflict = String(repeating: "c", count: 64)
+        let conflictIssue = siblingOrder ? sibling.issue : term.issue
+        let superseded = order == .later || order == .between || order == .siblingLater
+        var reductionRevision: Int?
+        try checkVisit("saved merge order \(order)", valid: superseded, alter: { db, facts in
+            guard !superseded else { return }
+            let revision = try #require(reductionRevision)
+            let id = try #require(facts.selections.first?.id)
+            try changeVisits(db, at: revision) { _, _, ids, holds in
+                try #require(ids == [id])
+                try #require(holds.removeValue(forKey: id.uuidString) == .observation)
+            }
+        }) { f in
+            f.repository = linkedRepository(verified: [22, 23])
+            try f.register()
+            try f.select(Candidate(item: "https://github.com/example/review/pull/7", requirements: [term, sibling]))
+            let selected = try f.selection
+            let request = Refresh(selection: selected.id, revision: selected.revision)
+            var failureReader = f
+            failureReader.repository = interruptedMerge(
+                try #require(selected.observation.issue), conflict: conflict, conflictingIssue: conflictIssue)
+            let interruptedReader = failureReader
+            let delayed = LockIsolated<Prepared?>(nil)
+            f.repository = linkedRepository(
+                verified: siblingOrder ? [22] : [22, 23], pending: siblingOrder ? [23] : [], pullOrder: { key in
+                guard key == interruptedAt else { return RepositoryClient.nextRead() }
+                let failed = try interruptedReader.prepare(.refresh(request))
+                delayed.setValue(failed)
+                let partial = try #require(failed.findings.interruptedIssues[selected.id])
+                let failedOrder = try #require(partial.dependencies[conflictIssue]?.pullReadOrder)
+                if siblingOrder {
+                    switch order {
+                    case .siblingEarlier: return failedOrder - 1
+                    case .siblingTied: return failedOrder
+                    case .siblingLater: return failedOrder + 1
+                    default: throw DuskError.incompatible
+                    }
+                }
+                switch order {
+                case .earlier: return failedOrder - 1
+                case .tied: return failedOrder
+                case .later: return failedOrder + 1
+                case .between: return RepositoryClient.nextRead()
+                default: throw DuskError.incompatible
+                }
+            })
+            let confirmed = try f.prepare(.refresh(request))
+            let failed = try #require(delayed.value)
+            let partial = try #require(failed.findings.interruptedIssues[selected.id])
+            try #require(partial.dependencies[conflictIssue]?.merge == conflict)
+            try #require(partial.dependencies[term.issue]?.observedHead == term.head)
+            try #require(partial.dependencies[term.issue]?.rejectedHead == nil)
+            try #require(partial.dependencies[sibling.issue]?.rejectedHead == nil)
+            try #require(partial.blockers[pinned(24).issue] == "issue-24")
+            try #require(partial.failedDetails[pinned(24).issue]?.issueID == "issue-24")
+            let confirmation = try #require(confirmed.findings.observed.first?.progress.dependencies[term.issue])
+            try #require(confirmation.delivery?.id == partial.dependencies[term.issue]?.delivery?.id)
+            let failedOrder = try #require(partial.dependencies[conflictIssue]?.pullReadOrder)
+            let confirmedOrder = try #require(confirmation.pullReadOrder)
+            if siblingOrder {
+                let pending = try #require(confirmed.findings.observed.first?.progress.dependencies[sibling.issue])
+                try #require(pending.delivery == nil && pending.pullReadOrder == nil)
+                let expected = order == .siblingEarlier ? failedOrder - 1
+                    : order == .siblingTied ? failedOrder : failedOrder + 1
+                try #require(confirmedOrder == expected)
+                try #require(partial.dependencies[sibling.issue]?.delivery?.id == "pull-10")
+            } else if order == .between {
+                let siblingConfirmation = try #require(confirmed.findings.observed.first?.progress.dependencies[sibling.issue])
+                let siblingOrder = try #require(siblingConfirmation.pullReadOrder)
+                try #require(confirmedOrder < failedOrder && siblingOrder > failedOrder)
+                try #require(siblingConfirmation.delivery == confirmation.delivery)
+            } else {
+                let siblingConfirmation = try #require(confirmed.findings.observed.first?.progress.dependencies[sibling.issue])
+                let expected = order == .earlier ? failedOrder - 1 : order == .tied ? failedOrder : failedOrder + 1
+                try #require(confirmedOrder == expected)
+                try #require(siblingConfirmation.delivery != confirmation.delivery)
+            }
+
+            guard case .recorded(let confirmedReply, _) = try f.environment.persist(confirmed.decide()),
+                  case .recorded(let refused, _) = try f.environment.persist(failed.decide()) else {
+                throw DuskError.stale
+            }
+            let saved = try savedEvidence(f, for: refused)
+            try #require(confirmedReply.kind == .committed && refused.kind == .refused)
+            try #require(saved.interruptedIssues?[selected.id]?.dependencies[term.issue]?.observedHead == nil)
+            try #require(saved.interruptedIssues?[selected.id]?.dependencies[conflictIssue]?.merge == conflict)
+            try #require((saved.holds[selected.id.uuidString] == .observation) == !superseded)
+            try #require(saved.rechecked == [selected.id])
+            reductionRevision = refused.revision
+        }
+    }
+
+    enum CheckoutConfirmationOrder: CaseIterable { case earlier, tied, later, missing }
+    enum CheckoutInterruptedCommand: CaseIterable { case refresh, select }
+
+    @Test(arguments: CheckoutConfirmationOrder.allCases, CheckoutInterruptedCommand.allCases)
+    func aLaterCheckoutCanExplainACompletedInterruptedRead(
+        _ order: CheckoutConfirmationOrder, _ command: CheckoutInterruptedCommand
+    ) throws {
+        func verify(
+            closed: Bool, priorProof: Bool = false, amended: Bool = false, lateFetch: Bool = false
+        ) throws {
+            let superseded = order == .later
+            let proof = pinned(22, pull: 12)
+            let hasProof = priorProof || amended
+            var reductionRevision: Int?
+            var confirmationRevision: Int?
+            try checkVisit(
+                "completed checkout order \(order) \(command) closed \(closed) proof \(priorProof) amended \(amended) late fetch \(lateFetch)",
+                valid: superseded && !lateFetch, alter: { db, facts in
+                    if lateFetch {
+                        let revision = try #require(confirmationRevision)
+                        let id = try #require(facts.selections.first?.id)
+                        try changeVisits(db, at: revision) { evidence, _, _, _ in
+                            var read = try #require(evidence.confirmations?[id])
+                            let fetch = try #require(read.fetchStarted)
+                            let issue = try #require(read.issue)
+                            let listing = try #require(read.listing)
+                            let checkout = try #require(read.checkout)
+                            try #require(fetch < issue && issue < listing && listing < checkout)
+                            read.fetchStarted = checkout + 1
+                            evidence.confirmations?[id] = read
+                        }
+                        return
+                    }
+                    guard !superseded else { return }
+                    let revision = try #require(reductionRevision)
+                    let id = try #require(facts.selections.first?.id)
+                    try changeVisits(db, at: revision) { _, _, ids, holds in
+                        try #require(ids == [id])
+                        try #require(holds.removeValue(forKey: id.uuidString) == .observation)
+                    }
+                }) { f in
+                f.repository = linkedRepository(verified: priorProof ? [22] : [], pending: amended ? [22] : [])
+                try f.register()
+                try f.select(Candidate(item: "https://github.com/example/review/pull/7",
+                    requirements: priorProof ? [proof] : []))
+                let selected = try f.selection
+                if amended {
+                    let pending = try #require(selected.observation.prerequisites.first { $0.requirement == proof.issue })
+                    try #require(!pending.verified && pending.outcome == .mergedDelivery && pending.delivery == nil)
+                }
+                let request = Refresh(selection: selected.id, revision: selected.revision,
+                                      requirements: amended ? [proof] : nil)
+                let failedChange: Change = switch command {
+                case .refresh: .refresh(request)
+                case .select: .select(try Choice(expected: f.expected, project: "review", candidate: selected.candidate))
+                }
+                var failureReader = f
+                failureReader.repository = interruptedCheckout(try #require(selected.observation.issue),
+                    closed: closed, priorProof: hasProof ? proof : nil)
+                let interruptedReader = failureReader
+                let delayed = LockIsolated<Prepared?>(nil)
+                f.repository = checkedRepository(checkoutOrder: {
+                    let failed = try interruptedReader.prepare(failedChange)
+                    delayed.setValue(failed)
+                    let partial = try #require(failed.findings.interruptedIssues[selected.id])
+                    let lowerBounds = [partial.issueReadOrder].compactMap { $0 } + partial.dependencies.values.flatMap { detail in
+                        [detail.readOrder, detail.pullReadOrder, detail.linkReadOrder].compactMap { $0 }
+                    }
+                    let lower = try #require(lowerBounds.max())
+                    switch order {
+                    case .earlier: return lower - 1
+                    case .tied: return lower
+                    case .later: return try #require(partial.checkoutReadOrder).advanced(by: 1)
+                    case .missing: return nil
+                    }
+                }, verified: hasProof ? [proof] : [])
+                let confirmed = try f.prepare(.refresh(request))
+                let failed = try #require(delayed.value)
+                let partial = try #require(failed.findings.interruptedIssues[selected.id])
+                let detail = try #require(partial.dependencies[pinned(23).issue])
+                try #require(detail.closed == closed && detail.delivery == nil)
+                if hasProof {
+                    try #require(Set(partial.blockers.keys) == [pinned(23).issue])
+                    try #require(Set(partial.dependencies.keys) == [proof.issue, pinned(23).issue])
+                }
+                if priorProof {
+                    let savedProof = try #require(partial.dependencies[proof.issue])
+                    try #require(savedProof.closed && savedProof.delivery?.id == "pull-12")
+                    try #require(savedProof.pullReadOrder != nil && savedProof.linkReadOrder != nil)
+                    try #require(savedProof.merge == AdmissionFixture.tree && savedProof.rejectedHead == nil)
+                }
+                if order == .later {
+                    try #require(confirmed.findings.observed.first?.progress.checkoutReadOrder == partial.checkoutReadOrder?.advanced(by: 1))
+                }
+                try #require(partial.checkoutReadOrder != nil)
+
+                guard case .recorded(let confirmedReply, _) = try f.environment.persist(confirmed.decide()) else {
+                    throw DuskError.stale
+                }
+                confirmationRevision = confirmedReply.revision
+                if order == .later && hasProof {
+                    let confirmationEvidence = try savedEvidence(f, for: confirmedReply)
+                    let read = try #require(confirmationEvidence.confirmations?[selected.id])
+                    let fetch = try #require(read.fetchStarted)
+                    let issue = try #require(read.issue)
+                    let listing = try #require(read.listing)
+                    let checkout = try #require(read.checkout)
+                    let confirmedProof = try #require(read.deliveries?[proof.issue])
+                    try #require(fetch < issue && issue < listing)
+                    try #require(listing < confirmedProof.issue && confirmedProof.issue < confirmedProof.pull)
+                    try #require(confirmedProof.pull < confirmedProof.link && confirmedProof.link < checkout)
+                    try #require(confirmedProof.issueID == "issue-22")
+                    try #require(confirmedProof.delivery.item == proof.delivery)
+                }
+                guard case .recorded(let refused, let current) = try f.environment.persist(failed.decide()) else {
+                    throw DuskError.stale
+                }
+                let saved = try savedEvidence(f, for: refused)
+                let retained = try current.selection(selected.id)
+                try #require(confirmedReply.kind == .committed && refused.kind == .refused)
+                try #require(saved.interruptedIssues?[selected.id]?.checkoutReadOrder == nil)
+                let confirmedRevision = try #require(confirmedReply.revision)
+                let refusedRevision = try #require(refused.revision)
+                try #require(saved.sourceRevision == failed.current.revision && confirmedRevision < refusedRevision)
+                try #require((saved.holds[selected.id.uuidString] == .observation) == !superseded)
+                try #require(retained.gap == (superseded ? nil : .observation))
+                reductionRevision = refused.revision
+            }
+        }
+
+        try verify(closed: false)
+        try verify(closed: false, priorProof: true)
+        if order == .later {
+            if command == .refresh {
+                try verify(closed: true)
+                try verify(closed: false, amended: true)
+                try verify(closed: false, priorProof: true, lateFetch: true)
+            }
         }
     }
 }

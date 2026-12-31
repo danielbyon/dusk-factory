@@ -79,8 +79,19 @@ extension AdmissionFixture {
                             validUntil: expiry, acknowledgeDuplicate: acknowledge)
     }
 
-    func ambiguousAttempt() throws -> Attempt {
-        try admit()
+    func ambiguousAttempt(requirements: [Int] = []) throws -> Attempt {
+        if requirements.isEmpty {
+            try admit()
+        } else {
+            try register()
+            let terms = requirements.map { number in
+                Requirement(issue: "example/review#\(number)", outcome: .mergedDelivery,
+                            delivery: "example/review#8", head: Self.head)
+            }
+            try select(Candidate(item: Self.item.item, requirements: terms))
+            let admission = try allowAdmission()
+            try #require(submit(.admit(admission)).kind == .committed)
+        }
         try submit(assignment())
         let first = try claim()
         let input = try AttemptObservation(report: first.report(terminal: .succeeded, closed: true),
@@ -802,58 +813,146 @@ extension DispatchTransactions {
         }
     }
 
-    /// Two different issues can be closed by the same pull. Each link has its own read order.
-    private func deliveries(_ issues: [Int]) -> RepositoryClient {
-        let stub = AdmissionFixture.stub()
+    /// Read requested deliveries and blockers listed on the target issue.
+    private func deliveries(
+        _ issues: [Int], pending: [Int] = [], title: String = "Review", interruptAfterReads: Bool = false
+    ) -> RepositoryClient {
+        let stub = AdmissionFixture.stub(title: title)
         return RepositoryClient(register: stub.register, observe: { project, candidate, projects, progress in
             var observation = try stub.observe(project, candidate, projects, &progress)
-            var read = ObservationProgress(repository: project.repository.id)
-            let item = "example/review#8"
-            let head = AdmissionFixture.head
-            let merge = AdmissionFixture.tree
-            let delivery = Check.Delivery(item: item, id: "PR8", head: head, merge: merge)
-            // Sample by issue number even when the returned checks list the other link first.
-            for number in issues.sorted() {
-                var detail = ObservationProgress.Dependency(issueID: "I\(number)", closed: true,
-                    delivery: delivery, merge: merge, observedHead: head)
-                detail.pullReadOrder = RepositoryClient.nextRead()
-                detail.linkReadOrder = RepositoryClient.nextRead()
-                read.dependencies["example/review#\(number)"] = detail
+            let target = observation.target
+            func reference(_ side: PullSide) -> ObservationProgress.Reference {
+                (side.repository, side.name, side.branch, side.commit)
             }
-            observation.prerequisites = issues.map { number in
+            var read = ObservationProgress(repository: target.repository, pullID: target.pullID, number: target.number)
+            read.repositoryReadOrder = RepositoryClient.nextRead()
+            read.branchReadOrder = RepositoryClient.nextRead()
+            if candidate.pullRequest == nil {
+                let requested = try GitHubItem(candidate.item)
+                if requested.kind == nil {
+                    read.reverseIssue = (nil, requested.number)
+                    read.reverseReadOrder = RepositoryClient.nextRead()
+                    read.barePull = (requested.number, target.pullID)
+                }
+            }
+            read.pullReadOrder = RepositoryClient.nextRead()
+            read.pull = (base: reference(target.base), head: reference(target.head), state: target.state)
+            read.linkReadOrder = RepositoryClient.nextRead()
+            read.linkResolved = true
+            if let issue = observation.issue { read.record(issue) }
+            if observation.issue != nil {
+                read.listingReadOrder = RepositoryClient.nextRead()
+                for number in Set(pending).sorted() {
+                    let key = "example/review#\(number)"
+                    let id = "I\(number)"
+                    read.blockers[key] = id
+                    let digest = IssueDigest(id: id, number: number,
+                                             digest: IssueDigest.fingerprint(title: "Issue \(number)", body: "Terms"))
+                    read.dependencyIssues.append(IssueRead(repository: target.repository, issue: digest,
+                                                           order: RepositoryClient.nextRead()))
+                }
+            } else if !pending.isEmpty {
+                throw DuskError.observation
+            }
+
+            let verified = Set(issues).subtracting(pending)
+            var requested = Set<String>()
+            var checks = [Check]()
+            for requirement in candidate.requirements {
+                let item = try GitHubItem(requirement.issue)
+                guard requested.insert(item.key).inserted else { throw DuskError.invalidInput }
+                let issueID = read.blockers[item.key] ?? "I\(item.number)"
+                guard requirement.outcome == .mergedDelivery, requirement.result == nil else {
+                    guard let result = requirement.result else { throw DuskError.invalidInput }
+                    checks.append(Check(requirement: item.key, result: result, verified: false,
+                                        evidence: "Independent result unverified. A merge cannot establish this result.",
+                                        next: "Keep this selection pending until independent evidence can be verified.",
+                                        issueID: read.blockers[item.key]))
+                    continue
+                }
+
+                let issueOrder = RepositoryClient.nextRead()
+                let issue = IssueDigest(id: issueID, number: item.number,
+                                        digest: IssueDigest.fingerprint(title: "Issue \(item.number)", body: "Terms"))
+                read.dependencyIssues.append(IssueRead(repository: project.repository.id, issue: issue, order: issueOrder))
+                var detail = ObservationProgress.Dependency(issueID: issueID, closed: verified.contains(item.number),
+                                                            readOrder: issueOrder)
+                if verified.contains(item.number), let requestedDelivery = requirement.delivery, let head = requirement.head {
+                    let link = try GitHubItem(requestedDelivery, repository: item.repository)
+                    let pullID = "pull-\(link.number)"
+                    let delivery = Check.Delivery(item: link.key, id: pullID, head: head, merge: AdmissionFixture.tree)
+                    detail.delivery = .init(item: link.key, id: pullID, head: nil, merge: nil)
+                    detail.pullReadOrder = RepositoryClient.nextRead()
+                    detail.observedHead = head
+                    detail.merge = AdmissionFixture.tree
+                    detail.linkReadOrder = RepositoryClient.nextRead()
+                    checks.append(Check(requirement: item.key, result: "Linked merged delivery", verified: true,
+                                        evidence: Check.Delivery.evidence(item: link.key, head: head,
+                                                                          merge: AdmissionFixture.tree),
+                                        next: "Recheck on refresh.", outcome: .mergedDelivery,
+                                        issueID: issueID, delivery: delivery, proofReadOrder: issueOrder))
+                } else {
+                    checks.append(.pendingDelivery(item.key, issueID: issueID,
+                                                   reason: verified.contains(item.number)
+                                                    ? "Closure alone does not verify delivery." : "Blocking issue is open."))
+                }
+                read.dependencies[item.key] = detail
+            }
+            for number in Set(pending).sorted() where !requested.contains("example/review#\(number)") {
                 let key = "example/review#\(number)"
-                let issue = "I\(number)"
-                return Check(requirement: key, result: "Linked merged delivery", verified: true,
-                             evidence: Check.Delivery.evidence(item: item, head: head, merge: merge),
-                             next: "Recheck on refresh.", outcome: .mergedDelivery,
-                             issueID: issue, delivery: delivery, proofReadOrder: read.dependencies[key]?.readOrder)
+                let id = "I\(number)"
+                let issueOrder = RepositoryClient.nextRead()
+                let issue = IssueDigest(id: id, number: number,
+                                        digest: IssueDigest.fingerprint(title: "Issue \(number)", body: "Terms"))
+                read.dependencies[key] = .init(issueID: id, closed: false, readOrder: issueOrder)
+                read.dependencyIssues.append(IssueRead(repository: project.repository.id, issue: issue, order: issueOrder))
+                checks.append(.pendingDelivery(key, issueID: id, reason: "Blocking issue is open."))
             }
+            read.checkoutReadOrder = RepositoryClient.nextRead()
+            observation.prerequisites = checks
             progress = read
+            if interruptAfterReads { throw DuskError.observation }
             return observation
         })
+    }
+
+    func admitWithProofs(_ fixture: inout AdmissionFixture, _ issues: [Int]) throws {
+        let requirements = issues.map { nomination($0) }
+        fixture.repository = deliveries(issues)
+        try fixture.register()
+        try fixture.select(Candidate(item: AdmissionFixture.item.item, requirements: requirements))
+        try #require(fixture.submit(.admit(fixture.allowAdmission())).kind == .committed)
+    }
+
+    private func omitStoredMerges(_ f: AdmissionFixture, at revision: Int) throws {
+        try alterReceipt(f, revision: revision) { data in
+            let receipt = try JSONDecoder().decode(Evidence.self, from: data)
+            let pin = try #require(receipt.observations.first?.prerequisites.first?.delivery)
+            try #require(pin.merge == AdmissionFixture.tree)
+            #expect(throws: (any Error).self) { try Wire.decode(Evidence.self, from: data) }
+            return try Wire.encode(receipt)
+        }
     }
 
     @Test func storedDeliveryProofsSurviveReopeningAndRecovery() throws {
         for format in ["stored", "legacy", "noConfirmation", "dictionary"] {
             let file: Fixture
             let saved: Records
+            var stage = "create fixture"
             do {
                 var f = try AdmissionFixture.scripted()
-                f.repository = deliveries([22])
-                try f.admit()
-                f.repository = deliveries([23, 22])
+                stage = "admit stored delivery proofs"
+                try admitWithProofs(&f, [22, 23])
+                f.repository = deliveries([22, 23])
+                stage = "authorize assignment after confirmation"
                 let reply = try f.submit(f.assignment())
                 try #require(reply.kind == .committed)
                 let revision = try #require(reply.revision)
                 if format == "legacy" {
-                    try alterReceipt(f, revision: revision) { data in
-                        let receipt = try JSONDecoder().decode(Evidence.self, from: data)
-                        let pin = try #require(receipt.observations.first?.prerequisites.first?.delivery)
-                        try #require(pin.merge == AdmissionFixture.tree)
-                        #expect(throws: (any Error).self) { try Wire.decode(Evidence.self, from: data) }
-                        return try Wire.encode(receipt)
-                    }
+                    stage = "make legacy proof representation"
+                    try omitStoredMerges(f, at: revision)
                 } else if format != "stored" {
+                    stage = "change confirmation representation"
                     try changeObservation(f, revision: revision) { body, _ in
                         let pairs = try #require(body.removeValue(forKey: "confirmations") as? [Any])
                         if format == "dictionary" {
@@ -861,15 +960,21 @@ extension DispatchTransactions {
                         }
                     }
                 }
+                stage = "capture committed state"
                 saved = try f.records
                 file = f.fixture
                 let before = try f.portfolio.database.read { try Data.fetchAll($0, sql: "SELECT body FROM evidence ORDER BY revision") }
                 f.portfolio.handoff.failed()
+                stage = "scan after failed handoff"
                 #expect(try f.environment.scan() == saved, "\(format)")
                 #expect(f.portfolio.handoff.available)
                 let after = try f.portfolio.database.read { try Data.fetchAll($0, sql: "SELECT body FROM evidence ORDER BY revision") }
                 #expect(before == after)
+            } catch {
+                Issue.record(error, "\(format): \(stage)")
+                throw error
             }
+            stage = "reopen committed state"
             let reopened = try AdmissionFixture.scripted(file)
             #expect(try reopened.records == saved)
             #expect(try reopened.plan().attempt.order.scope.task == reopened.task.id)
@@ -877,15 +982,35 @@ extension DispatchTransactions {
     }
 
     @Test func storedProofContradictionsBlockReopening() throws {
-        for fault in ["extra", "duplicateMember", "duplicateConfirmation", "pin", "confirmation", "canonical", "identity"] {
+        for fault in ["extra", "duplicateMember", "duplicateConfirmation", "pin", "confirmation", "canonical",
+                      "identity", "legacyCanonical"] {
             let file: Fixture
             do {
                 var f = try AdmissionFixture.scripted()
-                f.repository = deliveries([22])
-                try f.admit()
+                try admitWithProofs(&f, [22])
                 let revision = try #require(f.submit(f.assignment()).revision)
                 if fault == "duplicateMember" {
                     try alterReceipt(f, revision: revision) { Data(#"{"observedAt":100,"#.utf8) + $0.dropFirst() }
+                } else if fault == "legacyCanonical" {
+                    let saved = try f.records
+                    let pin = try #require(saved.selections.first?.observation.prerequisites.first?.delivery)
+                    let head = try #require(pin.head)
+                    try #require(pin.merge == AdmissionFixture.tree)
+                    try omitStoredMerges(f, at: revision)
+                    f.portfolio.handoff.failed()
+                    let recovered = try f.environment.scan()
+                    try #require(recovered == saved && f.portfolio.handoff.available)
+
+                    // Only the merge in the legacy evidence disagrees with the installed pin.
+                    try changeObservation(f, revision: revision) { _, observations in
+                        var checks = try #require(observations[0]["prerequisites"] as? [Object])
+                        try #require(checks.count == 1)
+                        let delivery = try #require(checks[0]["delivery"] as? Object)
+                        try #require(delivery["merge"] == nil)
+                        checks[0]["evidence"] = Check.Delivery.evidence(
+                            item: pin.item, head: head, merge: String(repeating: "c", count: 64))
+                        observations[0]["prerequisites"] = checks
+                    }
                 } else {
                     try changeObservation(f, revision: revision) { body, observations in
                         if fault == "extra" { observations[0]["unchecked"] = true; return }
@@ -1275,7 +1400,9 @@ extension DispatchTransactions {
 
 
 extension DispatchTransactions {
-    private func addedBlocker(through path: String) throws -> AdmissionFixture {
+    private func addedBlocker(
+        through path: String, onInterrupted: ((Int) -> Void)? = nil
+    ) throws -> AdmissionFixture {
         var f = try AdmissionFixture.scripted()
         f.repository = deliveries([])
         try f.admit()
@@ -1287,32 +1414,14 @@ extension DispatchTransactions {
             try #require(f.submit(f.assignment()).kind == .committed)
         }
         let selection = try f.selection
-        let pending = RepositoryClient(register: f.repository.register, observe: { _, _, _, progress in
-            var observed = selection.observation
-            let key = "example/review#22"
-            if path == "interrupted" {
-                var read = ObservationProgress(repository: observed.target.repository)
-                read.record(try #require(observed.issue))
-                read.blockers[key] = "I22"
-                progress = read
-                throw DuskError.observation
-            }
-            var check = Check.pendingDelivery(key, issueID: "I22", reason: "Waiting for merge")
-            check.delivery = Check.Delivery(item: "example/review#8", id: "PR8", head: nil)
-            observed.prerequisites = [check]
-            return observed
-        })
-        f.repository = deliveries([22])
+        let pending = deliveries([], pending: [22])
+        let interrupted = deliveries([], pending: [22], interruptAfterReads: true)
+        f.repository = pending
         switch path {
         case "assessment":
-            let edited = AdmissionFixture.stub(title: "Edited")
-            f.repository = RepositoryClient(register: edited.register, observe: { project, item, projects, progress in
-                var changed = try edited.observe(project, item, projects, &progress)
-                changed.prerequisites = []
-                return changed
-            })
+            f.repository = deliveries([], title: "Edited")
             try f.refresh()
-            f.repository = deliveries([])
+            f.repository = pending
             try f.refresh()
             let relay = try f.relay(.noImpact)
             try f.fixture.reference.retainTurn(relay.record)
@@ -1329,12 +1438,17 @@ extension DispatchTransactions {
             try f.select(Candidate(item: "https://github.com/example/review/pull/7", requirements: []))
         case "refused":
             try #require(f.submit(f.assignment()).kind == .refused)
-        case "before", "replacement":
+        case "before":
+            f.repository = interrupted
+            let reply = try f.submit(.refresh(Refresh(selection: selection.id)))
+            try #require(reply.kind == .refused)
+            try #require(f.selection.gap == .observation)
+        case "replacement":
             try f.refresh()
         case "other":
             f.repository = deliveries([23])
-            try f.select(Candidate(item: "example/review#9", requirements: []))
-            f.repository = deliveries([22])
+            try f.select(Candidate(item: "example/review#9", requirements: [nomination(23)]))
+            f.repository = pending
             try f.refresh()
         case "stale":
             f.repository = pending
@@ -1344,8 +1458,10 @@ extension DispatchTransactions {
             guard case .recorded(let reply, _) = try f.environment.persist(old.decide()) else { throw DuskError.stale }
             try #require(reply.kind == .refused)
         case "interrupted":
-            f.repository = pending
+            f.repository = interrupted
             try #require(f.submit(.refresh(Refresh(selection: selection.id))).kind == .refused)
+            try #require(f.selection.gap == .observation)
+            onInterrupted?(try f.records.revision)
         default:
             f.repository = pending
             try f.refresh()
@@ -1360,12 +1476,55 @@ extension DispatchTransactions {
                 f.repository = pending
                 try f.refresh()
                 try #require(!f.selection.ready)
-                f.repository = deliveries([22, 23])
+                f.repository = deliveries([22], pending: [23])
                 try f.refresh()
+                let checks = try f.selection.observation.prerequisites
+                let explicit = try #require(checks.first { $0.requirement == "example/review#22" })
+                let listed = try #require(checks.first { $0.requirement == "example/review#23" })
+                try #require(explicit.verified && explicit.delivery?.item == "example/review#8")
+                try #require(!listed.verified && listed.issueID == "I23" && listed.delivery == nil)
             }
         }
         try #require(f.selection.observation.prerequisites.first?.issueID == "I22")
-        f.repository = deliveries(path == "restore" ? [23, 22] : [22])
+        let choice = try f.selection
+        if !choice.ready || choice.gap != nil {
+            if choice.gap == nil {
+                let numbers = try choice.observation.prerequisites.map { try GitHubItem($0.requirement).number }
+                f.repository = deliveries([], pending: numbers, interruptAfterReads: true)
+                let reply = try f.submit(.refresh(Refresh(selection: choice.id)))
+                try #require(reply.kind == .refused)
+                try #require(f.selection.gap == .observation)
+            } else {
+                try #require(choice.gap == .observation)
+            }
+            let current = try f.selection
+            if path == "restore" {
+                f.repository = deliveries([22], pending: [23])
+                let refreshed = try f.submit(.refresh(Refresh(selection: current.id)))
+                try #require(refreshed.kind == .committed, "restore: ordinary refresh: \(refreshed.message)")
+                let checks = try f.selection.observation.prerequisites
+                let explicit = try #require(checks.first { $0.requirement == "example/review#22" })
+                let listed = try #require(checks.first { $0.requirement == "example/review#23" })
+                try #require(explicit.verified && explicit.delivery?.item == "example/review#8")
+                try #require(!listed.verified && listed.issueID == "I23" && listed.delivery == nil)
+                let restored = try f.selection
+                try #require(restored.gap == nil && !restored.ready)
+            } else {
+                let requirements = try current.observation.prerequisites.map { check -> Requirement in
+                    guard check.outcome == .mergedDelivery else { throw DuskError.incompatible }
+                    return Requirement(issue: check.requirement, outcome: .mergedDelivery,
+                                       delivery: check.delivery?.item ?? "example/review#8",
+                                       head: check.delivery?.head ?? AdmissionFixture.head)
+                }
+                let numbers = try requirements.map { try GitHubItem($0.issue).number }
+                f.repository = deliveries(numbers)
+                let proof = Refresh(selection: current.id, revision: current.revision, requirements: requirements)
+                let refreshed = try f.submit(.refresh(proof))
+                try #require(refreshed.kind == .committed, "\(path): proof refresh: \(refreshed.message)")
+                try #require(f.selection.ready, "The interrupted selection must be ready after its explicit proof refresh.")
+            }
+        }
+        f.repository = deliveries([22], pending: path == "restore" ? [23] : [])
         f.time = 500
         if path == "replacement" {
             let prior = try #require(f.records.intents.first)
@@ -1373,7 +1532,18 @@ extension DispatchTransactions {
             let change = try Replacement(predecessor: prior.operation, permission: f.explicitPermission(until: 750, scratch: next))
             try #require(f.controlled(.replaceAssignment(change), scope: next).kind == .committed)
         } else {
-            try #require(f.submit(.authorizeAssignment(f.explicitPermission(until: 750))).kind == .committed)
+            if path == "restore" {
+                let before = try f.records
+                let reply = try f.submit(.authorizeAssignment(f.explicitPermission(until: 750)))
+                let after = try f.records
+                try #require(reply.kind == .refused, "restore: a pending native blocker must refuse assignment")
+                try #require(after.uses == before.uses && after.intents == before.intents,
+                             "A refused assignment must not add a use or intent.")
+            } else {
+                try #require(f.selection.ready, "\(path): assignment requires the completed selection evidence.")
+                let reply = try f.submit(.authorizeAssignment(f.explicitPermission(until: 750)))
+                try #require(reply.kind == .committed, "\(path): \(reply.message)")
+            }
         }
         return f
     }
@@ -1453,7 +1623,23 @@ extension DispatchTransactions {
                 } else {
                     var reopened = try AdmissionFixture.scripted(file)
                     reopened.time = 511
-                    #expect(try reopened.plan().attempt.order.validUntil == 750, "\(path)")
+                    if path == "restore" {
+                        let selection = try reopened.selection
+                        let explicit = try #require(selection.observation.prerequisites.first {
+                            $0.requirement == "example/review#22"
+                        })
+                        let listed = try #require(selection.observation.prerequisites.first {
+                            $0.requirement == "example/review#23"
+                        })
+                        #expect(explicit.verified && explicit.delivery?.item == "example/review#8")
+                        #expect(!listed.verified && listed.issueID == "I23" && listed.delivery == nil)
+                        #expect(selection.gap == nil && !selection.ready)
+                        let records = try reopened.records
+                        let plan = try records.nextClaim(at: reopened.time, id: UUID(), capacity: 1, supports: { _ in true })
+                        #expect(plan == nil, "\(path): a pending native blocker must not produce a claim")
+                    } else {
+                        #expect(try reopened.plan().attempt.order.validUntil == 750, "\(path)")
+                    }
                 }
             }
         }
@@ -1653,23 +1839,14 @@ extension DispatchTransactions {
             let file: Fixture
             do {
                 var f = try AdmissionFixture.scripted()
-                f.repository = deliveries([22])
-                try f.admit()
+                try admitWithProofs(&f, [22])
                 let base = try f.selection
                 func proof(_ number: Int) -> Requirement {
                     Requirement(issue: "example/review#\(number)", outcome: .mergedDelivery,
                                 delivery: "example/review#8", head: AdmissionFixture.head)
                 }
                 for number in [22, 23] {
-                    let source = deliveries(Array(22...number))
-                    f.repository = RepositoryClient(register: source.register, observe: { project, item, all, progress in
-                        var read = try source.observe(project, item, all, &progress)
-                        for pending in (number + 1)...24 {
-                            read.prerequisites.append(.pendingDelivery("example/review#\(pending)", issueID: "I\(pending)",
-                                                                       reason: "Awaiting a nomination"))
-                        }
-                        return read
-                    })
+                    f.repository = deliveries(Array(22...number), pending: Array((number + 1)...24))
                     if number == 22 {
                         try f.refresh()
                         let stale = Refresh(selection: base.id, revision: base.revision, requirements: [proof(23)])
@@ -1735,15 +1912,7 @@ extension DispatchTransactions {
     }
 
     func observedLinks(_ verified: [Int], pending: [Int]) -> RepositoryClient {
-        let source = deliveries(verified)
-        return RepositoryClient(register: source.register, observe: { project, candidate, projects, progress in
-            var read = try source.observe(project, candidate, projects, &progress)
-            for number in pending {
-                read.prerequisites.append(.pendingDelivery("example/review#\(number)", issueID: "I\(number)",
-                                                           reason: "Awaiting delivery"))
-            }
-            return read
-        })
+        deliveries(verified, pending: pending)
     }
 
     @Test func claimPinsTheRevisionBeforeALaterNomination() throws {
@@ -1817,8 +1986,7 @@ extension DispatchTransactions {
             let file: Fixture
             do {
                 var f = try AdmissionFixture.scripted()
-                f.repository = deliveries([22])
-                try f.admit()
+                try admitWithProofs(&f, [22])
                 let selection = try f.selection
                 f.repository = observedLinks([22], pending: [23, 24])
                 try f.refresh()
@@ -1839,6 +2007,9 @@ extension DispatchTransactions {
                     try #require(f.submit(.admit(admission)).kind == .committed)
                 }
                 var proofs = [nomination(24, link: path == "alias")]
+                if path == "implicit" || path == "implicitAlias" {
+                    proofs.append(nomination(23, link: true))
+                }
                 if ["later", "refused", "pendingAlias", "conflictingAliases", "backdated"].contains(path) {
                     let verified = f.repository
                     let pending = observedLinks([22], pending: [23, 24])
@@ -1865,10 +2036,26 @@ extension DispatchTransactions {
                     try #require(f.submit(.refresh(Refresh(selection: selection.id))).kind == .refused)
                 }
                 f.repository = deliveries([22, 23, 24])
-                let last = try Refresh(selection: selection.id, revision: f.selection.revision, requirements: proofs)
-                try #require(f.submit(.refresh(last)).kind == .committed)
+                let current = try f.selection
+                let pendingKeys = Set(current.observation.prerequisites.filter { !$0.verified }.map(\.requirement))
+                let submittedProofs = try proofs.filter { pendingKeys.contains(try GitHubItem($0.issue).key) }
+                let submittedKeys = try submittedProofs.map { try GitHubItem($0.issue).key }
+                try #require(submittedKeys.count == pendingKeys.count && Set(submittedKeys) == pendingKeys,
+                             "\(path): proof inputs must cover each pending delivery exactly once")
+                let last = Refresh(selection: selection.id, revision: current.revision, requirements: submittedProofs)
+                let lastReply = try f.submit(.refresh(last))
+                let terms = current.candidate.requirements.map {
+                    "\($0.issue)|\($0.delivery ?? "-")|\($0.head ?? "-")"
+                }.joined(separator: ",")
+                let checks = current.observation.prerequisites.map {
+                    "\($0.requirement)|\($0.verified)|\($0.issueID ?? "-")|\($0.delivery?.item ?? "-")"
+                }.joined(separator: ",")
+                try #require(lastReply.kind == .committed,
+                             "\(path): proof refresh at \(current.revision), gap \(String(describing: current.gap)), terms [\(terms)], checks [\(checks)]: \(lastReply.message)")
                 let next = try f.records.revision
-                try #require(f.submit(f.assignment()).kind == .committed)
+                try #require(f.selection.ready, "\(path): final proof refresh must leave the selection ready.")
+                let assigned = try f.submit(f.assignment())
+                try #require(assigned.kind == .committed, "\(path): \(assigned.message)")
                 switch path {
                 case "earlier", "higher":
                     try changeRefresh(f, at: receipt) { $0.revision = pending + (path == "earlier" ? -1 : 1) }
@@ -2009,15 +2196,24 @@ extension DispatchTransactions {
         for edit in ["changed", "order", "noConfirmation", "conflict", "misaligned", "same", "omit",
                      "repository", "id", "number"] {
             let file: Fixture
+            var stage = "build interrupted writer history"
             do {
-                let f = try addedBlocker(through: "interrupted")
-                try alterReceipt(f, revision: f.records.revision - 1) { data in
+                var interruptionRevision: Int?
+                let f = try addedBlocker(through: "interrupted") { interruptionRevision = $0 }
+                stage = "verify intact interrupted history"
+                let originalRecords = try f.records
+                let reopenedRecords = try f.environment.scan()
+                try #require(reopenedRecords == originalRecords)
+                stage = "alter \(edit) receipt"
+                try alterReceipt(f, revision: try #require(interruptionRevision)) { data in
                     var body = try #require(JSONSerialization.jsonObject(with: data) as? Object)
                     var pairs = try #require(body["interruptedIssues"] as? [Any])
                     var progress = try #require(pairs[1] as? Object)
                     var issue = try #require(progress["issue"] as? Object)
                     let order = try #require(progress["issueReadOrder"] as? UInt64)
-                    if !["same", "omit", "misaligned"].contains(edit) { issue["digest"] = AdmissionFixture.tree }
+                    if !["same", "omit", "misaligned", "repository", "id", "number"].contains(edit) {
+                        issue["digest"] = AdmissionFixture.tree
+                    }
                     if edit == "order" || edit == "misaligned" { progress["issueReadOrder"] = order - 1 }
                     if edit == "repository" { progress["repository"] = 101 }
                     if edit == "id" { issue["id"] = "other" }
@@ -2027,14 +2223,20 @@ extension DispatchTransactions {
                     body["interruptedIssues"] = pairs
                     var confirmations = try #require(body["confirmations"] as? [Any])
                     var read = try #require(confirmations[1] as? Object)
-                    if edit != "conflict" && edit != "misaligned" { read["samples"] = nil }
+                    if !["conflict", "misaligned", "changed", "order", "repository", "id", "number"].contains(edit) {
+                        read["samples"] = nil
+                    }
                     confirmations[1] = read
                     body["confirmations"] = edit == "omit" || edit == "noConfirmation" ? nil : confirmations
                     return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
                 }
+                stage = "save \(edit) fixture"
                 file = f.fixture
+            } catch {
+                Issue.record(error, "\(edit): \(stage)")
+                throw error
             }
-            if ["same", "omit", "repository", "id", "number"].contains(edit) {
+            if ["same", "omit"].contains(edit) {
                 var reopened = try AdmissionFixture.scripted(file)
                 reopened.time = 511
                 #expect(try reopened.plan().attempt.order.validUntil == 750)

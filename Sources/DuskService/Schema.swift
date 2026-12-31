@@ -251,16 +251,135 @@ enum Receipts {
         // A refused refresh can arrive after another decision changed the selection.
         // Keep only the changes needed to check what its caller could nominate.
         private var timeline: [UUID: [(revision: Int, window: SelectionWindow)]] = [:]
-        private var lastRead: [UUID: Int] = [:]
+        // A refused command can still persist a completed read that helps reconcile an older visit.
+        private var confirmationReads: [UUID: [(revision: Int, read: Evidence.Confirmation)]] = [:]
 
         mutating func remember(_ evidence: Evidence, at revision: Int) {
             var ids = Set(evidence.rechecked)
             if let id = evidence.selection { ids.insert(id) }
             for id in ids {
-                // A confirming read can leave every field of the selection unchanged.
-                lastRead[id] = revision
                 guard let window = windows[id], timeline[id]?.last?.window != window else { continue }
                 timeline[id, default: []].append((revision, window))
+            }
+            for (id, read) in evidence.confirmations ?? [:] {
+                confirmationReads[id, default: []].append((revision, read))
+            }
+        }
+
+        private func confirmsInterruptedDelivery(
+            _ partial: ObservationProgress, for choice: Selection, after sourceRevision: Int,
+            before reductionRevision: Int, in live: SelectionWindow
+        ) -> Bool? {
+            guard partial.samePull(as: choice) else { return nil }
+            var confirmation = Evidence.Confirmation()
+            for saved in confirmationReads[choice.id] ?? []
+                where saved.revision > sourceRevision && saved.revision < reductionRevision {
+                confirmation.include(saved.read)
+            }
+            var superseded = false
+            var unresolved = false
+            if let issue = partial.issueReadOrder, let assessment = confirmation.assessment {
+                // Only a later linked assessment settles the interrupted issue read.
+                if assessment > issue { superseded = true }
+            }
+            // Check every live proof so one unresolved delivery cannot be hidden by another.
+            for proof in live.checks where proof.verified {
+                switch partial.dependencyConflict(with: proof, since: confirmation.deliveries) {
+                case .none: break
+                case .superseded: superseded = true
+                case .unresolved: unresolved = true
+                }
+                switch persistedMergeConflict(with: proof, in: partial, confirmations: confirmation.deliveries) {
+                case .none: break
+                case .superseded: superseded = true
+                case .unresolved: unresolved = true
+                }
+            }
+            let checkoutConfirmed = (confirmationReads[choice.id] ?? []).contains { saved in
+                guard saved.revision > sourceRevision && saved.revision < reductionRevision else { return false }
+                if case .superseded = interruptedCheckoutConflict(partial, confirmation: saved.read, choice: choice) {
+                    return true
+                }
+                return false
+            }
+            if checkoutConfirmed { superseded = true }
+            if unresolved { return false }
+            return superseded ? true : nil
+        }
+
+        // Persisted interrupted details omit the observed head. A matching pull
+        // order can still settle a saved merge mismatch for the same delivery.
+        private func persistedMergeConflict(
+            with proof: Check, in partial: ObservationProgress,
+            confirmations: [String: Evidence.Confirmation.Proof]?
+        ) -> Findings.TargetConflict {
+            guard let pin = proof.delivery, let currentMerge = pin.merge else { return .none }
+            let conflicts = partial.dependencies.values.filter { detail in
+                guard let observed = detail.delivery, let oldMerge = detail.merge else { return false }
+                return observed.item == pin.item && observed.id == pin.id && oldMerge != currentMerge
+            }
+            guard !conflicts.isEmpty else { return .none }
+            let confirmedPull = confirmations?.values.filter { $0.delivery == pin }.map(\.pull).max()
+            for detail in conflicts {
+                guard let failedPull = detail.pullReadOrder, let confirmedPull, confirmedPull > failedPull
+                else { return .unresolved }
+            }
+            return .superseded
+        }
+
+        // One receipt must carry the ordered reads and any matching proof.
+        private func interruptedCheckoutConflict(
+            _ partial: ObservationProgress, confirmation: Evidence.Confirmation, choice: Selection
+        ) -> Findings.TargetConflict {
+            guard partial.samePull(as: choice), let fetch = confirmation.fetchStarted,
+                  let confirmedIssue = confirmation.issue, let listing = confirmation.listing,
+                  let checkout = confirmation.checkout,
+                  fetch < confirmedIssue, confirmedIssue < listing, listing < checkout,
+                  !partial.blockers.isEmpty, let issue = partial.issueReadOrder,
+                  partial.blockers.keys.allSatisfy({ partial.dependencies[$0] != nil }) else { return .none }
+            var lowerBounds = [issue]
+            lowerBounds += [partial.repositoryReadOrder, partial.branchReadOrder, partial.reverseReadOrder,
+                            partial.pullReadOrder, partial.linkReadOrder, partial.checkoutReadOrder].compactMap { $0 }
+            for (key, detail) in partial.dependencies {
+                if let listed = partial.blockers[key], listed != detail.issueID { return .none }
+                guard detail.readOrder >= issue,
+                      detail.failedItem == nil, detail.rejectedHead == nil else { return .none }
+                lowerBounds.append(detail.readOrder)
+                if let observed = detail.delivery {
+                    guard detail.closed, let pull = detail.pullReadOrder, let link = detail.linkReadOrder,
+                          let proof = confirmation.deliveries?[key], proof.issueID == detail.issueID,
+                          observed.item == proof.delivery.item, observed.id == proof.delivery.id,
+                          (observed.head == nil || observed.head == proof.delivery.head),
+                          (detail.observedHead == nil || detail.observedHead == proof.delivery.head),
+                          let merge = detail.merge, merge == proof.delivery.merge,
+                          listing <= proof.issue, proof.issue <= proof.pull, proof.pull <= proof.link,
+                          proof.link <= checkout,
+                          pull >= detail.readOrder, link >= pull else { return .none }
+                    lowerBounds.append(pull)
+                    lowerBounds.append(link)
+                } else if detail.pullReadOrder != nil || detail.linkReadOrder != nil {
+                    return .none
+                }
+            }
+            guard let latest = lowerBounds.max(), checkout > latest else { return .none }
+            return .superseded
+        }
+
+        // A changed selection can advance without adding a prerequisite or confirming a delivery.
+        private func selectionAdvanced(from source: SelectionWindow, to live: SelectionWindow) -> Bool {
+            let before = [source, source.retainingProof].compactMap { $0 }
+            let after = [live, live.retainingProof].compactMap { $0 }
+            guard after.allSatisfy({ $0.hold == nil }) else { return false }
+
+            func changed(_ earlier: SelectionWindow, _ later: SelectionWindow) -> Bool {
+                earlier.terms != later.terms || earlier.hold != later.hold
+                    || earlier.checks != later.checks || earlier.digest != later.digest
+            }
+
+            return before.allSatisfy { prior in
+                after.allSatisfy { current in
+                    current.revisions.lowerBound > prior.revisions.upperBound || changed(prior, current)
+                }
             }
         }
 
@@ -273,13 +392,37 @@ enum Receipts {
         var restrictedTasks = Set<UUID>()
         var effective: [UUID: (original: UUID, grant: Grant)] = [:]
         private var spent = [UUID: Int]()
+        private var useRevisions = [UUID: [Int]]()
         private var rosterCount = 0
         private var restrictedSelections = Set<UUID>()
         private var revokedScopes: [(id: UUID, revision: Int, scope: SelectionScope)] = []
         var sources = [Preconditions]()
+        private var registeredProjects = [String: String]()
+        private var sourceProjects = [[String: String]]()
+        private var sourcePaused = [Bool]()
 
         init(records: Records) {
             assignedTasks = Set(records.intents.map(\.scope.task))
+        }
+
+        mutating func recordSource(history: UUID) {
+            sources.append(Preconditions(history: history, settings: settings, authority: authority))
+            sourceProjects.append(registeredProjects)
+            sourcePaused.append(paused)
+        }
+
+        mutating func register(_ settings: Settings) throws {
+            let projects = settings.projects
+            guard !projects.isEmpty, projects.count <= 32,
+                  projects.allSatisfy({ $0.id.isMeaningful }),
+                  Set(projects.map(\.id)).count == projects.count
+            else { throw DuskError.incompatible }
+            var next = [String: String]()
+            for project in projects { next[project.id] = project.repository }
+            guard registeredProjects.allSatisfy({ next[$0.key] == $0.value })
+            else { throw DuskError.incompatible }
+            registeredProjects = next
+            self.settings += 1
         }
 
         func checkDiscovery(_ command: Change, evidence: Evidence, committed: Bool) throws {
@@ -325,10 +468,13 @@ enum Receipts {
                 && spent[grant.id, default: 0] < grant.useLimit
         }
 
-        private mutating func charge(_ grant: UUID, operation: UUID, at time: Int64, records: Records) throws {
+        private mutating func charge(
+            _ grant: UUID, operation: UUID, at time: Int64, revision: Int, records: Records
+        ) throws {
             guard records.uses.contains(GrantUse(grant: grant, operation: operation, at: time))
             else { throw DuskError.incompatible }
             spent[grant, default: 0] += 1
+            useRevisions[grant, default: []].append(revision)
         }
 
         mutating func checkAdmissionGrant(
@@ -351,7 +497,7 @@ enum Receipts {
         }
 
         mutating func admit(
-            _ command: Admission, receipt: Reply, evidence: Evidence, records: Records
+            _ command: Admission, receipt: Reply, evidence: Evidence, revision: Int, records: Records
         ) throws -> Bool {
             guard let id = evidence.task, receipt.reference == id.uuidString else { throw DuskError.incompatible }
             let task = try records.task(id)
@@ -368,7 +514,7 @@ enum Receipts {
                   scope.agreement == task.agreement, task.acceptedAt == time, task.settingsRevision == settings,
                   evidence.observations.first?.ready == true
             else { throw DuskError.incompatible }
-            try charge(command.grant, operation: id, at: time, records: records)
+            try charge(command.grant, operation: id, at: time, revision: revision, records: records)
             try bindAdmission(command, evidence: evidence, records: records)
             return true
         }
@@ -400,6 +546,32 @@ enum Receipts {
                 $0.numbers.isDisjoint(with: excluded)
                     && !restricted($0, project: scope.project, records: records, at: revision)
             }
+        }
+
+        private func sourceProject(_ id: String, at source: Int, records: Records) -> Project? {
+            guard sources.indices.contains(source - 1), sourceProjects.indices.contains(source - 1),
+                  sourcePaused.indices.contains(source - 1), !sourcePaused[source - 1],
+                  let repository = sourceProjects[source - 1][id],
+                  let project = records.projects.first(where: { $0.id == id }),
+                  project.repository.name == repository else { return nil }
+            return project
+        }
+
+        private func selectionCandidates(
+            _ order: Choice, source: Int, records: Records
+        ) -> [Candidate]? {
+            if let direct = order.candidate { return [direct] }
+            guard sources.indices.contains(source - 1),
+                  sourceProject(order.project, at: source, records: records) != nil,
+                  let grant = records.grants.first(where: { $0.id == order.grant }),
+                  issued.contains(grant.id), grant.project == order.project,
+                  grant.expected.history == sources[source - 1].history,
+                  grant.expected.settings == sources[source - 1].settings,
+                  grant.expected.authority < sources[source - 1].authority,
+                  !revokedScopes.contains(where: { $0.id == grant.id && $0.revision <= source }),
+                  useRevisions[grant.id, default: []].prefix(while: { $0 <= source }).count < grant.useLimit,
+                  case .selection(let scope) = grant.scope else { return nil }
+            return eligible(scope, records: records, at: source)
         }
 
         // Resolve bare names using only this grant's actual reads. Typed alternatives
@@ -461,7 +633,8 @@ enum Receipts {
         }
 
         mutating func select(
-            _ order: Choice, evidence: Evidence, receipt: Reply, records: Records
+            _ order: Choice, evidence: Evidence, receipt: Reply, candidates nominated: [Candidate]?,
+            revision: Int, records: Records
         ) throws {
             let project = try records.project(order.project)
             let time = evidence.observedAt
@@ -491,7 +664,7 @@ enum Receipts {
                 guard let named = records.grants.first(where: { $0.id == order.grant }),
                       available(named, for: order.project, at: time), case .selection(let scope) = named.scope
                 else { throw DuskError.incompatible }
-                let candidates = eligible(scope, records: records)
+                guard let candidates = nominated else { throw DuskError.incompatible }
                 guard candidates.count == reads.count else { throw DuskError.incompatible }
                 var resolvedNames = [Candidate]()
                 var winner: Int?
@@ -533,7 +706,7 @@ enum Receipts {
                     }
                 }
                 guard choice.grant == charged else { throw DuskError.incompatible }
-                try charge(charged, operation: id, at: time, records: records)
+                try charge(charged, operation: id, at: time, revision: revision, records: records)
             }
             guard evidence.selection == id, choice.selectedAt == time, rosterCount < records.selections.count,
                   records.selections[rosterCount].id == id, observation.target == choice.target,
@@ -568,15 +741,9 @@ enum Receipts {
                 || read.checkout != nil || read.deliveries != nil
         }
 
-        private func designation(_ order: Choice, at position: Int, source: Int, records: Records) -> Candidate? {
-            if let direct = order.candidate { return position == 0 ? direct : nil }
-            guard let grant = records.grants.first(where: { $0.id == order.grant }),
-                  issued.contains(grant.id), grant.project == order.project,
-                  grant.expected.authority < sources[source - 1].authority,
-                  !revokedScopes.contains(where: { $0.id == grant.id && $0.revision <= source }),
-                  case .selection(let scope) = grant.scope else { return nil }
-            let names = eligible(scope, records: records, at: source)
-            return names.indices.contains(position) ? names[position] : nil
+        private func designation(_ candidates: [Candidate]?, at position: Int) -> Candidate? {
+            guard let candidates, candidates.indices.contains(position) else { return nil }
+            return candidates[position]
         }
 
         // A native listing can contradict an issue ID even on another pull.
@@ -640,7 +807,55 @@ enum Receipts {
             return item.kind == nil && pull > 0 && (issue?.number == item.number || (read == nil && issue == nil))
         }
 
-        func checkVisits(_ command: Change, evidence: Evidence, receipt: Reply, records: Records) throws {
+        private func matches(
+            _ candidate: Candidate, project: Project, read: ReviewObservation? = nil,
+            partial: ObservationProgress? = nil
+        ) throws -> Bool {
+            guard read != nil || partial != nil,
+                  (read?.target.repository ?? partial?.repository) == project.repository.id else { return false }
+            try GitHubItem.validate(candidate, repository: project.repository.name)
+            let item = try GitHubItem(candidate.item)
+            let targetNumber = read?.target.number ?? partial?.number
+            let issueNumber = read?.issue?.number ?? partial?.issue?.number
+            if let pullText = candidate.pullRequest {
+                let pull = try GitHubItem(pullText)
+                if let targetNumber, targetNumber != pull.number { return false }
+                if let issueNumber { return issueNumber == item.number }
+                return read == nil && partial != nil
+            }
+            switch item.kind {
+            case .pull:
+                return targetNumber == nil || targetNumber == item.number
+            case .issues:
+                if let issueNumber { return issueNumber == item.number }
+                return read == nil && partial != nil
+            case nil:
+                if targetNumber == item.number || issueNumber == item.number { return true }
+                return read == nil && partial != nil && issueNumber == nil
+            }
+        }
+
+        private func isUnobservedSelectionRefusal(_ evidence: Evidence, receipt: Reply) -> Bool {
+            receipt.kind == .refused && receipt.reference == nil
+                && evidence.observations.isEmpty && evidence.gap == nil
+                && evidence.interruptedIssues?.isEmpty != false
+        }
+
+        func checkVisits(
+            _ command: Change, evidence: Evidence, receipt: Reply, records: Records
+        ) throws -> [Candidate]? {
+            let unobservedSelectionRefusal: Bool
+            if case .select = command {
+                unobservedSelectionRefusal = isUnobservedSelectionRefusal(evidence, receipt: receipt)
+            } else {
+                unobservedSelectionRefusal = false
+            }
+            let nominated: [Candidate]?
+            if case .select(let order) = command, !unobservedSelectionRefusal {
+                nominated = selectionCandidates(order, source: evidence.sourceRevision, records: records)
+            } else {
+                nominated = nil
+            }
             if case .refresh(let request) = command {
                 guard evidence.selection == nil || evidence.selection == request.selection,
                       evidence.interruptedIssues?.keys.allSatisfy({ $0 == request.selection }) != false
@@ -673,18 +888,38 @@ enum Receipts {
                     guard let source = state(of: id, at: evidence.sourceRevision),
                           evidence.observations.count <= 1, partial == nil || read == nil,
                           evidence.interruptedIssues?.keys.allSatisfy({ $0 == id }) != false,
-                          try matches(records.selection(id), read: read, partial: partial),
-                          try SelectionWindow.covers(read?.prerequisites ?? [], interrupted: partial,
-                                                     terms: source.terms, source: source)
+                          try matches(records.selection(id), read: read, partial: partial)
+                    else { throw DuskError.incompatible }
+                    let terms: [Requirement]
+                    if case .refresh(let request) = command {
+                        terms = try checkRefresh(request, evidence: evidence, receipt: receipt, records: records)?.terms
+                            ?? source.terms
+                    } else {
+                        terms = source.terms
+                    }
+                    let nativeMask = evidence.nativeBlockers.flatMap {
+                        $0.indices.contains(0) ? $0[0] : nil
+                    }
+                    guard try SelectionWindow.covers(read?.prerequisites ?? [], interrupted: partial,
+                                                     terms: terms, source: source, nativeBlockers: nativeMask)
                     else { throw DuskError.incompatible }
                 }
             }
             // Discovery skips only the candidates excluded at the source revision.
             // A later revocation cannot shift a failed lookup to a different candidate.
-            if case .select(let order) = command {
+            if case .select(let order) = command, !unobservedSelectionRefusal {
+                guard let project = sourceProject(order.project, at: evidence.sourceRevision, records: records)
+                else { throw DuskError.incompatible }
+                if evidence.observations.isEmpty, evidence.interruptedIssues?.isEmpty != false,
+                   evidence.gap != nil, designation(nominated, at: 0) == nil {
+                    throw DuskError.incompatible
+                }
                 func check(_ position: Int, _ checks: [Check], partial: ObservationProgress? = nil) throws {
-                    guard let candidate = designation(order, at: position, source: evidence.sourceRevision,
-                                                      records: records) else { throw DuskError.incompatible }
+                    guard let candidate = designation(nominated, at: position) else { throw DuskError.incompatible }
+                    let read = partial == nil && evidence.observations.indices.contains(position)
+                        ? evidence.observations[position] : nil
+                    guard try matches(candidate, project: project, read: read, partial: partial)
+                    else { throw DuskError.incompatible }
                     let source = records.selections.prefix(rosterCount).lazy.compactMap { choice -> SelectionWindow? in
                         guard choice.project == order.project,
                               !choice.observation.numbers.isDisjoint(with: candidate.numbers),
@@ -692,21 +927,35 @@ enum Receipts {
                               window.terms == candidate.requirements else { return nil }
                         return window
                     }.first
+                    let nativeMask = evidence.nativeBlockers.flatMap {
+                        $0.indices.contains(position) ? $0[position] : nil
+                    }
                     guard try SelectionWindow.covers(checks, interrupted: partial, terms: candidate.requirements,
-                                                     source: source) else { throw DuskError.incompatible }
+                                                     source: source, nativeBlockers: nativeMask)
+                    else { throw DuskError.incompatible }
                 }
                 for (index, read) in evidence.observations.enumerated() {
                     try check(index, read.prerequisites)
                 }
-                if let partial = evidence.interruptedIssues?.values.first {
+                for partial in evidence.interruptedIssues?.values ?? [:].values {
                     try check(evidence.observations.count, [], partial: partial)
+                }
+            }
+            if case .resume = command {
+                let sourceRoster = records.selections.prefix(rosterCount)
+                for (id, partial) in evidence.interruptedIssues ?? [:] {
+                    guard let choice = sourceRoster.first(where: { $0.id == id }),
+                          let source = state(of: id, at: evidence.sourceRevision),
+                          try matches(choice, partial: partial),
+                          try SelectionWindow.covers([], interrupted: partial, terms: source.terms, source: source)
+                    else { throw DuskError.incompatible }
                 }
             }
             let resume: Bool
             switch command {
-            case .resume where receipt.kind == .committed: resume = true
+            case .resume: resume = receipt.kind == .committed
             case .select: resume = false
-            default: return
+            default: return nominated
             }
 
             let roster = records.selections.prefix(rosterCount)
@@ -724,7 +973,7 @@ enum Receipts {
                     else { throw DuskError.incompatible }
                 }
             }
-            guard resume else { return }
+            guard resume else { return nominated }
             guard evidence.rechecked == roster.map(\.id),
                   evidence.interruptedIssues?.keys.allSatisfy(ids.contains) != false
             else { throw DuskError.incompatible }
@@ -738,10 +987,8 @@ enum Receipts {
                 let held = evidence.holds[choice.id.uuidString] != nil
                 let required = !held || confirmed(choice.id, in: evidence)
                 guard let source = state(of: choice.id, at: evidence.sourceRevision) else { throw DuskError.incompatible }
-                if let partial = evidence.interruptedIssues?[choice.id] {
-                    guard !required, try matches(choice, partial: partial),
-                          try SelectionWindow.covers([], interrupted: partial, terms: source.terms, source: source)
-                    else { throw DuskError.incompatible }
+                if evidence.interruptedIssues?[choice.id] != nil {
+                    guard !required else { throw DuskError.incompatible }
                     continue
                 }
                 var next = required ? Set<Int>() : positions
@@ -755,6 +1002,7 @@ enum Receipts {
                 positions = next
             }
             guard positions.contains(visits.count) else { throw DuskError.incompatible }
+            return nominated
         }
 
         /// Between complete reads a peer can list one of its own explicit
@@ -924,19 +1172,32 @@ enum Receipts {
             // no lookup on the next ordinary refresh.
             static func covers(
                 _ checks: [Check], interrupted: ObservationProgress? = nil,
-                terms requested: [Requirement], source: SelectionWindow?
+                terms requested: [Requirement], source: SelectionWindow?, nativeBlockers: UInt32? = nil,
+                reconcilesConflict: (Check) -> Bool = { _ in false }
             ) throws -> Bool {
+                var attributable = Set<String>()
+                for term in requested + (source?.terms ?? []) {
+                    attributable.insert(try GitHubItem(term.issue).key)
+                }
+                let retained = source?.retainingProof
+                attributable.formUnion(source?.checks.map(\.requirement) ?? [])
+                attributable.formUnion(retained?.checks.map(\.requirement) ?? [])
+                attributable.formUnion(interrupted?.blockers.keys ?? [:].keys)
+
                 func matches(_ key: String, item: String, head: String?) throws -> Bool {
                     if let term = try requested.first(where: { try GitHubItem($0.issue).key == key }) {
                         guard term.outcome == .mergedDelivery, let pull = term.delivery, let expected = term.head
                         else { return false }
                         return try GitHubItem(pull).key == item && (head == nil || head == expected)
                     }
-                    guard let pin = source?.check(key)?.delivery, let expected = pin.head else { return false }
+                    guard let pin = source?.check(key)?.delivery ?? retained?.check(key)?.delivery,
+                          let expected = pin.head else { return false }
                     return pin.item == item && (head == nil || head == expected)
                 }
 
-                for value in checks {
+                for (index, value) in checks.enumerated() {
+                    if let nativeBlockers, nativeBlockers & (1 << index) == 0,
+                       !attributable.contains(value.requirement) { return false }
                     guard let pin = value.delivery else {
                         if value.verified && value.outcome == .mergedDelivery { return false }
                         continue
@@ -944,6 +1205,21 @@ enum Receipts {
                     guard try matches(value.requirement, item: pin.item, head: pin.head) else { return false }
                 }
                 for (key, detail) in interrupted?.dependencies ?? [:] {
+                    guard attributable.contains(key) else { return false }
+                    if let listed = interrupted?.blockers[key] {
+                        guard listed == detail.issueID else { return false }
+                    } else if let expected = source?.check(key)?.issueID ?? retained?.check(key)?.issueID,
+                              expected != detail.issueID {
+                        // A failed pull can leave a conflicting issue sample. The writer
+                        // keeps the verified delivery and its original issue identity.
+                        guard let proof = source?.check(key), proof.verified, let pin = proof.delivery,
+                              detail.issueID.isMeaningful, detail.closed, detail.failedItem != nil,
+                              detail.delivery == nil, detail.merge == nil, detail.linkReadOrder == nil,
+                              detail.contradictsPull(pin),
+                              let pull = detail.pullReadOrder, detail.readOrder <= pull,
+                              reconcilesConflict(proof) else { return false }
+                        if let linked = interrupted?.issueReadOrder, linked > detail.readOrder { return false }
+                    }
                     if let pin = detail.delivery {
                         guard try matches(key, item: pin.item, head: pin.head ?? detail.rejectedHead) else { return false }
                     }
@@ -1004,7 +1280,9 @@ enum Receipts {
             // Both aliases read the starting snapshot. The writer installs each
             // in turn, so a later read must also cover any earlier additions.
             // A failed read leaves the previous checks in place.
-            mutating func observe(_ value: ReviewObservation, proofs: [String: Check]) throws -> Bool {
+            mutating func observe(
+                _ value: ReviewObservation, proofs: [String: Check], completedDirect: Bool
+            ) throws -> Bool {
                 var next = value.prerequisites
                 guard next.count <= Requirement.limit, checks.allSatisfy({ old in
                     next.contains { $0.requirement == old.requirement }
@@ -1023,6 +1301,9 @@ enum Receipts {
                     // The writer keeps the original read time on a repeated proof.
                     if prior?.verified == true && next[i].verified {
                         next[i].proofReadOrder = prior?.proofReadOrder
+                        // Older receipts may record the merge only in the proof. Within
+                        // a batch, the next alias still sees the raw delivery.
+                        if completedDirect, let proof { next[i].delivery = proof }
                     }
                 }
                 revisions = try revisions(before: next)
@@ -1089,8 +1370,8 @@ enum Receipts {
             // Compare all changes from one visit before advancing its revision.
             mutating func visit(
                 _ read: ReviewObservation, choice: Selection, another: Bool, protected: Bool,
-                applicable: Bool, ownTerms: Bool, held: Bool, additions: [Requirement],
-                listing: Listing, candidates: inout Set<String>
+                applicable: Bool, ownTerms: Bool, held: Bool, completedDirect: Bool,
+                additions: [Requirement], listing: Listing, candidates: inout Set<String>
             ) throws -> Bool {
                 let previous = hold
                 let changed: Bool
@@ -1123,7 +1404,7 @@ enum Receipts {
                         }
                     }
                     let next = admitted ? terms : try amending(additions)
-                    changed = try observe(read, proofs: proofs) || terms != next
+                    changed = try observe(read, proofs: proofs, completedDirect: completedDirect) || terms != next
                     terms = next
                     candidates.removeAll()
                     if !another && !protected && previous != .prerequisiteLimit { hold = nil }
@@ -1349,7 +1630,8 @@ enum Receipts {
         private typealias Listing = [(key: String, issue: String, required: Bool)]
 
         private func listing(
-            at position: Int, in evidence: Evidence, command: Change, records: Records
+            at position: Int, in evidence: Evidence, command: Change, records: Records,
+            nominated: [Candidate]?
         ) throws -> Listing {
             let read = evidence.observations[position]
             guard let issue = read.issue, issue.id == read.target.issueID else { return [] }
@@ -1361,8 +1643,8 @@ enum Receipts {
             var source = original.flatMap { state(of: $0.id, at: evidence.sourceRevision) }
             var terms = source?.terms
             switch command {
-            case .select(let order):
-                terms = designation(order, at: position, source: evidence.sourceRevision, records: records)?.requirements
+            case .select:
+                terms = designation(nominated, at: position)?.requirements
                 if terms != source?.terms { source = nil }
             case .refresh(let request):
                 if let additions = request.requirements { terms?.append(contentsOf: additions) }
@@ -1436,7 +1718,8 @@ enum Receipts {
         /// A refusal can still reconcile a selection. The same visit may change
         /// its proof, its linked issue and its hold, but advances it only once.
         mutating func retainUpdates(
-            _ command: Change, evidence: Evidence, receipt: Reply, revision: Int, records: Records
+            _ command: Change, evidence: Evidence, receipt: Reply, revision: Int,
+            nominated: [Candidate]?, records: Records
         ) throws {
             var nomination: SelectionWindow?
             if case .refresh(let request) = command {
@@ -1461,7 +1744,7 @@ enum Receipts {
                 reduced = true
             } else { reduced = !fresh }
             let listings = try evidence.observations.indices.map {
-                try listing(at: $0, in: evidence, command: command, records: records)
+                try listing(at: $0, in: evidence, command: command, records: records, nominated: nominated)
             }
             let related = try relatedListings(command, evidence: evidence, records: records, listings: listings)
             var ids = Set(evidence.rechecked)
@@ -1507,8 +1790,7 @@ enum Receipts {
                         var ownTerms = true
                         if case .select(let order) = command {
                             guard order.project == choice.project,
-                                  let alias = designation(order, at: position, source: evidence.sourceRevision,
-                                                          records: records) else { continue }
+                                  let alias = designation(nominated, at: position) else { continue }
                             let names = choice.observation.numbers.union(choice.candidate.numbers)
                             guard !names.isDisjoint(with: alias.numbers) || read.overlaps(choice.observation)
                             else { continue }
@@ -1527,6 +1809,7 @@ enum Receipts {
                             let changed = try current.visit(
                                 read, choice: choice, another: seen, protected: protected,
                                 applicable: applicable, ownTerms: ownTerms, held: reduced || hold != nil,
+                                completedDirect: complete && !batch && evidence.observations.count == 1,
                                 additions: additions, listing: listings[position], candidates: &keys)
                             return changed ? 1 : 0
                         }
@@ -1554,9 +1837,8 @@ enum Receipts {
                 let partial = evidence.interruptedIssues?[id]
                 var failure: DuskError?
                 var ownTerms = true
-                if case .select(let order) = command, let gap = evidence.gap,
-                   let failed = designation(order, at: evidence.observations.count, source: evidence.sourceRevision,
-                                            records: records),
+                if case .select = command, let gap = evidence.gap,
+                   let failed = designation(nominated, at: evidence.observations.count),
                    partial != nil || !failed.numbers.isDisjoint(with: choice.observation.numbers) {
                     ownTerms = failed.requirements == window.terms
                     if !reduced && hold == .identity && gap != .identity {
@@ -1591,11 +1873,11 @@ enum Receipts {
                     // A delayed decision applies to the current row just once,
                     // regardless of how many aliases contributed to its proposal.
                     guard let source else { throw DuskError.incompatible }
-                    // An unrelated decision cannot settle a failed lookup. When a
-                    // newer read intervened, its samples can supersede the failure.
-                    if hold == nil, partial != nil, window.hold != nil,
-                       lastRead[id, default: 0] <= evidence.sourceRevision {
-                        throw DuskError.incompatible
+                    if hold == nil, let partial, window.hold != nil {
+                        let confirmation = confirmsInterruptedDelivery(
+                            partial, for: choice, after: evidence.sourceRevision, before: revision, in: live)
+                        guard confirmation == true || (confirmation == nil && selectionAdvanced(from: source, to: live))
+                        else { throw DuskError.incompatible }
                     }
                     // Reduce both possible proposals before comparing with the saved hold.
                     // A rejected delivery can leave only a new listing, without its details.
@@ -1726,8 +2008,16 @@ enum Receipts {
         func checkBaselines(_ records: Records) throws {
             guard rosterCount == records.selections.count, admissions.count == records.tasks.count,
                   spent.values.reduce(0, +) + effective.count + records.dispatch.renewals.count == records.uses.count,
-                  assessments.values.reduce(0, { $0 + $1.count }) == records.assessments.count
+                  assessments.values.reduce(0, { $0 + $1.count }) == records.assessments.count,
+                  sources.count == records.revision - 1, sourceProjects.count == sources.count,
+                  sourcePaused.count == sources.count
             else { throw DuskError.incompatible }
+            var finalProjects = [String: String]()
+            for project in records.projects {
+                guard finalProjects.updateValue(project.repository.name, forKey: project.id) == nil
+                else { throw DuskError.incompatible }
+            }
+            guard finalProjects == registeredProjects else { throw DuskError.incompatible }
             // A failed final visit cannot restore proof or silently remove a
             // pending blocker that the next refresh must still carry.
             for choice in records.selections {
@@ -1838,8 +2128,29 @@ enum Receipts {
             guard try matches(choice, read: evidence.observations.first, partial: partial)
             else { throw DuskError.incompatible }
             let requested = try window.amending(request.requirements ?? [])
+            let nativeMask: UInt32? = evidence.nativeBlockers.flatMap { masks in
+                masks.indices.contains(0) ? masks[0] : nil
+            }
+            // A newer issue read can settle the identity conflict while the pull
+            // failure still requires a hold. Use the same comparison as reduction.
+            func reconcilesConflict(_ proof: Check) -> Bool {
+                guard let partial, partial.samePull(as: choice), receipt.kind == .refused, evidence.selection == nil,
+                      let revision = receipt.revision, evidence.sourceRevision < revision - 1,
+                      let live = windows[choice.id], let current = live.check(proof.requirement),
+                      current.verified, current.issueID == proof.issueID, current.delivery == proof.delivery,
+                      let settled = confirmsInterruptedDelivery(
+                        partial, for: choice, after: evidence.sourceRevision, before: revision, in: live)
+                else { return false }
+                let recorded = evidence.holds[choice.id.uuidString]
+                if !evidence.rechecked.contains(choice.id) {
+                    return recorded == nil && (settled || live.hold != nil)
+                }
+                let required: DuskError? = settled ? live.hold : (live.hold ?? .observation)
+                return recorded == required
+            }
             guard try SelectionWindow.covers(evidence.observations.first?.prerequisites ?? [],
-                                              interrupted: partial, terms: requested, source: window)
+                                              interrupted: partial, terms: requested, source: window,
+                                              nativeBlockers: nativeMask, reconcilesConflict: reconcilesConflict)
             else { throw DuskError.incompatible }
             guard let terms = request.requirements else { return nil }
             guard let submitted = request.revision, !terms.isEmpty else { throw DuskError.incompatible }
@@ -2119,9 +2430,10 @@ enum Receipts {
                 || (receipt.kind == .refused && evidence.sourceRevision < revision - 1)
         else { throw DuskError.incompatible }
         try history.checkDiscovery(command, evidence: evidence, committed: receipt.kind == .committed)
-        try history.checkVisits(command, evidence: evidence, receipt: receipt, records: records)
+        let nominated = try history.checkVisits(command, evidence: evidence, receipt: receipt, records: records)
         defer { history.remember(evidence, at: revision) }
-        try history.retainUpdates(command, evidence: evidence, receipt: receipt, revision: revision, records: records)
+        try history.retainUpdates(command, evidence: evidence, receipt: receipt, revision: revision,
+                                  nominated: nominated, records: records)
         guard receipt.kind == .committed else {
             // Only a successful grant can name an assigned or replacement operation.
             switch command {
@@ -2177,12 +2489,14 @@ enum Receipts {
         case .resume: history.paused = false
         case .stop: break
         case .select(let choice):
-            try history.select(choice, evidence: evidence, receipt: receipt, records: records)
+            try history.select(choice, evidence: evidence, receipt: receipt, candidates: nominated,
+                               revision: revision, records: records)
             guard choice.grant != nil else { return }
         case .admit(let admission):
-            guard try history.admit(admission, receipt: receipt, evidence: evidence, records: records) else { return }
-        case .register:
-            history.settings += 1
+            guard try history.admit(admission, receipt: receipt, evidence: evidence, revision: revision,
+                                    records: records) else { return }
+        case .register(let registration):
+            try history.register(registration.settings)
             return
         case .recordAssessment(let relay):
             try history.assess(relay.record, caller: caller, receipt: receipt, revision: revision,
@@ -2218,8 +2532,7 @@ enum Receipts {
             guard number == last + 1 else { throw DuskError.incompatible }
             last = number
             if number == 1 { continue } // Schema.validate checks the original launch reference.
-            history.sources.append(Preconditions(history: records.history, settings: history.settings,
-                                                 authority: history.authority))
+            history.recordSource(history: records.history)
             let key = try row.decode(String.self, forColumn: "request")
             let caller = try row.decode(String.self, forColumn: "caller")
             let bytes = try row.decode(Data.self, forColumn: "normalized")
