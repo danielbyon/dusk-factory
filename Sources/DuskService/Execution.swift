@@ -164,6 +164,11 @@ struct ReceiverReport: Codable, Equatable, Sendable {
               !launchClosed || disposition == .excluded || result != nil,
               disposition != .excluded || (launchClosed && !active && result == nil)
         else { throw DuskError.identity }
+        // A page can contradict itself before we read the ledger. An exact repeat is harmless.
+        for event in events {
+            guard events.first(where: { $0.id == event.id || $0.sequence == event.sequence }) == event
+            else { throw DuskError.conflict }
+        }
     }
 }
 

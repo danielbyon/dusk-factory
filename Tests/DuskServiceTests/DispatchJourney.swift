@@ -3015,6 +3015,67 @@ extension DispatchJourney {
         #expect(cleared.allowsHandoff(next, at: 106) && cleared.dispatch.reservations == saved.dispatch.reservations)
     }
 
+    @Test(arguments: ["id", "sequence", "duplicate", "stop", "proof"])
+    func aConflictingPageCannotStrandLaterControls(_ sample: String) throws {
+        let file: Fixture
+        let saved: Records
+        do {
+            let f = try AdmissionFixture.scripted()
+            try f.admit()
+            try f.submit(f.assignment())
+            let peer = Peer()
+            let sent = try peer.effects(f).start(f.plan())
+            let first = try #require(sent.dispatch.attempts.first)
+            let duplicate = sample == "duplicate"
+            let stop = sample == "stop"
+            let event = MaterialEvent(id: UUID(), sequence: 1, kind: .progress, reference: "first")
+            let sibling = duplicate ? event : MaterialEvent(
+                id: sample == "sequence" ? UUID() : event.id, sequence: sample == "sequence" ? 1 : 2,
+                kind: stop ? .stop : .progress, reference: "second")
+            let page = try first.report(active: true, sequence: sibling.sequence, events: [event, sibling])
+            let proof = try first.proof(.verified, .present)
+            let gate = f.portfolio.handoff
+            let effects = poll(f, receive: { page }, check: {
+                #expect(gate.blockedStarts?.contains(first.operation) == stop)
+                // Fail the write after the receiver has returned the whole page.
+                try f.portfolio.database.writeWithoutTransaction { try $0.execute(sql: "PRAGMA query_only=ON") }
+                guard sample == "proof" else { throw DuskError.observation }
+                return proof
+            })
+            #expect(throws: DatabaseError.self) { try effects.reconcile(first.id) }
+            try f.portfolio.database.writeWithoutTransaction { try $0.execute(sql: "PRAGMA query_only=OFF") }
+            try #require(!gate.available)
+            #expect(try f.records == sent)
+            #expect(gate.pendingObservations.compactMap(\.input.report) == (duplicate || stop ? [page] : []))
+
+            let recovered = try f.environment.scan()
+            try #require(gate.available && gate.pendingObservations.isEmpty)
+            let last = try #require(recovered.dispatch.latest(first.operation))
+            #expect(last.acknowledged == (duplicate ? 1 : 0) && last.highWater == last.acknowledged)
+            #expect((last.activityAt != nil) == duplicate)
+            #expect(last.independentEffect == (sample == "proof" ? proof : nil))
+            #expect(last.stopObserved == stop && recovered.dispatch.stopped.contains(first.operation) == stop)
+            try f.portfolio.database.read { db in
+                let rows = try Row.fetchAll(db, sql: "SELECT body FROM workerEvents")
+                #expect(try rows.map { try $0.body(MaterialEvent.self) } == (duplicate ? [event] : []))
+            }
+            if duplicate {
+                saved = recovered
+            } else {
+                var later = f
+                later.time = 104
+                if !stop {
+                    try #require(later.submit(.stop(StopOperation(operation: first.operation))).kind == .committed)
+                }
+                saved = try peer.effects(later).reconcile(first.id, controlOnly: true)
+                #expect(peer.requests.withLock { $0.map(\.action) } == [.start, .stop])
+                #expect(saved.dispatch.latest(first.operation)?.controlDelivered == true)
+            }
+            file = f.fixture
+        }
+        #expect(try Portfolio(file.reference).load() == saved)
+    }
+
     @Test(.serialized, arguments: ["invalid", "collision"], ["missing", "present", "clear"])
     func disputedPagesPreserveOnlyBoundRestrictionsAndProof(_ page: String, _ outcome: String) throws {
         for stop in [false, true] {

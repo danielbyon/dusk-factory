@@ -301,6 +301,7 @@ jobs:
                                   "aFailedResampleDoesNotMakeTheReceiverPageStale",
                                   "writerChecksSurviveAnOvertakingClosure",
                                   "failedResampleProtectsAnExistingClaimUntilFreshClearance",
+                                  "aConflictingPageCannotStrandLaterControls",
                                   "disputedPagesPreserveOnlyBoundRestrictionsAndProof",
                                   "disputedStopRecoveryChecksTheOriginalEvidence",
                                   "conflictingSiblingsCannotSupplyAResultOrAdvanceThePrefix",

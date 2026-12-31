@@ -645,11 +645,6 @@ extension Portfolio {
                         // check. The conflict may predate the intervening write.
                         // Verify the binding and contents without applying it again.
                         try report.validate(for: prior.order)
-                        // Repeated deliveries must agree on the entire event.
-                        for event in report.events {
-                            guard report.events.first(where: { $0.id == event.id || $0.sequence == event.sequence }) == event
-                            else { throw DuskError.conflict }
-                        }
                         return facts
                     }
                     events = []
@@ -797,7 +792,7 @@ extension Portfolio {
         do {
             if evidence.contact == .connected { try report.validate(for: order) }
             else { try report.validateEvents(for: order) }
-        } catch DuskError.identity {
+        } catch DuskError.identity, DuskError.conflict {
             throw DuskError.incompatible
         }
         return (report, evidence.contact)
