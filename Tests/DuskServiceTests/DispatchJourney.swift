@@ -206,8 +206,10 @@ private final class ObservationWindow: Sendable {
                 let input = try Wire.decode(ReceiverRequest.self, from: data)
                 try input.validate(supported, order: order)
                 let expected: ReceiverRequest.Action = report.stopped ? .stop : .inspect
-                if let window { try window.check(input.action == expected) }
-                else { #expect(input.action == expected) }
+                if let window {
+                    try window.check(input.action == expected && input.key == report.key, "matching receiver request")
+                    if expected == .stop { window.reached("Stop exchange") }
+                } else { #expect(input.action == expected) }
                 return try Wire.encode(report)
             }
         }, observe: { _ in try window?.callback(observe) ?? observe() })
@@ -3372,8 +3374,11 @@ extension DispatchJourney {
         let controlFinishesFirst = sample == "ordered" || sample == "controlFirst"
         // The control must run inside this receiver or proof callback.
         let startControl: @Sendable () throws -> Void = {
-            try f.submit(.stop(StopOperation(operation: first.operation, attempt: first.id)))
+            let receipt = try f.submit(.stop(StopOperation(operation: first.operation, attempt: first.id)))
+            try window.check(receipt.kind == .committed, "committed Stop")
             let stopped = try f.records
+            try window.check(stopped.dispatch.attempts.contains { $0.id == first.id && stopped.requiresControl($0) },
+                             "pending Stop for the inspected attempt")
             let control = self.inspection(f, returning: reply, window: window) {
                 try window.check(calls.withLock { $0 += 1; return $0 == 1 })
                 window.reached("control observer")
@@ -3392,10 +3397,29 @@ extension DispatchJourney {
                 }
                 return clear
             }
+            let initial = Engine.State(committed: stopped, observing: Set(stopped.dispatch.attempts.map(\.id)))
             try window.enter {
-                var state = Engine.State(committed: stopped)
-                state.observing = Set(stopped.dispatch.attempts.map(\.id))
-                let store = Store(initialState: state) { Engine() } withDependencies: {
+                let store = Store(initialState: initial) {
+                    CombineReducers {
+                        Engine()
+                        Reduce<Engine.State, Engine.Action> { state, action in
+                            switch action {
+                            case .discover:
+                                window.reached("discovery requested")
+                                #expect(state.scanning)
+                            case .scanned(let snapshot, _):
+                                window.reached("scan returned")
+                                #expect(snapshot == stopped)
+                                #expect(state.observing.contains(first.id) && state.controlling == [first.id])
+                            case .controlled(let id, _):
+                                window.reached("control returned")
+                                #expect(id == first.id && state.controlling.isEmpty)
+                            default: break
+                            }
+                            return .none
+                        }
+                    }
+                } withDependencies: {
                     f.install(in: &$0)
                     $0.uuid = UUIDGenerator { UUID() }
                     $0.executionClient = control.client
