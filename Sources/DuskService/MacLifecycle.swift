@@ -5,10 +5,16 @@ import Foundation
 import IOKit.ps
 import ServiceManagement
 
+/// Keep the handler empty. The dispatch source handles the signal, and exec
+/// restores the child's default disposition.
+private let dispatchSignalNoOp: @convention(c) (Int32) -> Void = { _ in }
+
 /// macOS owns registration. All cooperating setup and launch processes
 /// read it alongside the selected portfolio under the same private lock.
 struct LoginSetup: Sendable {
     enum Status: String, Sendable { case disabled, enabled, approvalRequired, unavailable }
+    /// Only a concurrent lock owner is retryable by the service supervisor.
+    enum LockContention: Error { case busy }
     let directory: String?
     let registration: @Sendable () -> Status
     let register: @Sendable (PortfolioReference) throws -> Void
@@ -21,7 +27,10 @@ struct LoginSetup: Sendable {
         let path = directory + "/login.lock"
         let fd = try FileIdentity.openPrivate(path, flags: O_RDWR | O_CREAT | O_NONBLOCK)
         defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw DuskError.loginUnavailable }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            guard errno == EWOULDBLOCK || errno == EAGAIN else { throw DuskError.loginUnavailable }
+            throw LockContention.busy
+        }
         defer { _ = flock(fd, LOCK_UN) }
         guard try FileIdentity.directory(directory) == folder else { throw DuskError.unsafePath }
         try FileIdentity.check(fd, matches: FileIdentity.check(path))
@@ -37,9 +46,14 @@ struct LoginSetup: Sendable {
 
     func status() -> Status { (try? configure(["status"])) ?? .unavailable }
 
+    private func withExternalLock<T>(_ work: (String) throws -> T) throws -> T {
+        do { return try locked(work) }
+        catch is LockContention { throw DuskError.loginUnavailable }
+    }
+
     func configure(_ arguments: [String]) throws -> Status {
         if directory == nil && arguments == ["status"] { return .unavailable }
-        return try locked { path in
+        return try withExternalLock { path in
             let before = registration()
             let pending = path + ".pending"
             let staged = try existing(pending)
@@ -94,6 +108,11 @@ struct LoginSetup: Sendable {
     }
 
     func launch() throws -> PortfolioReference? {
+        do { return try launchForSupervision() }
+        catch is LockContention { throw DuskError.loginUnavailable }
+    }
+
+    func launchForSupervision() throws -> PortfolioReference? {
         try locked { path in
             guard try existing(path + ".pending") == nil else { throw DuskError.loginUnavailable }
             guard registration() == .enabled else { return nil }
@@ -166,7 +185,19 @@ final class ServiceSupervisor {
         delay: @escaping @Sendable () async throws -> Void
     ) async throws -> Int32 {
         while !stopping {
-            if let login, try login.launch() != launch.reference { break }
+            if let login {
+                do {
+                    if try login.launchForSupervision() != launch.reference { break }
+                } catch is LoginSetup.LockContention {
+                    guard !stopping else { return 0 }
+                    let wait = Task { try await delay() }
+                    backoff = wait
+                    do { try await wait.value }
+                    catch is CancellationError where stopping { return 0 }
+                    backoff = nil
+                    continue
+                }
+            }
             switch try await start(launch) {
             case let .exit(status): return status
             case .signal(SIGTERM), .signal(SIGINT): return 0
@@ -185,7 +216,7 @@ final class ServiceSupervisor {
     func run(_ launch: Launch, login: LoginSetup?) async throws -> Int32 {
         @Dependency(\.continuousClock) var clock
         let signals = [SIGINT, SIGTERM].map { number in
-            signal(number, SIG_IGN)
+            signal(number, dispatchSignalNoOp)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { MainActor.assumeIsolated { self.stop(number) } }
             source.resume()

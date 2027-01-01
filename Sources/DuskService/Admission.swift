@@ -125,15 +125,14 @@ private extension Proposal {
             expected: request.expected, validUntil: request.validUntil, useLimit: request.useLimit, scope: scope)
     }
 
-    /// Check the exact receiver request before this assignment can create an intent.
+    /// Check that this assignment leaves room for the receiver's existing retry fields.
     private func validateStartEnvelope(
         intent: Intent, grant: Grant, scope: AssignmentScope, choice: Selection, task: ReviewTask
     ) throws {
         let order = facts.startOrder(
             for: intent, grant: grant, scope: scope, choice: choice, task: task,
             attempt: input.newID, authorityRevision: facts.authorityRevision + 1)
-        let request = try ReceiverRequest(.start, for: order)
-        guard try Wire.encode(request).count <= Wire.inputLimit else { throw DuskError.startEnvelopeTooLarge }
+        try order.validateStartEnvelopeHeadroom()
     }
 
     // An expired request or an interrupted final lookup can still leave two

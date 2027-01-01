@@ -57,6 +57,8 @@ extension Records {
                 for: intent, grant: grant, scope: scope, choice: choice, task: task,
                 attempt: id, authorityRevision: authorityRevision)
             try order.validate()
+            do { try order.validateStartEnvelopeHeadroom() }
+            catch DuskError.startEnvelopeTooLarge { continue }
             guard order.writerKeys.allSatisfy({ dispatch.reservations[$0] == nil && !disputed.contains($0) })
             else { continue }
             return DispatchPlan(source: revision, attempt: Attempt(order: order, claimedAt: time, slot: slot))

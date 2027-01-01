@@ -1,10 +1,19 @@
 import DuskInterface
 @testable import DuskService
+import Darwin
 import Foundation
 import Testing
 import os
 
 @Suite struct LifecycleControls {
+    enum RecoveryRegistrationChange: String, CaseIterable, Sendable {
+        case contention
+        case pending
+        case corrupt
+        case changed
+        case disabled
+    }
+
     @Test func disabledRegistrationAfterReturnKeepsThePreviousSelection() throws {
         let first = try Fixture()
         let other = try Fixture()
@@ -217,6 +226,119 @@ import os
         #expect(starts.withLock { $0 } == 1)
         status.withLock { $0 = .unavailable }
         #expect(throws: DuskError.loginUnavailable) { try login.configure(["disable"]) }
+    }
+
+    @Test(.serialized, arguments: [
+        RecoveryRegistrationChange.contention, .pending, .corrupt, .changed, .disabled
+    ])
+    @MainActor func supervisorRetriesOnlyTransientLoginLockContention(
+        _ change: RecoveryRegistrationChange
+    ) async throws {
+        let fixture = try Fixture()
+        _ = try fixture.create()
+        let directory = try Fixture().root.path
+        let registration = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
+        let login = LoginSetup(
+            directory: directory, registration: { registration.withLock { $0 } },
+            register: { _ in registration.withLock { $0 = .enabled } },
+            unregister: { registration.withLock { $0 = .disabled } })
+        #expect(try login.configure(["enable", fixture.root.path, fixture.reference.history.uuidString]) == .enabled)
+
+        let launch = ServiceSupervisor.Launch(reference: fixture.reference, pauseRequest: nil)
+        let starts = OSAllocatedUnfairLock(initialState: 0)
+        let delays = OSAllocatedUnfairLock(initialState: 0)
+        let heldDescriptor = OSAllocatedUnfairLock(initialState: Int32(-1))
+        defer {
+            let descriptor = heldDescriptor.withLock { $0 }
+            if descriptor >= 0 {
+                _ = flock(descriptor, LOCK_UN)
+                close(descriptor)
+            }
+        }
+
+        var result: Int32?
+        var failure: String?
+        do {
+            result = try await ServiceSupervisor().supervise(launch, login: login) { child in
+                #expect(child.reference == launch.reference)
+                let count = starts.withLock { value in value += 1; return value }
+                return count == 1 ? .signal(SIGABRT) : .exit(0)
+            } delay: {
+                let count = delays.withLock { value in value += 1; return value }
+                switch change {
+                case .contention:
+                    if count == 1 {
+                        let descriptor = try FileIdentity.openPrivate(
+                            directory + "/login.lock", flags: O_RDWR | O_NONBLOCK)
+                        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                            close(descriptor)
+                            throw DuskError.loginUnavailable
+                        }
+                        heldDescriptor.withLock { $0 = descriptor }
+                        #expect(throws: DuskError.loginUnavailable) { try login.launch() }
+                    } else if count == 2 {
+                        let descriptor = heldDescriptor.withLock { value in
+                            let saved = value
+                            value = -1
+                            return saved
+                        }
+                        guard descriptor >= 0 else { throw DuskError.unsafePath }
+                        _ = flock(descriptor, LOCK_UN)
+                        close(descriptor)
+                    } else {
+                        throw DuskError.held
+                    }
+                case .pending:
+                    guard count == 1 else { throw DuskError.held }
+                    let descriptor = try FileIdentity.openPrivate(
+                        directory + "/login.json.pending", flags: O_CREAT | O_EXCL | O_WRONLY)
+                    close(descriptor)
+                case .corrupt:
+                    guard count == 1 else { throw DuskError.held }
+                    try Data("not a portfolio reference".utf8)
+                        .write(to: URL(fileURLWithPath: directory + "/login.json"), options: [])
+                case .changed:
+                    guard count == 1 else { throw DuskError.held }
+                    let replacement = try Fixture()
+                    _ = try replacement.create()
+                    #expect(try login.configure(["disable"]) == .disabled)
+                    #expect(try login.configure([
+                        "enable", replacement.root.path, replacement.reference.history.uuidString
+                    ]) == .enabled)
+                case .disabled:
+                    guard count == 1 else { throw DuskError.held }
+                    registration.withLock { $0 = .disabled }
+                }
+            }
+        } catch let error as DuskError {
+            failure = error.rawValue
+        }
+
+        switch change {
+        case .contention:
+            #expect(failure == nil)
+            #expect(result == 0)
+            #expect(starts.withLock { $0 } == 2)
+            #expect(delays.withLock { $0 } == 2)
+        case .pending:
+            #expect(failure == DuskError.loginUnavailable.rawValue)
+            #expect(starts.withLock { $0 } == 1)
+            #expect(delays.withLock { $0 } == 1)
+        case .corrupt:
+            #expect(failure == DuskError.invalidInput.rawValue)
+            #expect(starts.withLock { $0 } == 1)
+            #expect(delays.withLock { $0 } == 1)
+        case .disabled:
+            #expect(failure == nil)
+            #expect(result == 0)
+            #expect(starts.withLock { $0 } == 1)
+            #expect(delays.withLock { $0 } == 1)
+        case .changed:
+            #expect(failure == nil)
+            #expect(result == 0)
+            #expect(starts.withLock { $0 } == 1)
+            #expect(delays.withLock { $0 } == 1)
+        }
     }
 
     @Test func unbundledServiceExplainsWhySetupIsUnavailable() throws {

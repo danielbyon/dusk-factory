@@ -54,6 +54,26 @@ struct WorkOrder: Codable, Equatable, Sendable {
             else { throw DuskError.authority }
         }
     }
+
+    /// Measure the start request with the largest revision and retry fields the record can store.
+    func maximumRecoveryStartEnvelopeSize() throws -> Int {
+        let recoveryScope = AssignmentScope(
+            task: scope.task, revision: Int.max, head: scope.head, recipient: scope.recipient,
+            responsibility: scope.responsibility, evidence: scope.evidence, scratch: scope.scratch)
+        let recoveryOrder = WorkOrder(
+            history: history, operation: operation, attempt: attempt, assignment: assignment,
+            permission: permission, validUntil: validUntil, project: project, host: host, target: target,
+            scope: recoveryScope, agreement: agreement, agreementRevision: Int.max, taskRevision: Int.max,
+            selectionRevision: Int.max, settingsRevision: Int.max, authorityRevision: Int.max,
+            routing: routing, predecessor: operation, retryRevision: Int.max)
+        return try Wire.encode(ReceiverRequest(.start, for: recoveryOrder)).count
+    }
+
+    func validateStartEnvelopeHeadroom() throws {
+        guard try maximumRecoveryStartEnvelopeSize() <= Wire.inputLimit else {
+            throw DuskError.startEnvelopeTooLarge
+        }
+    }
 }
 
 struct AttemptKey: Codable, Equatable, Sendable {

@@ -141,7 +141,16 @@ struct OperationInspection: Codable, Sendable {
         possibleDuplication = attempts.contains(where: \.possiblyDuplicated)
         confirmedDuplication = attempts.contains { $0.independentEffect?.effect == .duplicate }
             || attempts.filter(\.verified).count > 1
-        eligible = facts.dispatchAllowed(operation, at: time) && facts.dispatch.canStart(operation, at: time)
+        if facts.dispatchAllowed(operation, at: time), facts.dispatch.canStart(operation, at: time),
+           let grant = facts.binding(intent), case .assignment(let scope) = grant.scope,
+           let task = try? facts.task(scope.task), let selection = try? facts.selection(task.selection) {
+            let order = facts.startOrder(
+                for: intent, grant: grant, scope: scope, choice: selection, task: task,
+                attempt: intent.operation, authorityRevision: facts.authorityRevision)
+            eligible = (try? order.validateStartEnvelopeHeadroom()) != nil
+        } else {
+            eligible = false
+        }
     }
 }
 

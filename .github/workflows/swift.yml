@@ -347,7 +347,8 @@ jobs:
                                   "storageHoldRecoversAnUnconfirmedRestrictionBeforeConsumption",
                                   "transportLossIsNotTerminationOrPermissionToRestart",
                                   "writerRejectsExpiryAndShutdownAfterPreparation",
-                                  "assignmentChecksTheSerializedStartBeforeClaimingWork"},
+                                  "assignmentChecksTheSerializedStartBeforeClaimingWork",
+                                  "assignmentChecksMaximumRecoveryHeadroom"},
               "DispatchWire": {"wireLimitsCountUnicodeScalars", "stopPreservesTheOriginalInterruption",
                                "outOfOrderStopIsEffectiveBeforeTheGapCloses",
                                "missingTailAndObservationBeforeNumberingAreIndependent",
@@ -382,6 +383,7 @@ jobs:
                                     "foregroundInterruptDrainsTheOnlyOwnerAndPreservesPause",
                                     "disabledRegistrationAfterReturnKeepsThePreviousSelection",
                                     "disablingAfterConfirmedExitPreventsRelaunch",
+                                    "supervisorRetriesOnlyTransientLoginLockContention",
                                     "unbundledServiceExplainsWhySetupIsUnavailable"},
           }
           for group, names in required.items():

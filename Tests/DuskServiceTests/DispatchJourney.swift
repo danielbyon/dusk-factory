@@ -3981,6 +3981,194 @@ extension DispatchJourney {
 }
 
 extension DispatchJourney {
+    private func recoveryAgreement(_ evidence: String) -> Agreement {
+        Agreement(
+            objective: "Review the assigned target", exclusions: ["No changes"],
+            criteria: ["Record the requested evidence"], evidence: [evidence],
+            decisions: ["Read-only"], unresolvedDecisions: [], responsible: AdmissionFixture.owner)
+    }
+
+    private func recoveryTemplate(
+        _ agreement: Agreement, fixture: AdmissionFixture, selection: Selection
+    ) throws -> WorkOrder {
+        let records = try fixture.records
+        let scope = AssignmentScope(
+            task: UUID(), revision: 1, head: selection.target.head.commit,
+            recipient: agreement.responsible, responsibility: .readOnlyReview,
+            evidence: agreement.evidence)
+        return WorkOrder(
+            history: fixture.fixture.reference.history, operation: UUID(), attempt: UUID(),
+            assignment: UUID(), permission: UUID(), validUntil: 500, project: selection.project,
+            host: selection.target.checkout.host, target: selection.target, scope: scope, agreement: agreement,
+            agreementRevision: 1, taskRevision: 1, selectionRevision: selection.revision,
+            settingsRevision: records.settingsRevision, authorityRevision: records.authorityRevision,
+            routing: try records.project(selection.project).routing, predecessor: nil, retryRevision: nil)
+    }
+
+    private func admitRecoveryTask(
+        _ fixture: AdmissionFixture, selection: Selection, agreement: Agreement
+    ) throws -> ReviewTask {
+        let scope = AdmissionScope(
+            selection: selection.id, revision: selection.revision, head: selection.target.head.commit,
+            agreement: agreement)
+        let permission = try Permission(
+            expected: fixture.expected, scope: scope, validUntil: 500, useLimit: 1)
+        let grant = UUID()
+        #expect(try fixture.submit(.authorizeAdmission(permission), newID: grant).kind == .committed)
+        let admission = try Admission(
+            expected: fixture.expected, selection: selection.id, revision: selection.revision, grant: grant)
+        #expect(try fixture.submit(.admit(admission)).kind == .committed)
+        return try #require(fixture.records.tasks.first { $0.selection == selection.id })
+    }
+
+    private func admitRecoveryTask(
+        _ fixture: AdmissionFixture, number: Int, priority: Int, agreement: Agreement
+    ) throws -> ReviewTask {
+        let candidate = Candidate(
+            item: AdmissionFixture.name + "#\(number)", requirements: [], priority: priority)
+        let choice = try Choice(expected: fixture.expected, project: "review", candidate: candidate)
+        #expect(try fixture.submit(.select(choice)).kind == .committed)
+        let selection = try #require(fixture.records.selections.last)
+        return try admitRecoveryTask(fixture, selection: selection, agreement: agreement)
+    }
+
+    private func recoveryAssignmentPermission(
+        _ fixture: AdmissionFixture, task: ReviewTask
+    ) throws -> Permission<AssignmentScope> {
+        let scope = AssignmentScope(
+            task: task.id, revision: task.revision, head: task.target.head.commit,
+            recipient: task.agreement.responsible, responsibility: .readOnlyReview,
+            evidence: task.agreement.evidence)
+        return try Permission(expected: fixture.expected, scope: scope, validUntil: 500, useLimit: 1)
+    }
+
+    @Test
+    func assignmentChecksMaximumRecoveryHeadroom() throws {
+        let fixture = try AdmissionFixture.scripted()
+        try fixture.register()
+        try fixture.select(Candidate(item: AdmissionFixture.name + "#7", requirements: [], priority: 2))
+        let firstSelection = try fixture.selection
+
+        let smallest = try recoveryTemplate(recoveryAgreement("e"), fixture: fixture, selection: firstSelection)
+        let smallestSize = try smallest.maximumRecoveryStartEnvelopeSize()
+        #expect(smallestSize < Wire.inputLimit)
+        let fittingEvidenceBytes = 1 + (Wire.inputLimit - smallestSize) / 2
+        let fittingAgreement = recoveryAgreement(String(repeating: "e", count: fittingEvidenceBytes))
+        let oversizedAgreement = recoveryAgreement(String(repeating: "e", count: fittingEvidenceBytes + 1))
+        let fittingTemplate = try recoveryTemplate(fittingAgreement, fixture: fixture, selection: firstSelection)
+        let oversizedTemplate = try recoveryTemplate(oversizedAgreement, fixture: fixture, selection: firstSelection)
+        #expect(try fittingTemplate.maximumRecoveryStartEnvelopeSize() <= Wire.inputLimit)
+        #expect(try oversizedTemplate.maximumRecoveryStartEnvelopeSize() > Wire.inputLimit)
+
+        let oversizedTask = try admitRecoveryTask(fixture, selection: firstSelection, agreement: oversizedAgreement)
+        let oversizedPermission = try recoveryAssignmentPermission(fixture, task: oversizedTask)
+        #expect(try Wire.encode(oversizedPermission).count < Wire.inputLimit)
+        let oversizedChange = Change.authorizeAssignment(oversizedPermission)
+        let oversizedGrantID = UUID()
+        let prepared = try fixture.prepare(oversizedChange, newID: oversizedGrantID)
+        let legacyGrant = Grant(
+            id: oversizedGrantID, project: firstSelection.project, issuer: prepared.current.owner,
+            issuedAt: fixture.time, expected: oversizedPermission.expected, validUntil: oversizedPermission.validUntil,
+            useLimit: oversizedPermission.useLimit, scope: .assignment(oversizedPermission.scope), revokedAt: nil)
+        let legacyIntent = Intent(
+            operation: prepared.operation, permission: oversizedGrantID, scope: oversizedPermission.scope,
+            target: oversizedTask.target, agreementRevision: oversizedTask.agreementRevision,
+            preparedAt: fixture.time, delivery: .unsent)
+        let formerlyAdmissibleOrder = prepared.current.startOrder(
+            for: legacyIntent, grant: legacyGrant, scope: oversizedPermission.scope, choice: firstSelection,
+            task: oversizedTask, attempt: oversizedGrantID, authorityRevision: prepared.current.authorityRevision + 1)
+        #expect(try Wire.encode(ReceiverRequest(.start, for: formerlyAdmissibleOrder)).count <= Wire.inputLimit)
+        #expect(try formerlyAdmissibleOrder.maximumRecoveryStartEnvelopeSize() > Wire.inputLimit)
+
+        let beforeRefusal = try fixture.records
+        guard case .recorded(let refusal, _) = try fixture.environment.persist(prepared.decide()) else {
+            throw DuskError.stale
+        }
+        #expect(refusal.kind == .refused)
+        #expect(refusal.message == DuskError.startEnvelopeTooLarge.rawValue)
+        let afterRefusal = try fixture.records
+        #expect(afterRefusal.intents == beforeRefusal.intents)
+        #expect(afterRefusal.uses == beforeRefusal.uses)
+        #expect(afterRefusal.grants == beforeRefusal.grants)
+
+        let middleTask = try admitRecoveryTask(
+            fixture, number: 8, priority: 1, agreement: AdmissionFixture.agreement)
+        let middlePermission = try recoveryAssignmentPermission(fixture, task: middleTask)
+        #expect(try fixture.submit(.authorizeAssignment(middlePermission)).kind == .committed)
+        let middleOperation = try #require(fixture.records.currentIntent(for: middleTask.id)).operation
+
+        let fittingTask = try admitRecoveryTask(fixture, number: 9, priority: 0, agreement: fittingAgreement)
+        let fittingPermission = try recoveryAssignmentPermission(fixture, task: fittingTask)
+        let fittingOperation = UUID()
+        let fittingPrepared = try fixture.prepare(.authorizeAssignment(fittingPermission), newID: fittingOperation)
+        let fittingIntent = Intent(
+            operation: fittingPrepared.operation, permission: fittingOperation, scope: fittingPermission.scope,
+            target: fittingTask.target, agreementRevision: fittingTask.agreementRevision,
+            preparedAt: fixture.time, delivery: .unsent)
+        let fittingGrant = Grant(
+            id: fittingOperation, project: fittingTask.effectiveSettings.id, issuer: fittingPrepared.current.owner,
+            issuedAt: fixture.time, expected: fittingPermission.expected, validUntil: fittingPermission.validUntil,
+            useLimit: fittingPermission.useLimit, scope: .assignment(fittingPermission.scope), revokedAt: nil)
+        let fittingOrder = fittingPrepared.current.startOrder(
+            for: fittingIntent, grant: fittingGrant, scope: fittingPermission.scope,
+            choice: try fittingPrepared.current.selection(fittingTask.selection), task: fittingTask,
+            attempt: fittingOperation, authorityRevision: fittingPrepared.current.authorityRevision + 1)
+        #expect(try fittingOrder.maximumRecoveryStartEnvelopeSize() <= Wire.inputLimit)
+        guard case .recorded(let accepted, _) = try fixture.environment.persist(fittingPrepared.decide()) else {
+            throw DuskError.stale
+        }
+        #expect(accepted.kind == .committed)
+        let fittingIntentID = try #require(fixture.records.currentIntent(for: fittingTask.id)).operation
+
+        // Seed the persisted row shape that the former exact-size check admitted.
+        // Bind it to the fixture's current revisions so headroom is the reason it is skipped.
+        let queuedPermission = try recoveryAssignmentPermission(fixture, task: oversizedTask)
+        let queuedGrantID = UUID()
+        let queuedPrepared = try fixture.prepare(.authorizeAssignment(queuedPermission), newID: queuedGrantID)
+        let queuedGrant = Grant(
+            id: queuedGrantID, project: oversizedTask.effectiveSettings.id, issuer: queuedPrepared.current.owner,
+            issuedAt: fixture.time, expected: queuedPermission.expected, validUntil: queuedPermission.validUntil,
+            useLimit: queuedPermission.useLimit, scope: .assignment(queuedPermission.scope), revokedAt: nil)
+        let queuedIntent = Intent(
+            operation: queuedPrepared.operation, permission: queuedGrantID, scope: queuedPermission.scope,
+            target: oversizedTask.target, agreementRevision: oversizedTask.agreementRevision,
+            preparedAt: fixture.time, delivery: .unsent)
+        let queuedOrder = queuedPrepared.current.startOrder(
+            for: queuedIntent, grant: queuedGrant, scope: queuedPermission.scope,
+            choice: try queuedPrepared.current.selection(oversizedTask.selection), task: oversizedTask,
+            attempt: queuedGrantID, authorityRevision: queuedPrepared.current.authorityRevision + 1)
+        #expect(try Wire.encode(ReceiverRequest(.start, for: queuedOrder)).count <= Wire.inputLimit)
+        #expect(try queuedOrder.maximumRecoveryStartEnvelopeSize() > Wire.inputLimit)
+        let queuedUse = GrantUse(grant: queuedGrantID, operation: queuedIntent.operation, at: fixture.time)
+        try fixture.portfolio.database.write { db in
+            try db.execute(sql: "INSERT INTO grants VALUES (?, ?, ?)", arguments: [
+                queuedGrant.id.uuidString, queuedGrant.project, try Wire.encode(queuedGrant)])
+            try db.execute(sql: "INSERT INTO grantUses VALUES (?, ?, ?)", arguments: [
+                queuedUse.grant.uuidString, queuedUse.operation.uuidString, try Wire.encode(queuedUse)])
+            try db.execute(sql: "INSERT INTO outbox VALUES (?, ?, ?, ?)", arguments: [
+                queuedIntent.operation.uuidString, queuedIntent.scope.task.uuidString,
+                queuedIntent.permission.uuidString, try Wire.encode(queuedIntent)])
+            try db.execute(sql: "INSERT INTO operations(operation, task, eligibleSince) VALUES (?, ?, ?)",
+                           arguments: [queuedIntent.operation.uuidString, queuedIntent.scope.task.uuidString,
+                                       fixture.time])
+        }
+        let legacy = try fixture.records
+        #expect(legacy.dispatchAllowed(queuedIntent.operation, at: fixture.time))
+        #expect(legacy.dispatch.canStart(queuedIntent.operation, at: fixture.time))
+        #expect(try OperationInspection(legacy, operation: queuedIntent.operation, at: fixture.time).eligible == false)
+        #expect(try OperationInspection(legacy, operation: middleOperation, at: fixture.time).eligible)
+        let planned = try legacy.nextClaim(at: fixture.time, id: UUID(), capacity: 1, supports: { _ in true })
+        let plan = try #require(planned)
+        #expect(plan.attempt.operation == middleOperation)
+        #expect(plan.attempt.operation != fittingIntentID)
+        #expect(legacy.uses.filter { $0.grant == queuedGrantID } == [queuedUse])
+        #expect(!legacy.dispatch.attempts.contains { $0.operation == queuedIntent.operation })
+        #expect(legacy.dispatch.attempts.isEmpty)
+        #expect(legacy.dispatch.reservations.isEmpty)
+    }
+}
+
+extension DispatchJourney {
     @Test(.serialized, arguments: [EffectObservation.Effect.absent, .ambiguous, .unknown, .partial, .verified, .duplicate],
           [EffectObservation.Writers.clear, .isolated])
     func onlyAbsenceKeepsAnExcludedPredecessorEligible(_ effect: EffectObservation.Effect,
