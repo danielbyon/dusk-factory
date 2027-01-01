@@ -8,9 +8,7 @@ public enum ServiceMain {
     /// paused-start request so a restart can recover its original receipt.
     package static func foreground(_ arguments: [String]) async throws -> Int32 {
         if arguments.isEmpty {
-            guard LoginSetup.mac.status() != .unavailable else { throw DuskError.invalidInput }
-            guard let reference = try LoginSetup.mac.launch() else { return 0 }
-            return try await ServiceSupervisor().run(.init(reference: reference, pauseRequest: nil), login: .mac)
+            return try await ServiceSupervisor().run(nil, login: .mac)
         }
         if arguments.first == "start" {
             guard arguments.count == 3 || arguments.count == 4 && arguments[3] == "--paused",

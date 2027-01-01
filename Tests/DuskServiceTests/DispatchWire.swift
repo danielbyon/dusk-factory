@@ -280,6 +280,41 @@ import Testing
         #expect(count == body.count + 1 && bytes == body + Data([10]))
     }
 
+    @Test func nonblockingFrameWriteAdvancesOnlyThroughAcceptedBytes() throws {
+        let frame = Data("inspection\n".utf8)
+        var requested = [Int]()
+        var received = Data()
+        try LocalReceiver.sendFrame(frame) { pointer, remaining in
+            let count = requested.isEmpty ? 3 : remaining
+            requested.append(remaining)
+            received.append(Data(bytes: pointer, count: count))
+            return count
+        }
+        #expect(requested == [frame.count, frame.count - 3])
+        #expect(received == frame)
+
+        var fullWrites = 0
+        try LocalReceiver.sendFrame(frame) { pointer, remaining in
+            fullWrites += 1
+            #expect(Data(bytes: pointer, count: remaining) == frame)
+            return remaining
+        }
+        #expect(fullWrites == 1)
+    }
+
+    @Test(arguments: [0, -1, 100])
+    func nonblockingFrameWriteStopsWhenSendCannotAdvance(_ result: Int) throws {
+        let frame = Data("inspection\n".utf8)
+        var calls = 0
+        #expect(throws: DuskError.uncertain) {
+            try LocalReceiver.sendFrame(frame) { _, _ in
+                calls += 1
+                return result
+            }
+        }
+        #expect(calls == 1)
+    }
+
     @Test func onlyTheBoundMajorCapabilitiesAndInstructionsCanStart() throws {
         let f = try AdmissionFixture()
         try f.admit()

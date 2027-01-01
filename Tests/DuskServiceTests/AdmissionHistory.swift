@@ -269,6 +269,38 @@ extension DispatchTransactions {
             try #require(f.records.selections.isEmpty)
         }
     }
+
+    enum PausedSelection: CaseIterable { case direct, delegated }
+
+    @Test(arguments: PausedSelection.allCases)
+    func pauseRestrictsDelegatedSelectionButAllowsDirectSelection(_ path: PausedSelection) throws {
+        try checkAdmissionHistory("selection while paused: \(path)") { f in
+            try f.register()
+            let grant = path == .delegated ? try f.delegate([AdmissionFixture.item]) : nil
+            try #require(f.submit(.pause).kind == .committed)
+
+            let reply: Reply
+            if let grant {
+                reply = try f.submit(f.delegated(grant))
+            } else {
+                let choice = try Choice(expected: f.expected, project: "review", candidate: AdmissionFixture.item)
+                reply = try f.submit(.select(choice))
+            }
+
+            let paused = try f.records
+            #expect(paused.paused)
+            #expect(paused.uses.isEmpty)
+            if path == .direct {
+                #expect(reply.kind == .committed)
+                #expect(paused.selections.count == 1)
+            } else {
+                #expect(reply.kind == .refused)
+                #expect(paused.selections.isEmpty)
+            }
+            try #require(f.submit(.resume(f.expected)).kind == .committed)
+            #expect(!(try f.records).paused)
+        }
+    }
 }
 
 extension DispatchTransactions {

@@ -43,6 +43,8 @@ An interrupted receipt may omit the blocker listing or the failed checkout's ord
 
 Dusk checks the authority in effect when discovery began. For a delegated selection, Dusk matches each lookup to the candidates eligible at that revision. It checks both the permission named in the request and the permission charged. Revoking an unrelated permission leaves the lookup order unchanged. A grant can expire before the writer commits, even if the portfolio revision stays the same. The refused request can still reveal a blocker. Repeating an accepted admission with its original grant returns the same task without another use.
 
+A direct selection can commit while the portfolio is paused. A delegated selection is refused until the portfolio resumes.
+
 When reopening the portfolio, Dusk checks the original terms and the order of eligible candidates. If two reads of the same blocker disagree about whether it is open, Dusk skips the disputed candidate. An independent candidate can still qualify. A later amendment cannot explain a missing check at selection. Admission permission applies to the revision left by the refresh that issued it.
 
 Notification, startup and periodic checks use the same claim transaction. At equal priority, the longest continuously eligible operation goes first. Waiting for a slot or checkout keeps that position. If an operation needs a new permit, its wait starts when it becomes eligible again.
@@ -113,7 +115,9 @@ Only macOS can enable login startup. Importing a portfolio cannot register it. I
 
 Manual and login starts use the same supervisor. It waits for its own child to exit before restarting it after an unexpected signal. Ctrl+C and SIGTERM ask the child to drain and end supervision. A rejected start ends with the child's status. A missing response never triggers takeover.
 
-Manual startup works with login disabled. A paused start keeps its original request ID across recovery. If the receipt already exists, recovery leaves the current pause decision alone. For login startup, the supervisor checks that registration is still enabled and the portfolio reference still matches before each launch.
+Login startup reads registration and the saved portfolio reference under the supervisor's lock. Lock contention uses the supervisor's cancellable retry. Pending, unavailable, or malformed state prevents launch; disabled or approval-required registration starts no child.
+
+Manual startup works with login disabled. A paused start keeps its original request ID across recovery. If the receipt already exists, recovery leaves the current pause decision alone. Before each login launch, the supervisor confirms registration is still enabled and the saved portfolio reference still matches.
 
 To request idle sleep prevention, set `preventIdleSleep` to true in the portfolio settings document and apply the change. The default is off. The service checks for current activity and external power, releases its request when either ends or the setting is disabled, and releases it on exit. Display sleep and explicit sleep remain available. No wake is scheduled.
 

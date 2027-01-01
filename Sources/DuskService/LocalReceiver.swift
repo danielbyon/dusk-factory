@@ -56,12 +56,24 @@ final class LocalReceiver: Sendable {
     private func send(_ input: Data) throws {
         guard input.count <= Wire.inputLimit else { throw DuskError.invalidInput }
         let frame = input + Data([10])
-        // A short send is uncertain. Never restart the frame or wait for a
-        // reply inside the service's initiation boundary.
-        let sent = frame.withUnsafeBytes {
-            Darwin.send(descriptor, $0.baseAddress, $0.count, MSG_DONTWAIT)
+        try Self.sendFrame(frame) { bytes, count in
+            Darwin.send(descriptor, bytes, count, MSG_DONTWAIT)
         }
-        guard sent == frame.count else { throw DuskError.uncertain }
+    }
+
+    /// Advances through bytes accepted by one nonblocking connection. A short
+    /// positive write sends only its suffix; errors and no progress stay uncertain.
+    static func sendFrame(_ frame: Data, using send: (UnsafeRawPointer, Int) -> Int) throws {
+        try frame.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { throw DuskError.uncertain }
+            var offset = 0
+            while offset < bytes.count {
+                let remaining = bytes.count - offset
+                let count = send(base.advanced(by: offset), remaining)
+                guard count > 0, count <= remaining else { throw DuskError.uncertain }
+                offset += count
+            }
+        }
     }
 
     private func receive() throws -> Data {

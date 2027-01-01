@@ -34,6 +34,8 @@ python3 -I -B Qualification/driver.py --host "$HOST" --products "$PRODUCTS" \
 
 The driver refuses automation and concurrent use. It claims one case directory exclusively before launching children. A missing result, failed observation or changed input blocks the remaining campaign. Stop and keep the evidence. Do not rerun a case or remove a claim to start over.
 
+Each case keeps `claim.json` as its reservation authorization, `inputs.json` as the inspectable candidate input manifest, and `armed.json` as the runtime handoff read by the participant and service host. The same local driver produces these records, so they serve different roles but are not independent attestations. The outer evidence seal can detect later edits only when its expected digest is preserved separately.
+
 1. **Uninterrupted control.** Run `baseline` first. Require one send, durable acceptance, turn submission, launch, invocation, append, child exit and verified result.
 2. **Duplicate controls.** `duplicate-turn` submits twice after one acceptance. `duplicate-invocation` launches twice within one submission. Both deliberately bypass receiver deduplication, and each requires two independently counted appends.
 3. **Lost results.** `lost-visible` withholds the first completed append reply. The observer can see the effect. `lost-ambiguous` conceals that effect until a separate retry permission has been consumed and the second append is visible. Require one operation, two attempts and disclosure of possible and confirmed duplication.

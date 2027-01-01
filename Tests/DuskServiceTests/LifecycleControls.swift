@@ -12,6 +12,10 @@ import os
         case corrupt
         case changed
         case disabled
+        case startupPending
+        case startupCorrupt
+        case startupUnavailable
+        case startupDisabled
     }
 
     @Test func disabledRegistrationAfterReturnKeepsThePreviousSelection() throws {
@@ -229,7 +233,8 @@ import os
     }
 
     @Test(.serialized, arguments: [
-        RecoveryRegistrationChange.contention, .pending, .corrupt, .changed, .disabled
+        RecoveryRegistrationChange.contention, .pending, .corrupt, .changed, .disabled,
+        .startupPending, .startupCorrupt, .startupUnavailable, .startupDisabled
     ])
     @MainActor func supervisorRetriesOnlyTransientLoginLockContention(
         _ change: RecoveryRegistrationChange
@@ -248,6 +253,25 @@ import os
         let starts = OSAllocatedUnfairLock(initialState: 0)
         let delays = OSAllocatedUnfairLock(initialState: 0)
         let heldDescriptor = OSAllocatedUnfairLock(initialState: Int32(-1))
+        if change == .contention {
+            let descriptor = try FileIdentity.openPrivate(directory + "/login.lock", flags: O_RDWR | O_NONBLOCK)
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                close(descriptor)
+                throw DuskError.loginUnavailable
+            }
+            heldDescriptor.withLock { $0 = descriptor }
+        } else if change == .startupPending {
+            let descriptor = try FileIdentity.openPrivate(
+                directory + "/login.json.pending", flags: O_CREAT | O_EXCL | O_WRONLY)
+            close(descriptor)
+        } else if change == .startupCorrupt {
+            try Data("not a portfolio reference".utf8)
+                .write(to: URL(fileURLWithPath: directory + "/login.json"), options: [])
+        } else if change == .startupUnavailable {
+            registration.withLock { $0 = .unavailable }
+        } else if change == .startupDisabled {
+            registration.withLock { $0 = .disabled }
+        }
         defer {
             let descriptor = heldDescriptor.withLock { $0 }
             if descriptor >= 0 {
@@ -259,7 +283,11 @@ import os
         var result: Int32?
         var failure: String?
         do {
-            result = try await ServiceSupervisor().supervise(launch, login: login) { child in
+            let initial: ServiceSupervisor.Launch? = switch change {
+            case .contention, .startupPending, .startupCorrupt, .startupUnavailable, .startupDisabled: nil
+            default: launch
+            }
+            result = try await ServiceSupervisor().supervise(initial, login: login) { child in
                 #expect(child.reference == launch.reference)
                 let count = starts.withLock { value in value += 1; return value }
                 return count == 1 ? .signal(SIGABRT) : .exit(0)
@@ -268,6 +296,11 @@ import os
                 switch change {
                 case .contention:
                     if count == 1 {
+                        let descriptor = heldDescriptor.withLock { value in let saved = value; value = -1; return saved }
+                        guard descriptor >= 0 else { throw DuskError.unsafePath }
+                        _ = flock(descriptor, LOCK_UN)
+                        close(descriptor)
+                    } else if count == 2 {
                         let descriptor = try FileIdentity.openPrivate(
                             directory + "/login.lock", flags: O_RDWR | O_NONBLOCK)
                         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
@@ -275,8 +308,7 @@ import os
                             throw DuskError.loginUnavailable
                         }
                         heldDescriptor.withLock { $0 = descriptor }
-                        #expect(throws: DuskError.loginUnavailable) { try login.launch() }
-                    } else if count == 2 {
+                    } else if count == 3 {
                         let descriptor = heldDescriptor.withLock { value in
                             let saved = value
                             value = -1
@@ -308,6 +340,9 @@ import os
                 case .disabled:
                     guard count == 1 else { throw DuskError.held }
                     registration.withLock { $0 = .disabled }
+                case .startupPending, .startupCorrupt, .startupUnavailable, .startupDisabled:
+                    Issue.record("Initial login rejection must not retry")
+                    throw DuskError.held
                 }
             }
         } catch let error as DuskError {
@@ -319,7 +354,7 @@ import os
             #expect(failure == nil)
             #expect(result == 0)
             #expect(starts.withLock { $0 } == 2)
-            #expect(delays.withLock { $0 } == 2)
+            #expect(delays.withLock { $0 } == 3)
         case .pending:
             #expect(failure == DuskError.loginUnavailable.rawValue)
             #expect(starts.withLock { $0 } == 1)
@@ -338,6 +373,19 @@ import os
             #expect(result == 0)
             #expect(starts.withLock { $0 } == 1)
             #expect(delays.withLock { $0 } == 1)
+        case .startupPending, .startupUnavailable:
+            #expect(failure == DuskError.invalidInput.rawValue)
+            #expect(starts.withLock { $0 } == 0)
+            #expect(delays.withLock { $0 } == 0)
+        case .startupCorrupt:
+            #expect(failure == DuskError.invalidInput.rawValue)
+            #expect(starts.withLock { $0 } == 0)
+            #expect(delays.withLock { $0 } == 0)
+        case .startupDisabled:
+            #expect(failure == nil)
+            #expect(result == 0)
+            #expect(starts.withLock { $0 } == 0)
+            #expect(delays.withLock { $0 } == 0)
         }
     }
 

@@ -121,6 +121,22 @@ struct LoginSetup: Sendable {
         }
     }
 
+    func initialLaunchForSupervision() throws -> PortfolioReference? {
+        // Unbundled setup is unavailable before any login state can be read.
+        guard directory != nil else { throw DuskError.invalidInput }
+        return try locked { path -> PortfolioReference? in
+            let status = registration()
+            let pending: FileIdentity?
+            do { pending = try existing(path + ".pending") }
+            catch { throw DuskError.invalidInput }
+            guard pending == nil else { throw DuskError.invalidInput }
+            guard status != .unavailable else { throw DuskError.invalidInput }
+            guard status == .enabled else { return nil }
+            try FileIdentity.check(path)
+            return try Wire.decode(PortfolioReference.self, from: FileIdentity.document(path))
+        }
+    }
+
     private static var bundled: Bool {
         let main = Bundle.main
         return main.bundleURL.pathExtension == "app" && main.bundleIdentifier == "org.dusk-factory.service"
@@ -179,22 +195,42 @@ final class ServiceSupervisor {
         if number == SIGINT { child.interrupt() } else { child.terminate() }
     }
 
+    private func waitForRetry(_ delay: @escaping @Sendable () async throws -> Void) async throws -> Bool {
+        guard !stopping else { return false }
+        let wait = Task { try await delay() }
+        backoff = wait
+        defer { backoff = nil }
+        do {
+            try await wait.value
+            return !stopping
+        } catch is CancellationError where stopping {
+            return false
+        }
+    }
+
     func supervise(
-        _ launch: Launch, login: LoginSetup?,
+        _ initialLaunch: Launch?, login: LoginSetup?,
         start: (Launch) async throws -> End,
         delay: @escaping @Sendable () async throws -> Void
     ) async throws -> Int32 {
+        var launch = initialLaunch
         while !stopping {
+            if launch == nil {
+                guard let login else { throw DuskError.invalidInput }
+                do {
+                    guard let reference = try login.initialLaunchForSupervision() else { return 0 }
+                    launch = Launch(reference: reference, pauseRequest: nil)
+                } catch is LoginSetup.LockContention {
+                    guard try await waitForRetry(delay) else { return 0 }
+                    continue
+                }
+            }
+            guard let launch else { return 0 }
             if let login {
                 do {
                     if try login.launchForSupervision() != launch.reference { break }
                 } catch is LoginSetup.LockContention {
-                    guard !stopping else { return 0 }
-                    let wait = Task { try await delay() }
-                    backoff = wait
-                    do { try await wait.value }
-                    catch is CancellationError where stopping { return 0 }
-                    backoff = nil
+                    guard try await waitForRetry(delay) else { return 0 }
                     continue
                 }
             }
@@ -202,18 +238,13 @@ final class ServiceSupervisor {
             case let .exit(status): return status
             case .signal(SIGTERM), .signal(SIGINT): return 0
             case .signal:
-                guard !stopping else { break }
-                let wait = Task { try await delay() }
-                backoff = wait
-                do { try await wait.value }
-                catch is CancellationError where stopping { return 0 }
-                backoff = nil
+                guard try await waitForRetry(delay) else { break }
             }
         }
         return 0
     }
 
-    func run(_ launch: Launch, login: LoginSetup?) async throws -> Int32 {
+    func run(_ launch: Launch?, login: LoginSetup?) async throws -> Int32 {
         @Dependency(\.continuousClock) var clock
         let signals = [SIGINT, SIGTERM].map { number in
             signal(number, dispatchSignalNoOp)

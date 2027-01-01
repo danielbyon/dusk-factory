@@ -550,7 +550,6 @@ enum Receipts {
 
         private func sourceProject(_ id: String, at source: Int, records: Records) -> Project? {
             guard sources.indices.contains(source - 1), sourceProjects.indices.contains(source - 1),
-                  sourcePaused.indices.contains(source - 1), !sourcePaused[source - 1],
                   let repository = sourceProjects[source - 1][id],
                   let project = records.projects.first(where: { $0.id == id }),
                   project.repository.name == repository else { return nil }
@@ -562,6 +561,7 @@ enum Receipts {
         ) -> [Candidate]? {
             if let direct = order.candidate { return [direct] }
             guard sources.indices.contains(source - 1),
+                  sourcePaused.indices.contains(source - 1), !sourcePaused[source - 1],
                   sourceProject(order.project, at: source, records: records) != nil,
                   let grant = records.grants.first(where: { $0.id == order.grant }),
                   issued.contains(grant.id), grant.project == order.project,
@@ -910,6 +910,10 @@ enum Receipts {
             if case .select(let order) = command, !unobservedSelectionRefusal {
                 guard let project = sourceProject(order.project, at: evidence.sourceRevision, records: records)
                 else { throw DuskError.incompatible }
+                if order.grant != nil {
+                    guard sourcePaused.indices.contains(evidence.sourceRevision - 1),
+                          !sourcePaused[evidence.sourceRevision - 1] else { throw DuskError.incompatible }
+                }
                 if evidence.observations.isEmpty, evidence.interruptedIssues?.isEmpty != false,
                    evidence.gap != nil, designation(nominated, at: 0) == nil {
                     throw DuskError.incompatible
