@@ -3965,6 +3965,107 @@ extension DispatchJourney {
 }
 
 extension DispatchJourney {
+    /// Check the receiver's encoded start request before saving an assignment that cannot fit it.
+    @Test(.serialized, arguments: [1_000, 140_000])
+    func assignmentChecksTheSerializedStartBeforeClaimingWork(_ evidenceBytes: Int) throws {
+        let f = try AdmissionFixture.scripted()
+        try f.register()
+        try f.select()
+
+        let evidence = String(repeating: "e", count: evidenceBytes)
+        let selection = try f.selection
+        let agreement = Agreement(
+            objective: "Review the assigned target", exclusions: ["No changes"],
+            criteria: ["Record the requested evidence"], evidence: [evidence],
+            decisions: ["Read-only"], unresolvedDecisions: [], responsible: AdmissionFixture.owner)
+        let admissionScope = AdmissionScope(
+            selection: selection.id, revision: selection.revision, head: selection.target.head.commit,
+            agreement: agreement)
+        let admissionPermission = try Permission(
+            expected: f.expected, scope: admissionScope, validUntil: 500, useLimit: 1)
+        #expect(try Wire.encode(admissionPermission).count < Wire.inputLimit)
+
+        let admissionGrant = UUID()
+        #expect(try f.submit(.authorizeAdmission(admissionPermission), newID: admissionGrant).kind == .committed)
+        let admission = try Admission(
+            expected: f.expected, selection: selection.id, revision: selection.revision, grant: admissionGrant)
+        #expect(try f.submit(.admit(admission)).kind == .committed)
+
+        let change = try f.assignment(evidence: [evidence])
+        guard case .authorizeAssignment(let assignmentPermission) = change else {
+            Issue.record("The fixture did not create an assignment permission.")
+            return
+        }
+        #expect(try Wire.encode(assignmentPermission).count < Wire.inputLimit)
+
+        let assignmentID = UUID()
+        let prepared = try f.prepare(change, newID: assignmentID)
+        let task = try prepared.current.task(assignmentPermission.scope.task)
+        let currentSelection = try prepared.current.selection(task.selection)
+        let predictedOrder = WorkOrder(
+            history: prepared.current.history, operation: prepared.operation, attempt: assignmentID,
+            assignment: assignmentID, permission: assignmentID, validUntil: assignmentPermission.validUntil,
+            project: currentSelection.project, host: task.target.checkout.host, target: task.target,
+            scope: assignmentPermission.scope, agreement: task.agreement,
+            agreementRevision: task.agreementRevision, taskRevision: task.revision,
+            selectionRevision: currentSelection.revision, settingsRevision: prepared.current.settingsRevision,
+            authorityRevision: prepared.current.authorityRevision + 1,
+            routing: task.effectiveSettings.routing, predecessor: nil, retryRevision: nil)
+        let predictedStart = try Wire.encode(ReceiverRequest(.start, for: predictedOrder))
+        let beforeAssignment = try f.records
+        guard case .recorded(let reply, _) = try f.environment.persist(prepared.decide()) else {
+            throw DuskError.stale
+        }
+
+        if evidenceBytes == 140_000 {
+            #expect(predictedStart.count > Wire.inputLimit)
+            let projected = DispatchPlan(
+                source: beforeAssignment.revision,
+                attempt: Attempt(order: predictedOrder, claimedAt: f.time, slot: 0))
+            #expect(throws: DuskError.startEnvelopeTooLarge) { _ = try Peer().effects(f).start(projected) }
+            if reply.kind == .committed {
+                let facts = try f.records
+                let plan = try #require(try facts.nextClaim(
+                    at: f.time, id: assignmentID, capacity: 1, supports: { _ in true }))
+                #expect(plan.attempt.order == predictedOrder)
+                let peer = Peer()
+                do {
+                    _ = try peer.effects(f).start(plan)
+                    Issue.record("An oversized start request reached the peer.")
+                } catch DuskError.startEnvelopeTooLarge {
+                    let unclaimed = try f.records
+                    #expect(unclaimed.dispatch.latest(plan.attempt.operation) == nil)
+                    #expect(unclaimed.dispatch.reservations.isEmpty)
+                } catch DuskError.invalidInput {
+                    let claimed = try f.records
+                    #expect(claimed.dispatch.latest(plan.attempt.operation)?.id == plan.attempt.id)
+                    #expect(!claimed.dispatch.reservations.isEmpty)
+                } catch {
+                    Issue.record("The start failed for an unexpected reason: \(error)")
+                }
+            }
+            #expect(reply.kind == .refused)
+            #expect(reply.message == DuskError.startEnvelopeTooLarge.rawValue)
+            let after = try f.records
+            #expect(after.intents == beforeAssignment.intents)
+            #expect(after.uses == beforeAssignment.uses)
+            #expect(after.dispatch.attempts == beforeAssignment.dispatch.attempts)
+            #expect(after.dispatch.reservations == beforeAssignment.dispatch.reservations)
+        } else {
+            #expect(reply.kind == .committed)
+            #expect(predictedStart.count <= Wire.inputLimit)
+            let facts = try f.records
+            let plan = try #require(try facts.nextClaim(
+                at: f.time, id: assignmentID, capacity: 1, supports: { _ in true }))
+            #expect(plan.attempt.order == predictedOrder)
+            let peer = Peer()
+            _ = try peer.effects(f).start(plan)
+            #expect(peer.requests.withLock { $0.map(\.action) } == [.start])
+        }
+    }
+}
+
+extension DispatchJourney {
     @Test(.serialized, arguments: [EffectObservation.Effect.absent, .ambiguous, .unknown, .partial, .verified, .duplicate],
           [EffectObservation.Writers.clear, .isolated])
     func onlyAbsenceKeepsAnExcludedPredecessorEligible(_ effect: EffectObservation.Effect,

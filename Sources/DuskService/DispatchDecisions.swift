@@ -9,6 +9,24 @@ struct DispatchPlan: Equatable, Sendable {
 }
 
 extension Records {
+    /// Build the same start order for assignment checks and later dispatch.
+    func startOrder(
+        for intent: Intent, grant: Grant, scope: AssignmentScope, choice: Selection, task: ReviewTask,
+        attempt: UUID, authorityRevision: Int
+    ) -> WorkOrder {
+        let prior = dispatch.latest(intent.operation)
+        let retry = prior.flatMap { dispatch.retries[$0.id] }
+        return WorkOrder(
+            history: history, operation: intent.operation, attempt: attempt,
+            assignment: intent.permission, permission: grant.id,
+            validUntil: min(grant.validUntil, retry?.permission.validUntil ?? grant.validUntil),
+            project: choice.project, host: task.target.checkout.host, target: task.target,
+            scope: scope, agreement: task.agreement, agreementRevision: task.agreementRevision,
+            taskRevision: task.revision, selectionRevision: choice.revision, settingsRevision: settingsRevision,
+            authorityRevision: authorityRevision, routing: task.effectiveSettings.routing,
+            predecessor: prior?.id, retryRevision: retry?.revision)
+    }
+
     func nextClaim(
         at time: Int64, id: UUID, capacity: Int, excluding blocked: Set<UUID> = [],
         avoiding writers: Set<String> = [], supports: (Intent) -> Bool
@@ -33,19 +51,11 @@ extension Records {
         }
         let disputed = dispatch.disputedWriterKeys.union(writers)
         for (intent, choice) in candidates {
-            let prior = dispatch.latest(intent.operation)
-            let retry = prior.flatMap { dispatch.retries[$0.id] }
             guard let grant = binding(intent), case .assignment(let scope) = grant.scope else { continue }
             let task = try task(intent.scope.task)
-            let order = WorkOrder(
-                history: history, operation: intent.operation, attempt: id,
-                assignment: intent.permission, permission: grant.id,
-                validUntil: min(grant.validUntil, retry?.permission.validUntil ?? grant.validUntil),
-                project: choice.project, host: task.target.checkout.host, target: task.target,
-                scope: scope, agreement: task.agreement, agreementRevision: task.agreementRevision,
-                taskRevision: task.revision, selectionRevision: choice.revision, settingsRevision: settingsRevision,
-                authorityRevision: authorityRevision, routing: task.effectiveSettings.routing,
-                predecessor: prior?.id, retryRevision: retry?.revision)
+            let order = startOrder(
+                for: intent, grant: grant, scope: scope, choice: choice, task: task,
+                attempt: id, authorityRevision: authorityRevision)
             try order.validate()
             guard order.writerKeys.allSatisfy({ dispatch.reservations[$0] == nil && !disputed.contains($0) })
             else { continue }

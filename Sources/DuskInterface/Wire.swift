@@ -17,6 +17,7 @@ package struct PortfolioReference: Codable, Sendable, Equatable {
 package enum DuskError: String, Error, Codable, Sendable {
     case loginUnavailable = "Login startup unavailable. Use the signed Dusk Factory app and check Login Items in System Settings."
     case invalidInput = "Invalid or unsupported input. Check the command and its fields."
+    case startEnvelopeTooLarge = "The serialized start request exceeds the receiver input limit. Shorten the agreement evidence before admitting work."
     case unsafePath = "Check the canonical path, file type, owner and private permissions."
     case busy = "Another service owns this portfolio. Inspect that service before retrying."
     case incompatible = "The portfolio or migration history is incompatible. Preserve the original files."

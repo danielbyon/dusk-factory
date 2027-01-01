@@ -17,6 +17,12 @@ struct ExecutionClient: Sendable {
     let connect: @Sendable (WorkOrder) throws -> Connection
     let observe: @Sendable (WorkOrder) throws -> EffectObservation
 
+    /// Measure the exact start request without opening a receiver connection.
+    func validateStartEnvelope(for attempt: Attempt) throws {
+        let request = try ReceiverRequest(.start, for: attempt.order, through: attempt.acknowledged)
+        guard try Wire.encode(request).count <= Wire.inputLimit else { throw DuskError.startEnvelopeTooLarge }
+    }
+
     func prepare(_ action: ReceiverRequest.Action, for attempt: Attempt) throws -> (Connection, Data) {
         let connection = try connect(attempt.order)
         // Choose inspection before sending. A transport failure cannot tell
@@ -27,7 +33,9 @@ struct ExecutionClient: Sendable {
         let request = try ReceiverRequest(inspectOnly ? .inspect : action, for: attempt.order, through: attempt.acknowledged)
         try request.validate(connection.capabilities, order: attempt.order)
         let data = try Wire.encode(request)
-        guard data.count <= Wire.inputLimit else { throw DuskError.invalidInput }
+        guard data.count <= Wire.inputLimit else {
+            throw request.action == .start ? DuskError.startEnvelopeTooLarge : DuskError.invalidInput
+        }
         return (connection, data)
     }
 }
@@ -79,6 +87,7 @@ struct DispatchEffects: Sendable {
     let uuid: UUIDGenerator
 
     func start(_ plan: DispatchPlan, trigger: DiscoveryTrigger? = nil) throws -> Records {
+        try client.validateStartEnvelope(for: plan.attempt)
         if let trigger {
             try observer.reached(.preparedClaim(trigger, revision: plan.source), plan.attempt.operation, plan.attempt.id)
         }

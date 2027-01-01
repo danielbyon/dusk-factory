@@ -112,14 +112,28 @@ private extension Proposal {
     }
 
     mutating func grant<T>(_ request: Permission<T>, project: String, scope: Scope) throws {
-        guard request.useLimit > 0, request.validUntil > input.time,
-              !facts.isRestricted(scope, project: project) else { throw DuskError.authority }
-        permission = Grant(
-            id: input.newID, project: project, issuer: input.instruction.caller, issuedAt: input.time,
-            expected: request.expected, validUntil: request.validUntil, useLimit: request.useLimit,
-            scope: scope)
+        permission = try proposedGrant(request, project: project, scope: scope)
         reference = input.newID.uuidString
         message = "Permission recorded."
+    }
+
+    private func proposedGrant<T>(_ request: Permission<T>, project: String, scope: Scope) throws -> Grant {
+        guard request.useLimit > 0, request.validUntil > input.time,
+              !facts.isRestricted(scope, project: project) else { throw DuskError.authority }
+        return Grant(
+            id: input.newID, project: project, issuer: input.instruction.caller, issuedAt: input.time,
+            expected: request.expected, validUntil: request.validUntil, useLimit: request.useLimit, scope: scope)
+    }
+
+    /// Check the exact receiver request before this assignment can create an intent.
+    private func validateStartEnvelope(
+        intent: Intent, grant: Grant, scope: AssignmentScope, choice: Selection, task: ReviewTask
+    ) throws {
+        let order = facts.startOrder(
+            for: intent, grant: grant, scope: scope, choice: choice, task: task,
+            attempt: input.newID, authorityRevision: facts.authorityRevision + 1)
+        let request = try ReceiverRequest(.start, for: order)
+        guard try Wire.encode(request).count <= Wire.inputLimit else { throw DuskError.startEnvelopeTooLarge }
     }
 
     // An expired request or an interrupted final lookup can still leave two
@@ -277,18 +291,23 @@ private extension Proposal {
                   original.scope.sameEffect(as: scope), original.target == task.target,
                   original.agreementRevision == task.agreementRevision, facts.dispatch.provenUnsent(id),
                   !facts.dispatch.stopped.contains(id) else { throw DuskError.held }
+            let permission = try proposedGrant(request, project: choice.project, scope: .assignment(scope))
+            try validateStartEnvelope(intent: original, grant: permission, scope: scope, choice: choice, task: task)
             try grant(request, project: choice.project, scope: .assignment(scope))
             use = GrantUse(grant: input.newID, operation: id, at: input.time)
             reference = id.uuidString
             message = "Assignment authorized and recorded. No worker was started."
             return
         }
+        let proposed = Intent(
+            operation: input.operation, permission: input.newID, scope: scope, target: task.target,
+            agreementRevision: task.agreementRevision, preparedAt: input.time, delivery: .unsent)
+        let permission = try proposedGrant(request, project: choice.project, scope: .assignment(scope))
+        try validateStartEnvelope(intent: proposed, grant: permission, scope: scope, choice: choice, task: task)
         try grant(request, project: choice.project, scope: .assignment(scope))
         replaces = predecessor
         use = GrantUse(grant: input.newID, operation: input.operation, at: input.time)
-        intent = Intent(
-            operation: input.operation, permission: input.newID, scope: scope, target: task.target,
-            agreementRevision: task.agreementRevision, preparedAt: input.time, delivery: .unsent)
+        intent = proposed
         reference = input.operation.uuidString
         message = "Assignment authorized and recorded. No worker was started."
     }
