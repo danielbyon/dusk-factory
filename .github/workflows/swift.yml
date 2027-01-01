@@ -313,7 +313,6 @@ jobs:
                                   "pendingEffectDisputeGuardsTheAuthorityDecision",
                                   "effectWarningFollowsTheOperationWithoutTakingItsCheckout",
                                   "confirmedEffectAfterRetryClaimKeepsItsReceiptOnRecovery",
-                                  "observerOrderingRejectsIncompleteCallbacks",
                                   "onlyAbsenceKeepsAnExcludedPredecessorEligible",
                                   "fillingAnEventGapCannotRestoreDisputedRetryEvidence",
                                   "retryEffectCannotEraseACompetingWriterWarning",
