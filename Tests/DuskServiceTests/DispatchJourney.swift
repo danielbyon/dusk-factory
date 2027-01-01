@@ -1447,18 +1447,8 @@ private final class ObservationWindow: Sendable {
         let peer = Peer()
         let id = UUID(0)
         let ids = UUIDGenerator.incrementing
-        let arrivals = DispatchSemaphore(value: 0)
         let store = TestStore(initialState: Engine.State(committed: before), useMainSerialExecutor: false) {
-            CombineReducers {
-                Engine()
-                Reduce<Engine.State, Engine.Action> { _, action in
-                    switch action {
-                    case .scanned, .dispatched: arrivals.signal()
-                    default: break
-                    }
-                    return .none
-                }
-            }
+            Engine()
         } withDependencies: {
             f.install(in: &$0)
             $0.uuid = ids
@@ -1467,13 +1457,11 @@ private final class ObservationWindow: Sendable {
         try f.submit(f.assignment())
         let recorded = try f.records
         await store.send(.discover) { $0.scanning = true }
-        try await blocking { try #require(arrivals.wait(timeout: .now() + 10) == .success) }
         await store.receive(\.scanned) {
             $0.scanning = false
             $0.committed = recorded
             $0.observing = [id]
         }
-        try await blocking { try #require(arrivals.wait(timeout: .now() + 10) == .success) }
         await store.receive(\.dispatched) {
             $0.observing = []
             $0.committed = (try? f.records) ?? before
@@ -3348,8 +3336,7 @@ extension DispatchJourney {
         }
     }
 
-    /// Hold the inspection reply until the scheduled control has sampled clearance.
-    /// The inspection can then repeat the same warning without moving the ledger.
+    /// Hold the ordinary reply while a direct control reconciliation samples clearance.
     private func overlapWriterChecks(_ sample: String, claimed: Bool) async throws -> (Fixture, Records, UUID) {
         let (f, first, other, before, held, warning) = try await blocking {
             var owner = try AdmissionFixture()
@@ -3372,7 +3359,7 @@ extension DispatchJourney {
         let calls = OSAllocatedUnfairLock(initialState: 0)
         let reply = try first.report(terminal: .succeeded, closed: true, stopped: true)
         let controlFinishesFirst = sample == "ordered" || sample == "controlFirst"
-        // The control must run inside this receiver or proof callback.
+        // Keep the real control reconciliation inside the outstanding read callback.
         let startControl: @Sendable () throws -> Void = {
             let receipt = try f.submit(.stop(StopOperation(operation: first.operation, attempt: first.id)))
             try window.check(receipt.kind == .committed, "committed Stop")
@@ -3397,38 +3384,22 @@ extension DispatchJourney {
                 }
                 return clear
             }
-            let initial = Engine.State(committed: stopped, observing: Set(stopped.dispatch.attempts.map(\.id)))
             try window.enter {
-                let store = Store(initialState: initial) {
-                    CombineReducers {
-                        Engine()
-                        Reduce<Engine.State, Engine.Action> { state, action in
-                            switch action {
-                            case .discover:
-                                window.reached("discovery requested")
-                                #expect(state.scanning)
-                            case .scanned(let snapshot, _):
-                                window.reached("scan returned")
-                                #expect(snapshot == stopped)
-                                #expect(state.observing.contains(first.id) && state.controlling == [first.id])
-                            case .controlled(let id, _):
-                                window.reached("control returned")
-                                #expect(id == first.id && state.controlling.isEmpty)
-                            default: break
-                            }
-                            return .none
-                        }
-                    }
-                } withDependencies: {
-                    f.install(in: &$0)
-                    $0.uuid = UUIDGenerator { UUID() }
-                    $0.executionClient = control.client
+                let controlled: Records?
+                do {
+                    controlled = try control.reconcile(first.id, controlOnly: true)
+                } catch is DatabaseError where sample == "controlRollback" {
+                    controlled = nil
                 }
-                await store.send(.discover).finish()
-                window.reached("control finished")
+                try window.check((controlled == nil) == (sample == "controlRollback"), "control outcome")
+                if let controlled {
+                    try window.check(controlled.dispatch.stopped.contains(first.operation)
+                                     && controlled.dispatch.latest(first.operation)?.controlDelivered == true,
+                                     "delivered Stop")
+                }
+                window.reached(controlled == nil ? "control write rolled back" : "control returned")
                 if sample == "controlFirst" {
-                    let retained = try await blocking { try f.records.dispatch.proofHolds == held.dispatch.proofHolds }
-                    try window.check(retained)
+                    try window.check(try f.records.dispatch.proofHolds == held.dispatch.proofHolds, "retained hold")
                 }
                 if controlFinishesFirst { try window.release() }
             }

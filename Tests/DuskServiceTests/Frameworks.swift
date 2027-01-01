@@ -330,40 +330,36 @@ import os
             fixture.install(in: &$0)
             $0.executionClient = nil
         }
-        let clock = TestClock<Duration>()
-        let (waits, signal) = AsyncStream<(Duration, TestClock<Duration>.Instant)>.makeStream()
+        let intervals: [Duration] = [
+            .milliseconds(200), .milliseconds(400), .milliseconds(800), .milliseconds(1600),
+            .milliseconds(3200), .milliseconds(6400), .milliseconds(6400), .milliseconds(200)
+        ]
         let monitor = Task { @MainActor in
-            defer { signal.finish() }
+            var delays: [Duration] = []
             var scans = 0
             var cancelled = false
             await Controller.poll {
                 scans += 1
                 return store.storageFailures
             } sleep: { delay in
-                let deadline = clock.now.advanced(by: delay)
-                signal.yield((delay, deadline))
-                do { try await clock.sleep(until: deadline) }
+                delays.append(delay)
+                let step = delays.count
+                if step < intervals.count {
+                    store.send(.scanned(step == intervals.count - 1 ? facts : nil, .monitor))
+                }
+                if step >= intervals.count {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                do { try Task.checkCancellation() }
                 catch {
                     cancelled = error is CancellationError
                     throw error
                 }
             }
-            return (scans, cancelled)
+            return (scans, cancelled, delays)
         }
-        defer { monitor.cancel() }
-
-        var iterator = waits.makeAsyncIterator()
-        let intervals = [200, 400, 800, 1600, 3200, 6400, 6400, 200]
-        for (step, milliseconds) in intervals.enumerated() {
-            let (delay, deadline) = try #require(await iterator.next())
-            try #require(delay == .milliseconds(milliseconds))
-            guard step < intervals.count - 1 else { break }
-            store.send(.scanned(step == intervals.count - 2 ? facts : nil, .monitor))
-            // Move past the announced deadline even if the sleeper has yet to register.
-            await clock.advance(to: deadline.advanced(by: .nanoseconds(1)))
-        }
-        monitor.cancel()
-        let (scans, cancelled) = await monitor.value
+        let (scans, cancelled, delays) = await monitor.value
+        #expect(delays == intervals)
         #expect(cancelled && scans == intervals.count)
         #expect(store.storageFailures == 0)
         #expect(try fixture.records == facts)
