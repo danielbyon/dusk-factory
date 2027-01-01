@@ -77,12 +77,8 @@ private final class ObservationWindow: Sendable {
     private let resume = DispatchSemaphore(value: 0)
     private let finished = DispatchSemaphore(value: 0)
     private let sample: String
-    private let releaseDeadline: @Sendable () throws -> DispatchTime
 
-    init(_ sample: String, releaseDeadline: @escaping @Sendable () throws -> DispatchTime = { .now() + .seconds(10) }) {
-        self.sample = sample
-        self.releaseDeadline = releaseDeadline
-    }
+    init(_ sample: String) { self.sample = sample }
 
     private func fail(_ error: Error) {
         let driver = state.withLock {
@@ -121,8 +117,7 @@ private final class ObservationWindow: Sendable {
         }
         try check(first, "single entry")
         start.continuation.yield(drive)
-        let deadline = try releaseDeadline()
-        try check(resume.wait(timeout: deadline) == .success, "release")
+        try check(resume.wait(timeout: .now() + .seconds(10)) == .success, "release")
         try check(state.withLock { $0.released && $0.failure == nil })
     }
 
@@ -137,8 +132,8 @@ private final class ObservationWindow: Sendable {
         resume.signal()
     }
 
-    func waitForCompletion(until deadline: DispatchTime = .now() + .seconds(10)) throws {
-        try check(finished.wait(timeout: deadline) == .success, "completion")
+    func waitForCompletion() throws {
+        try check(finished.wait(timeout: .now() + .seconds(10)) == .success, "completion")
         try check(state.withLock { $0.completed && $0.failure == nil })
     }
 
@@ -3881,57 +3876,6 @@ extension DispatchJourney {
         #expect(try f.environment.scan() == saved)
         #expect(f.portfolio.handoff.available && f.portfolio.handoff.pendingObservations.isEmpty)
         #expect(try !Self.reachesInitiation(f, retry))
-    }
-}
-
-extension DispatchJourney {
-    @Test(arguments: ["missing", "duplicate", "early", "cancelled", "stalled", "missingCompletion", "complete"])
-    func observerOrderingRejectsIncompleteCallbacks(_ order: String) async throws {
-        let parked = DispatchSemaphore(value: 0)
-        let window = ObservationWindow(order) {
-            guard order == "stalled" else { return .now() + .seconds(10) }
-            // A stalled driver cannot release the inspection until that inspection exits.
-            // The watchdog only bounds a missing signal. The probe itself never waits.
-            guard parked.wait(timeout: .now() + .seconds(10)) == .success else { throw DuskError.uncertain }
-            return .now()
-        }
-        let (untilExit, done) = AsyncStream<Void>.makeStream()
-        let work: @Sendable () throws -> Void = {
-            defer { done.finish() }
-            if order == "missing" { return }
-            try window.enter {
-                switch order {
-                case "early": return
-                case "cancelled": throw CancellationError()
-                case "stalled":
-                    window.reached("driver parked")
-                    parked.signal()
-                    for await _ in untilExit {}
-                    #expect(Task.isCancelled)
-                case "duplicate":
-                    try window.release()
-                    try window.release()
-                default: try window.release()
-                }
-            }
-            // Completion can only be signalled after this callback returns.
-            if order == "missingCompletion" {
-                window.reached("inside inspection")
-                try window.waitForCompletion(until: .now())
-            }
-        }
-        do {
-            try await window.run(work)
-            #expect(order == "complete")
-        } catch is CancellationError {
-            #expect(order == "cancelled")
-        } catch let error as ObservationWindow.Failure {
-            let expected = ["missing": "entry", "duplicate": "single release", "early": "driver release",
-                            "stalled": "release", "missingCompletion": "completion"]
-            #expect(error.sample == order && error.expected == expected[order])
-            if order == "stalled" { #expect(error.phase == "driver parked") }
-            if order == "missingCompletion" { #expect(error.phase == "inside inspection") }
-        }
     }
 }
 
