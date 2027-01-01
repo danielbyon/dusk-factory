@@ -54,9 +54,9 @@ final class Ownership: Sendable {
     }
 }
 
-/// GRDB opens writable connections with SQLITE_OPEN_CREATE. Before requesting one, prove that
-/// this library parses URI parameters on a read-only connection to the original file. Then
-/// mode=rw forbids creation even if the file disappears between the two opens.
+/// GRDB's default writable flags include SQLITE_OPEN_CREATE, but SQLite's `mode=rw` URI
+/// prevents creation. Check a journal-free database read-only first. With a rollback
+/// journal, let SQLite recover through the `mode=rw` connection before GRDB checks the schema.
 final class Portfolio: Sendable {
     let reference: PortfolioReference
     let database: DatabaseQueue
@@ -85,21 +85,19 @@ final class Portfolio: Sendable {
         let identity = try FileIdentity.check(path)
         let uri = URL(fileURLWithPath: path, isDirectory: false).absoluteString
         guard uri.hasPrefix("file:///") else { throw DuskError.unsafeOpen }
-        var configuration = Configuration()
-        configuration.readonly = true
         let journal = try Self.sidecar(path)
-        // A hot rollback journal makes a normal read-only query fail. In that
-        // case use the immutable handle only to prove URI handling. SQLite
-        // must recover the journal before we read any portfolio facts.
-        let mode = journal == nil ? "?mode=ro" : "?mode=ro&immutable=1"
-        let preflight = try DatabaseQueue(path: uri + mode, configuration: configuration)
-        try preflight.read { db in
-            try Self.verifyConnection(db, path: path, identity: identity, writable: false)
-            if request == nil && journal == nil {
-                try Schema.validate(db, reference: reference, allowUpgrade: true)
+        if journal == nil {
+            var configuration = Configuration()
+            configuration.readonly = true
+            let preflight = try DatabaseQueue(path: uri + "?mode=ro", configuration: configuration)
+            try preflight.read { db in
+                try Self.verifyConnection(db, path: path, identity: identity, writable: false)
+                if request == nil {
+                    try Schema.validate(db, reference: reference, allowUpgrade: true)
+                }
             }
+            try preflight.close()
         }
-        try preflight.close()
         try afterPreflight()
         try ownership.verify(root)
         guard try FileIdentity.check(path) == identity, try Self.sidecar(path) == journal
