@@ -66,6 +66,8 @@ private extension Proposal {
             try grant(request, project: choice.project, scope: .admission(scope))
         case .admit(let command):
             try admit(command)
+        case .replaceAssignment(let replacement):
+            try assign(replacement.permission, replacing: replacement.predecessor)
         case .authorizeAssignment(let request):
             try assign(request)
         case .refresh(let refresh):
@@ -81,6 +83,19 @@ private extension Proposal {
             permission = grant
             message = "Permission revoked. Its scope remains restricted."
             reference = grant.id.uuidString
+        case .stop(let order):
+            guard facts.intents.contains(where: { $0.operation == order.operation }) else { throw DuskError.notFound }
+            if let id = order.attempt, facts.dispatch.latest(order.operation)?.id != id { throw DuskError.stale }
+            stop = order
+            reference = order.operation.uuidString
+            message = "Operation held. Inspect delivery and writer clearance separately."
+        case .authorizeRetry(let permit):
+            guard facts.dispatch.permitsRetry(permit, at: input.time),
+                  facts.dispatchAllowed(permit.operation, at: input.time)
+            else { throw DuskError.held }
+            retry = permit
+            reference = permit.operation.uuidString
+            message = "One new attempt authorized. The earlier effect is uncertain and may be duplicated."
         case .pause:
             paused = true
             message = "Portfolio paused."
@@ -97,14 +112,27 @@ private extension Proposal {
     }
 
     mutating func grant<T>(_ request: Permission<T>, project: String, scope: Scope) throws {
-        guard request.useLimit > 0, request.validUntil > input.time,
-              !facts.isRestricted(scope, project: project) else { throw DuskError.authority }
-        permission = Grant(
-            id: input.newID, project: project, issuer: input.instruction.caller, issuedAt: input.time,
-            expected: request.expected, validUntil: request.validUntil, useLimit: request.useLimit,
-            scope: scope)
+        permission = try proposedGrant(request, project: project, scope: scope)
         reference = input.newID.uuidString
         message = "Permission recorded."
+    }
+
+    private func proposedGrant<T>(_ request: Permission<T>, project: String, scope: Scope) throws -> Grant {
+        guard request.useLimit > 0, request.validUntil > input.time,
+              !facts.isRestricted(scope, project: project) else { throw DuskError.authority }
+        return Grant(
+            id: input.newID, project: project, issuer: input.instruction.caller, issuedAt: input.time,
+            expected: request.expected, validUntil: request.validUntil, useLimit: request.useLimit, scope: scope)
+    }
+
+    /// Check that this assignment leaves room for the receiver's existing retry fields.
+    private func validateStartEnvelope(
+        intent: Intent, grant: Grant, scope: AssignmentScope, choice: Selection, task: ReviewTask
+    ) throws {
+        let order = facts.startOrder(
+            for: intent, grant: grant, scope: scope, choice: choice, task: task,
+            attempt: input.newID, authorityRevision: facts.authorityRevision + 1)
+        try order.validateStartEnvelopeHeadroom()
     }
 
     // An expired request or an interrupted final lookup can still leave two
@@ -228,23 +256,57 @@ private extension Proposal {
         message = "Review admitted. Assignment requires separate permission."
     }
 
-    mutating func assign(_ request: Permission<AssignmentScope>) throws {
+    mutating func assign(_ request: Permission<AssignmentScope>, replacing predecessor: UUID? = nil) throws {
         let scope = request.scope
         let choice = try reconcile(facts.task(scope.task).selection)
         guard let task, task.id == scope.task, task.revision == scope.revision else { throw DuskError.stale }
         guard choice.ready, !task.needsAssessment(choice), !facts.paused,
               facts.obligations.contains(where: {
                   $0.task == task.id && $0.kind == .review && $0.disposition == .required
-              }), !facts.intents.contains(where: { $0.scope.task == task.id })
+              })
         else { throw DuskError.held }
         guard request.useLimit == 1, scope.head == task.target.head.commit,
               scope.recipient == task.agreement.responsible, scope.evidence == task.agreement.evidence
         else { throw DuskError.authority }
-        try grant(request, project: choice.project, scope: .assignment(scope))
-        use = GrantUse(grant: input.newID, operation: input.operation, at: input.time)
-        intent = Intent(
+        switch scope.responsibility {
+        case .readOnlyReview:
+            guard scope.scratch == nil else { throw DuskError.authority }
+        case .controlledAppend:
+            guard let scratch = scope.scratch, scratch == input.permittedScratch,
+                  (1...1024).contains(scratch.maximumBytes) else { throw DuskError.authority }
+        }
+        if let predecessor {
+            // The Owner must name the exact pending effect. Replacing it cannot
+            // change the review target, escalate its privileges or bypass a hold.
+            guard let prior = facts.currentIntent(for: task.id), prior.operation == predecessor,
+                  prior.target == task.target, prior.scope.responsibility == scope.responsibility,
+                  !prior.scope.sameEffect(as: scope) || prior.agreementRevision != task.agreementRevision,
+                  facts.binding(prior)?.revokedAt == nil, facts.dispatch.provenUnsent(predecessor),
+                  !facts.dispatch.stopped.contains(predecessor) else { throw DuskError.held }
+        } else if let original = facts.currentIntent(for: task.id) {
+            let id = original.operation
+            guard let prior = facts.binding(original), prior.validUntil <= input.time, prior.revokedAt == nil,
+                  case .assignment(let bound) = prior.scope, bound.sameEffect(as: scope),
+                  original.scope.sameEffect(as: scope), original.target == task.target,
+                  original.agreementRevision == task.agreementRevision, facts.dispatch.provenUnsent(id),
+                  !facts.dispatch.stopped.contains(id) else { throw DuskError.held }
+            let permission = try proposedGrant(request, project: choice.project, scope: .assignment(scope))
+            try validateStartEnvelope(intent: original, grant: permission, scope: scope, choice: choice, task: task)
+            try grant(request, project: choice.project, scope: .assignment(scope))
+            use = GrantUse(grant: input.newID, operation: id, at: input.time)
+            reference = id.uuidString
+            message = "Assignment authorized and recorded. No worker was started."
+            return
+        }
+        let proposed = Intent(
             operation: input.operation, permission: input.newID, scope: scope, target: task.target,
             agreementRevision: task.agreementRevision, preparedAt: input.time, delivery: .unsent)
+        let permission = try proposedGrant(request, project: choice.project, scope: .assignment(scope))
+        try validateStartEnvelope(intent: proposed, grant: permission, scope: scope, choice: choice, task: task)
+        try grant(request, project: choice.project, scope: .assignment(scope))
+        replaces = predecessor
+        use = GrantUse(grant: input.newID, operation: input.operation, at: input.time)
+        intent = proposed
         reference = input.operation.uuidString
         message = "Assignment authorized and recorded. No worker was started."
     }

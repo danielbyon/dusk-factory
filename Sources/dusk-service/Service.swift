@@ -6,7 +6,8 @@ import Foundation
 struct Service {
     static func main() async {
         do {
-            try await ServiceMain.run(Array(CommandLine.arguments.dropFirst()))
+            let status = try await ServiceMain.foreground(Array(CommandLine.arguments.dropFirst()))
+            if status != 0 { exit(status) }
         } catch {
             let message = (error as? DuskError ?? .storage).rawValue
             try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))

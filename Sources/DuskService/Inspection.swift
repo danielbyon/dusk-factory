@@ -107,6 +107,53 @@ struct Inspection: Codable, Sendable {
     }
 }
 
+struct OperationInspection: Codable, Sendable {
+    let revision: Int
+    let cutoff: Int64
+    let intent: Intent
+    let supersededBy: UUID?
+    let replaces: UUID?
+    let binding: UUID?
+    let uses: [GrantUse]
+    let stopped: Bool
+    let attempts: [Attempt]
+    let retryPermissions: [RetryPermission]
+    let pendingControls: [UUID]
+    let clarificationRequired: Bool
+    let possibleDuplication: Bool
+    let confirmedDuplication: Bool
+    let eligible: Bool
+
+    init(_ facts: Records, operation: UUID, at time: Int64) throws {
+        guard let intent = facts.intents.first(where: { $0.operation == operation }) else { throw DuskError.notFound }
+        revision = facts.revision
+        cutoff = time
+        self.intent = intent
+        supersededBy = facts.dispatch.successors[operation]
+        replaces = facts.dispatch.successors.first { $0.value == operation }?.key
+        binding = facts.binding(intent)?.id
+        uses = facts.uses.filter { $0.operation == operation }
+        stopped = facts.dispatch.stopped.contains(operation)
+        attempts = facts.dispatch.attempts.filter { $0.operation == operation }
+        retryPermissions = facts.dispatch.retryPermissions.filter { $0.operation == operation }
+        pendingControls = attempts.filter(facts.requiresControl).map(\.id)
+        clarificationRequired = attempts.contains(where: \.needsClarification)
+        possibleDuplication = attempts.contains(where: \.possiblyDuplicated)
+        confirmedDuplication = attempts.contains { $0.independentEffect?.effect == .duplicate }
+            || attempts.filter(\.verified).count > 1
+        if facts.dispatchAllowed(operation, at: time), facts.dispatch.canStart(operation, at: time),
+           let grant = facts.binding(intent), case .assignment(let scope) = grant.scope,
+           let task = try? facts.task(scope.task), let selection = try? facts.selection(task.selection) {
+            let order = facts.startOrder(
+                for: intent, grant: grant, scope: scope, choice: selection, task: task,
+                attempt: intent.operation, authorityRevision: facts.authorityRevision)
+            eligible = (try? order.validateStartEnvelopeHeadroom()) != nil
+        } else {
+            eligible = false
+        }
+    }
+}
+
 extension Portfolio {
     func inspect(_ request: OwnerRequest, caller: String, time: Int64) throws -> Reply {
         guard caller == OwnerID.current, request.command.readsOnly, request.requestID == nil else {
@@ -116,6 +163,10 @@ extension Portfolio {
         if request.input.isEmpty { id = nil }
         else { id = try Wire.decode(UUID.self, from: request.input) }
         switch request.command {
+        case .operation:
+            guard let id else { throw DuskError.invalidInput }
+            let view = try OperationInspection(load(), operation: id, at: time)
+            return Reply(.inspection, "Committed operation view.", revision: view.revision, payload: try Wire.encode(view))
         case .receipt:
             guard let id, let result = try receipt(id) else { throw DuskError.notFound }
             return result

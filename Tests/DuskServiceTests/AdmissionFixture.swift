@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import Dependencies
 import DuskInterface
 @testable import DuskService
@@ -34,7 +35,28 @@ struct AdmissionFixture: Sendable {
     let portfolio: Portfolio
     private let ids: UUIDGenerator = .incrementing
     var time: Int64 = 100
-    var repository: RepositoryClient = stub()
+    private var source: RepositoryClient = stub()
+    private var samples: LockIsolated<UInt64>?
+
+    // A copied fixture can supply a different response to an overlapping read.
+    // Both readers still share the order of the original history.
+    var repository: RepositoryClient {
+        get {
+            var client = source
+            if let samples {
+                client.sample = { samples.withValue { $0 += 1; return $0 } }
+            }
+            return client
+        }
+        set { source = newValue }
+    }
+
+    /// Use only with scripted observations. Git fixtures keep the live uptime source.
+    static func scripted(_ existing: Fixture? = nil) throws -> Self {
+        var fixture = try Self(existing)
+        fixture.samples = LockIsolated(0)
+        return fixture
+    }
 
     init(_ existing: Fixture? = nil) throws {
         fixture = try existing ?? Fixture()

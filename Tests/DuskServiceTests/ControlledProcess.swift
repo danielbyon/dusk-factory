@@ -71,6 +71,11 @@ final class ControlledProcess {
 
     var running: Bool { child.isRunning }
 
+    func interrupt() throws {
+        guard started, !reaped, child.isRunning else { throw DuskError.unavailable }
+        child.interrupt()
+    }
+
     func wait(seconds: Int = 15, stopping: Bool = false) throws -> ToolResult {
         guard !reaped else { throw DuskError.invalidInput }
         let pid = child.processIdentifier

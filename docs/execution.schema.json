@@ -1,0 +1,326 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Dusk execution protocol, major version 1",
+  "oneOf": [
+    {"$ref":"#/$defs/capabilities"},
+    {"$ref":"#/$defs/request"},
+    {"$ref":"#/$defs/order"},
+    {"$ref":"#/$defs/report"},
+    {"$ref":"#/$defs/proof"}
+  ],
+  "$defs": {
+    "uuid": {"type":"string","pattern":"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$"},
+    "meaningfulText": {
+      "type":"string",
+      "minLength":1,
+      "pattern":"^[^\\u0000]*$",
+      "not":{"pattern":"^[\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200B\\u2028-\\u2029\\u202F\\u205F\\u3000]*$"}
+    },
+    "reference": {"$ref":"#/$defs/meaningfulText","maxLength":256},
+    "text": {"type":"string","minLength":1},
+    "strings": {"type":"array","items":{"$ref":"#/$defs/meaningfulText"}},
+    "revision": {"type":"integer","minimum":1},
+    "count": {"type":"integer","minimum":0},
+    "hash": {"type":"string","pattern":"^([a-f0-9]{40}|[a-f0-9]{64})$"},
+    "role": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["orchestrator","roleReference"],
+      "properties": {"orchestrator":{"$ref":"#/$defs/meaningfulText"},"roleReference":{"$ref":"#/$defs/meaningfulText"}}
+    },
+    "responsibility": {"enum":["readOnlyReview","controlledAppend"]},
+    "key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["history","operation","attempt","digest"],
+      "properties": {
+        "history": {"$ref":"#/$defs/uuid"},
+        "operation": {"$ref":"#/$defs/uuid"},
+        "attempt": {"$ref":"#/$defs/uuid"},
+        "digest": {"type":"string","pattern":"^[a-f0-9]{64}$"}
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["major","host","features","responsibilities"],
+      "properties": {
+        "major": {"const":1},
+        "host": {"$ref":"#/$defs/text"},
+        "features": {"type":"array","items":{"enum":["inspect","acceptOnce","excludeLaunch","events","stop"]}},
+        "responsibilities": {"type":"array","items":{"$ref":"#/$defs/responsibility"}},
+        "annotation": {"type":"string","maxLength":128}
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["major","action","key","acknowledged"],
+      "properties": {
+        "major": {"const":1},
+        "action": {"enum":["start","inspect","stop","exclude"]},
+        "key": {"$ref":"#/$defs/key"},
+        "order": {"$ref":"#/$defs/order"},
+        "acknowledged": {"$ref":"#/$defs/count"}
+      },
+      "if": {"properties":{"action":{"const":"start"}}},
+      "then": {"required":["order"]},
+      "else": {"not":{"required":["order"]}}
+    },
+    "order": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "history",
+        "operation",
+        "attempt",
+        "assignment",
+        "permission",
+        "validUntil",
+        "project",
+        "host",
+        "target",
+        "scope",
+        "agreement",
+        "agreementRevision",
+        "taskRevision",
+        "selectionRevision",
+        "settingsRevision",
+        "authorityRevision",
+        "routing"
+      ],
+      "properties": {
+        "history": {"$ref":"#/$defs/uuid"},
+        "operation": {"$ref":"#/$defs/uuid"},
+        "attempt": {"$ref":"#/$defs/uuid"},
+        "assignment": {"$ref":"#/$defs/uuid"},
+        "permission": {"$ref":"#/$defs/uuid"},
+        "validUntil": {"type":"integer"},
+        "project": {"$ref":"#/$defs/text"},
+        "host": {"$ref":"#/$defs/text"},
+        "target": {"$ref":"#/$defs/target"},
+        "scope": {"$ref":"#/$defs/scope"},
+        "agreement": {"$ref":"#/$defs/agreement"},
+        "agreementRevision": {"$ref":"#/$defs/revision"},
+        "taskRevision": {"$ref":"#/$defs/revision"},
+        "selectionRevision": {"$ref":"#/$defs/revision"},
+        "settingsRevision": {"$ref":"#/$defs/revision"},
+        "authorityRevision": {"$ref":"#/$defs/revision"},
+        "routing": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {"model":{"$ref":"#/$defs/text"},"effort":{"$ref":"#/$defs/text"},"tier":{"$ref":"#/$defs/text"}}
+        },
+        "predecessor": {"$ref":"#/$defs/uuid"},
+        "retryRevision": {"$ref":"#/$defs/revision"}
+      },
+      "dependentRequired": {"retryRevision":["predecessor"]}
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task","revision","head","recipient","responsibility","evidence"],
+      "properties": {
+        "task": {"$ref":"#/$defs/uuid"},
+        "revision": {"$ref":"#/$defs/revision"},
+        "head": {"$ref":"#/$defs/hash"},
+        "recipient": {"$ref":"#/$defs/role"},
+        "responsibility": {"$ref":"#/$defs/responsibility"},
+        "evidence": {"$ref":"#/$defs/strings"},
+        "scratch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["run","resource","maximumBytes"],
+          "properties": {
+            "run": {"$ref":"#/$defs/uuid"},
+            "resource": {"$ref":"#/$defs/uuid"},
+            "maximumBytes": {"type":"integer","minimum":1,"maximum":1024}
+          }
+        }
+      },
+      "if": {"properties":{"responsibility":{"const":"controlledAppend"}}},
+      "then": {"required":["scratch"]},
+      "else": {"not":{"required":["scratch"]}}
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository","pullID","number","base","head","checkout","state"],
+      "properties": {
+        "repository": {"$ref":"#/$defs/revision"},
+        "pullID": {"$ref":"#/$defs/text"},
+        "number": {"$ref":"#/$defs/revision"},
+        "base": {"$ref":"#/$defs/side"},
+        "head": {"$ref":"#/$defs/side"},
+        "checkout": {"$ref":"#/$defs/checkout"},
+        "issueID": {"$ref":"#/$defs/text"},
+        "state": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["open"],
+              "properties": {"open":{"type":"object","additionalProperties":false,"required":[],"properties":{}}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["merged"],
+              "properties": {
+                "merged": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["commit"],
+                  "properties": {"commit":{"$ref":"#/$defs/hash"}}
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository","name","branch","commit","tree"],
+      "properties": {
+        "repository": {"$ref":"#/$defs/revision"},
+        "name": {"$ref":"#/$defs/text"},
+        "branch": {"$ref":"#/$defs/text"},
+        "commit": {"$ref":"#/$defs/hash"},
+        "tree": {"$ref":"#/$defs/hash"}
+      }
+    },
+    "checkout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host","root","gitDirectory","commonDirectory","branch","origin","commit","tree"],
+      "properties": {
+        "host": {"$ref":"#/$defs/text"},
+        "root": {"$ref":"#/$defs/text"},
+        "gitDirectory": {"$ref":"#/$defs/text"},
+        "commonDirectory": {"$ref":"#/$defs/text"},
+        "branch": {"type":"string"},
+        "origin": {"$ref":"#/$defs/text"},
+        "commit": {"$ref":"#/$defs/hash"},
+        "tree": {"$ref":"#/$defs/hash"}
+      }
+    },
+    "agreement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objective","exclusions","criteria","evidence","decisions","unresolvedDecisions","responsible"],
+      "properties": {
+        "objective": {"$ref":"#/$defs/meaningfulText"},
+        "exclusions": {"$ref":"#/$defs/strings","minItems":1},
+        "criteria": {"$ref":"#/$defs/strings","minItems":1},
+        "evidence": {"$ref":"#/$defs/strings","minItems":1},
+        "decisions": {"$ref":"#/$defs/strings"},
+        "unresolvedDecisions": {"type":"array","maxItems":0},
+        "responsible": {"$ref":"#/$defs/role"}
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "key",
+        "disposition",
+        "active",
+        "launchClosed",
+        "stopped",
+        "highWater",
+        "stream",
+        "observationGap",
+        "events"
+      ],
+      "properties": {
+        "major": {"const":1},
+        "key": {"$ref":"#/$defs/key"},
+        "disposition": {"enum":["unknown","accepted","excluded"]},
+        "active": {"type":"boolean"},
+        "result": {"enum":["succeeded","failed","interrupted","inapplicable"]},
+        "launchClosed": {"type":"boolean"},
+        "stopped": {"type":"boolean"},
+        "highWater": {"$ref":"#/$defs/count"},
+        "stream": {"enum":["unknown","open","ended"]},
+        "observationGap": {"type":"boolean"},
+        "events": {"type":"array","items":{"$ref":"#/$defs/event"},"maxItems":64},
+        "interruption": {"enum":["worker","reconstructed","unexplained","owner"]}
+      },
+      "allOf": [
+        {
+          "if": {"required":["interruption"]},
+          "then": {"required":["result"],"properties":{"result":{"const":"interrupted"}}}
+        },
+        {
+          "if": {"required":["interruption"],"properties":{"interruption":{"const":"reconstructed"}}},
+          "then": {"properties":{"stopped":{"const":false},"events":{"maxItems":0}}}
+        },
+        {
+          "if": {"required":["interruption"],"properties":{"interruption":{"const":"owner"}}},
+          "then": {"properties":{"stopped":{"const":true}}}
+        },
+        {
+          "if": {"required":["active"],"properties":{"active":{"const":true}}},
+          "then": {
+            "properties":{"disposition":{"const":"accepted"}},
+            "not":{"required":["result"]}
+          }
+        },
+        {
+          "if": {"required":["result"]},
+          "then": {"properties":{"disposition":{"const":"accepted"}}}
+        },
+        {
+          "if": {"required":["launchClosed"],"properties":{"launchClosed":{"const":true}}},
+          "then": {
+            "anyOf":[
+              {"properties":{"disposition":{"const":"excluded"}}},
+              {"required":["result"]}
+            ]
+          }
+        },
+        {
+          "if": {"required":["disposition"],"properties":{"disposition":{"const":"excluded"}}},
+          "then": {
+            "properties":{"active":{"const":false},"launchClosed":{"const":true}},
+            "not":{"required":["result"]}
+          }
+        }
+      ]
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id","sequence","kind","reference"],
+      "properties": {
+        "id": {"$ref":"#/$defs/uuid"},
+        "sequence": {"$ref":"#/$defs/revision"},
+        "kind": {"enum":["acceptance","execution","intervention","question","progress","evidence","outcome","stop"]},
+        "reference": {"$ref":"#/$defs/reference"}
+      }
+    },
+    "proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["major","key","effect","writers","reference","targetMatches"],
+      "properties": {
+        "major": {"const":1},
+        "key": {"$ref":"#/$defs/key"},
+        "effect": {"enum":["unknown","absent","verified","ambiguous","duplicate","partial"]},
+        "writers": {"enum":["unknown","present","clear","isolated"]},
+        "reference": {"$ref":"#/$defs/reference"},
+        "targetMatches": {"type":"boolean"}
+      },
+      "allOf": [
+        {
+          "if": {"required":["targetMatches"],"properties":{"targetMatches":{"const":false}}},
+          "then": {"properties":{"effect":{"const":"unknown"}}}
+        }
+      ]
+    }
+  }
+}

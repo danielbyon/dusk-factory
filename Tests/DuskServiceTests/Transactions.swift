@@ -195,7 +195,7 @@ import Testing
     @Test @MainActor func reducerPublishesOnlyCommittedRevisions() async throws {
         let fixture = try AdmissionFixture()
         let initial = try fixture.records
-        let store = TestStore(initialState: Engine.State(committed: initial)) {
+        let store = TestStore(initialState: Engine.State(committed: initial), useMainSerialExecutor: false) {
             Engine()
         } withDependencies: {
             fixture.install(in: &$0)
@@ -235,7 +235,7 @@ extension Transactions {
         let job = Job(id: UUID(), caller: OwnerID.current, request: request) { reply in
             #expect(reply == original)
         }
-        let store = TestStore(initialState: Engine.State(committed: input.current, pending: [job.id])) {
+        let store = TestStore(initialState: Engine.State(committed: input.current, pending: [job.id]), useMainSerialExecutor: false) {
             Engine()
         } withDependencies: {
             fixture.install(in: &$0)

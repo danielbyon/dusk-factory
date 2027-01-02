@@ -127,7 +127,7 @@ import os
         let job = Job(id: UUID(), caller: OwnerID.current, request: request) { reply in
             replies.withLock { $0.append(reply) }
         }
-        let store = TestStore(initialState: Engine.State(committed: admitted, pending: [job.id])) {
+        let store = TestStore(initialState: Engine.State(committed: admitted, pending: [job.id]), useMainSerialExecutor: false) {
             Engine()
         } withDependencies: {
             fixture.install(in: &$0)
@@ -165,7 +165,7 @@ import os
 
     private func prepareAdmissions(_ id: UUID, laterEdit: Bool) throws
         -> (AdmissionFixture, Admission, Prepared, Prepared, Records) {
-        let fixture = try AdmissionFixture()
+        let fixture = try AdmissionFixture.scripted()
         try fixture.register()
         try fixture.select()
         let admission = try fixture.allowAdmission()
@@ -181,6 +181,7 @@ import os
         let last = try #require(losing.findings.issueReads.first)
         try #require(first.issue == last.issue && edit.issue != first.issue)
         try #require(first.order < edit.order && first.order < last.order)
+        try #require(edit.order != last.order)
         try #require((edit.order > last.order) == laterEdit)
         guard case .recorded(let ok, let admitted) = try fixture.environment.persist(winner.decide()),
               ok.kind == .committed else { throw DuskError.storage }
@@ -294,7 +295,7 @@ import os
             @Dependency(\.suspendingClock) var suspended
             return (try RequestEffects(), AnyClock(suspended))
         }
-        let start = DispatchTime.now()
+        let start = DispatchTime(uptimeNanoseconds: 1_000_000_000)
         var deadline = ObservationDeadline(clock: elapsed, milliseconds: 20_000, start: start)
         let absolute = start + .seconds(20)
         #expect(effects.now() == 100)
@@ -319,6 +320,49 @@ import os
         await clock.advance(by: .milliseconds(50))
         #expect(throws: DuskError.observation) { try short.pollMilliseconds(at: start) }
         #expect(throws: DuskError.observation) { try short.exitLimit(at: start) }
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func monitorBacksOffUntilRecoveryAndStopsOnCancellation() async throws {
+        let fixture = try AdmissionFixture()
+        let facts = try fixture.records
+        let store = Store(initialState: Engine.State(committed: facts)) { Engine() } withDependencies: {
+            fixture.install(in: &$0)
+            $0.executionClient = nil
+        }
+        let intervals: [Duration] = [
+            .milliseconds(200), .milliseconds(400), .milliseconds(800), .milliseconds(1600),
+            .milliseconds(3200), .milliseconds(6400), .milliseconds(6400), .milliseconds(200)
+        ]
+        let monitor = Task { @MainActor in
+            var delays: [Duration] = []
+            var scans = 0
+            var cancelled = false
+            await Controller.poll {
+                scans += 1
+                return store.storageFailures
+            } sleep: { delay in
+                delays.append(delay)
+                let step = delays.count
+                if step < intervals.count {
+                    store.send(.scanned(step == intervals.count - 1 ? facts : nil, .monitor))
+                }
+                if step >= intervals.count {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                do { try Task.checkCancellation() }
+                catch {
+                    cancelled = error is CancellationError
+                    throw error
+                }
+            }
+            return (scans, cancelled, delays)
+        }
+        let (scans, cancelled, delays) = await monitor.value
+        #expect(delays == intervals)
+        #expect(cancelled && scans == intervals.count)
+        #expect(store.storageFailures == 0)
+        #expect(try fixture.records == facts)
     }
 
     @Test func toolOutputBoundIncludesExactlyFourMiB() throws {

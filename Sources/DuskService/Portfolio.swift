@@ -3,6 +3,7 @@ import DuskInterface
 import Foundation
 import GRDB
 import SQLite3
+import os
 
 /// Keep the lock file across restarts. Unlinking a locked inode would let a second service
 /// lock a different file at the same path. Only the initializer may create either file.
@@ -53,12 +54,20 @@ final class Ownership: Sendable {
     }
 }
 
-/// GRDB opens writable connections with SQLITE_OPEN_CREATE. Before requesting one, prove that
-/// this library parses URI parameters on a read-only connection to the original file. Then
-/// mode=rw forbids creation even if the file disappears between the two opens.
+/// GRDB's default writable flags include SQLITE_OPEN_CREATE, but SQLite's `mode=rw` URI
+/// prevents creation. Check a journal-free database read-only first. With a rollback
+/// journal, let SQLite recover through the `mode=rw` connection before GRDB checks the schema.
 final class Portfolio: Sendable {
     let reference: PortfolioReference
     let database: DatabaseQueue
+    let handoff = HandoffGate()
+    // The database queue publishes this projection only at commit. Normal
+    // reads can use it without replaying receipts under the handoff lock.
+    let proofHolds: OSAllocatedUnfairLock<DispatchLedger.ProofHolds>
+
+    func readRecords(_ db: Database) throws -> Records {
+        try Records(db, proofHolds: proofHolds.withLock { $0 })
+    }
     private let ownership: Ownership
     private let identity: FileIdentity
 
@@ -76,38 +85,64 @@ final class Portfolio: Sendable {
         let identity = try FileIdentity.check(path)
         let uri = URL(fileURLWithPath: path, isDirectory: false).absoluteString
         guard uri.hasPrefix("file:///") else { throw DuskError.unsafeOpen }
-        var configuration = Configuration()
-        configuration.readonly = true
-        let preflight = try DatabaseQueue(path: uri + "?mode=ro", configuration: configuration)
-        try preflight.read { db in
-            try Self.verifyConnection(db, path: path, identity: identity, writable: false)
-            if request == nil { try Schema.validate(db, reference: reference) }
+        let journal = try Self.sidecar(path)
+        if journal == nil {
+            var configuration = Configuration()
+            configuration.readonly = true
+            let preflight = try DatabaseQueue(path: uri + "?mode=ro", configuration: configuration)
+            try preflight.read { db in
+                try Self.verifyConnection(db, path: path, identity: identity, writable: false)
+                if request == nil {
+                    try Schema.validate(db, reference: reference, allowUpgrade: true)
+                }
+            }
+            try preflight.close()
         }
-        try preflight.close()
         try afterPreflight()
         try ownership.verify(root)
+        guard try FileIdentity.check(path) == identity, try Self.sidecar(path) == journal
+        else { throw DuskError.unsafeOpen }
         let database = try DatabaseQueue(path: uri + "?mode=rw")
         try database.read { db in
             try Self.verifyConnection(db, path: path, identity: identity, writable: true)
-            if request == nil { try Schema.validate(db, reference: reference) }
+            if request == nil { try Schema.validate(db, reference: reference, allowUpgrade: true) }
         }
         // Decode the existing portfolio before even a paused launch can mutate it.
+        let holds: DispatchLedger.ProofHolds
         if request == nil {
-            try database.read { db in
-                let records = try Records(db)
+            holds = try database.read { db in
+                let records = try Records(db, proofHolds: [:])
                 do {
-                    try Receipts.validateHistory(db, reference: reference, through: records.revision)
+                    let holds = try Receipts.validateHistory(db, reference: reference, records: records)
+                    try records.validateOperations(db)
+                    return holds
                 } catch is DuskError {
                     throw DuskError.incompatible
                 }
             }
+        } else {
+            holds = [:]
         }
+        proofHolds = OSAllocatedUnfairLock(initialState: holds)
         try Schema.migrator(reference: reference, initialization: request).migrate(database)
-        try database.read { db in try Schema.validate(db, reference: reference) }
+        try database.read { db in
+            try Schema.validate(db, reference: reference)
+            try Records(db, proofHolds: holds).validateOperations(db)
+        }
         self.reference = reference
         self.ownership = ownership
         self.database = database
         self.identity = identity
+    }
+
+    private static func sidecar(_ path: String) throws -> FileIdentity? {
+        var info = stat()
+        for suffix in ["-wal", "-shm"] {
+            guard lstat(path + suffix, &info) != 0, errno == ENOENT else { throw DuskError.unsafePath }
+        }
+        if lstat(path + "-journal", &info) == 0 { return try FileIdentity.check(path + "-journal") }
+        guard errno == ENOENT else { throw DuskError.unsafePath }
+        return nil
     }
 
     deinit {
@@ -147,6 +182,12 @@ final class Portfolio: Sendable {
     /// Run before publishing a socket or scheduling startup reconciliation. A lost reply may
     /// refer to a pause the Owner has already lifted, so replay must leave the current state alone.
     func startPaused(request: UUID) throws -> Reply {
+        try handoff.serialized {
+            try pauseBeforeStartup(request)
+        }
+    }
+
+    private func pauseBeforeStartup(_ request: UUID) throws -> Reply {
         let normalized = try Wire.encode(Launch.paused(reference))
         return try database.write { db in
             try verifyOwnership(db)
@@ -157,6 +198,7 @@ final class Portfolio: Sendable {
                 UPDATE portfolio SET revision=revision+1, authorityRevision=authorityRevision+1,
                     paused=1 WHERE singleton=1 RETURNING revision
                 """)
+            try db.execute(sql: "UPDATE operations SET eligibleSince=NULL")
             let receipt = Reply(.committed, "Portfolio paused.", requestID: request, revision: revision)
             try Receipts.insert(db, caller: OwnerID.current, normalized: normalized, reply: receipt)
             return receipt
