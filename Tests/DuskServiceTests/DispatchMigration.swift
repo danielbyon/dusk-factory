@@ -404,6 +404,26 @@ extension DispatchMigration {
             try db.close()
             try expectUnchangedRejection(reference, field)
         }
+
+        let intactReference = try {
+            let fixture = try AdmissionFixture()
+            try fixture.register()
+            return fixture.fixture.reference
+        }()
+        #expect(try Portfolio(intactReference).load().appliedSettings == AdmissionFixture.settings)
+
+        let changedReference = try {
+            let fixture = try AdmissionFixture()
+            try fixture.register()
+            var changed = AdmissionFixture.settings
+            changed.preventIdleSleep = true
+            try fixture.portfolio.database.write { db in
+                try db.execute(sql: "UPDATE settings SET body=? WHERE revision=1", arguments: [try Wire.encode(changed)])
+                try #require(db.changesCount == 1)
+            }
+            return fixture.fixture.reference
+        }()
+        try expectUnchangedRejection(changedReference, "settings body")
     }
 
     @Test func unassignedReviewsStillNeedDecisionEvidence() throws {

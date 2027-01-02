@@ -411,7 +411,13 @@ enum Receipts {
             sourcePaused.append(paused)
         }
 
-        mutating func register(_ settings: Settings) throws {
+        mutating func register(_ settings: Settings, in db: Database) throws {
+            let settingsRevision = self.settings + 1
+            guard let storedBody = try Data.fetchOne(
+                db, sql: "SELECT body FROM settings WHERE revision=?", arguments: [settingsRevision]),
+                  let storedSettings = try? JSONDecoder().decode(Settings.self, from: storedBody),
+                  storedSettings == settings
+            else { throw DuskError.incompatible }
             let projects = settings.projects
             guard !projects.isEmpty, projects.count <= 32,
                   projects.allSatisfy({ $0.id.isMeaningful }),
@@ -2500,7 +2506,7 @@ enum Receipts {
             guard try history.admit(admission, receipt: receipt, evidence: evidence, revision: revision,
                                     records: records) else { return }
         case .register(let registration):
-            try history.register(registration.settings)
+            try history.register(registration.settings, in: db)
             return
         case .recordAssessment(let relay):
             try history.assess(relay.record, caller: caller, receipt: receipt, revision: revision,

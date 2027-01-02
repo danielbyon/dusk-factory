@@ -105,10 +105,42 @@ import Testing
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/execution.schema.json")
         let document = try JSONSerialization.jsonObject(with: Data(contentsOf: schema))
         let definitions = try #require((document as? [String: Any])?["$defs"] as? [String: [String: Any]])
+        func containsRule(_ expected: [String: Any], in rules: [[String: Any]]) -> Bool {
+            rules.contains { NSDictionary(dictionary: $0).isEqual(NSDictionary(dictionary: expected)) }
+        }
         func limit(_ message: String, _ field: String) throws -> Int {
             let properties = definitions[message]?["properties"] as? [String: [String: Any]]
             return try #require(properties?[field]?["maxLength"] as? Int)
         }
+        let report = try #require(definitions["report"])
+        let reportRules = try #require(report["allOf"] as? [[String: Any]])
+        #expect(containsRule([
+            "if": ["required": ["active"], "properties": ["active": ["const": true]]],
+            "then": ["properties": ["disposition": ["const": "accepted"]],
+                     "not": ["required": ["result"]]],
+        ], in: reportRules))
+        #expect(containsRule([
+            "if": ["required": ["result"]],
+            "then": ["properties": ["disposition": ["const": "accepted"]]],
+        ], in: reportRules))
+        #expect(containsRule([
+            "if": ["required": ["launchClosed"], "properties": ["launchClosed": ["const": true]]],
+            "then": ["anyOf": [
+                ["properties": ["disposition": ["const": "excluded"]]],
+                ["required": ["result"]],
+            ]],
+        ], in: reportRules))
+        #expect(containsRule([
+            "if": ["required": ["disposition"], "properties": ["disposition": ["const": "excluded"]]],
+            "then": ["properties": ["active": ["const": false], "launchClosed": ["const": true]],
+                     "not": ["required": ["result"]]],
+        ], in: reportRules))
+        let proof = try #require(definitions["proof"])
+        let proofRules = try #require(proof["allOf"] as? [[String: Any]])
+        #expect(containsRule([
+            "if": ["required": ["targetMatches"], "properties": ["targetMatches": ["const": false]]],
+            "then": ["properties": ["effect": ["const": "unknown"]]],
+        ], in: proofRules))
         let annotation = try limit("capabilities", "annotation")
         let reference = try limit("event", "reference")
         try #require(annotation == 128 && reference == 256)

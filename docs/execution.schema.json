@@ -255,6 +255,33 @@
         {
           "if": {"required":["interruption"],"properties":{"interruption":{"const":"owner"}}},
           "then": {"properties":{"stopped":{"const":true}}}
+        },
+        {
+          "if": {"required":["active"],"properties":{"active":{"const":true}}},
+          "then": {
+            "properties":{"disposition":{"const":"accepted"}},
+            "not":{"required":["result"]}
+          }
+        },
+        {
+          "if": {"required":["result"]},
+          "then": {"properties":{"disposition":{"const":"accepted"}}}
+        },
+        {
+          "if": {"required":["launchClosed"],"properties":{"launchClosed":{"const":true}}},
+          "then": {
+            "anyOf":[
+              {"properties":{"disposition":{"const":"excluded"}}},
+              {"required":["result"]}
+            ]
+          }
+        },
+        {
+          "if": {"required":["disposition"],"properties":{"disposition":{"const":"excluded"}}},
+          "then": {
+            "properties":{"active":{"const":false},"launchClosed":{"const":true}},
+            "not":{"required":["result"]}
+          }
         }
       ]
     },
@@ -280,7 +307,13 @@
         "writers": {"enum":["unknown","present","clear","isolated"]},
         "reference": {"type":"string","minLength":1,"maxLength":256},
         "targetMatches": {"type":"boolean"}
-      }
+      },
+      "allOf": [
+        {
+          "if": {"required":["targetMatches"],"properties":{"targetMatches":{"const":false}}},
+          "then": {"properties":{"effect":{"const":"unknown"}}}
+        }
+      ]
     }
   }
 }
