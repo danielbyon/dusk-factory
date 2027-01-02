@@ -152,8 +152,33 @@ import os
     }
 
     @Test @MainActor func manualStopsAndRejectedStartsNeverRelaunch() async throws {
-        let reference = PortfolioReference(directory: "/disposable", history: UUID())
-        let launch = ServiceSupervisor.Launch(reference: reference, pauseRequest: nil)
+        let fixture = try Fixture()
+        _ = try fixture.create()
+        let launch = ServiceSupervisor.Launch(reference: fixture.reference, pauseRequest: nil)
+        let stopped = ServiceSupervisor()
+        let registration = OSAllocatedUnfairLock(initialState: LoginSetup.Status.disabled)
+        let stopDuringRead = OSAllocatedUnfairLock(initialState: false)
+        let directory = try Fixture().root
+        let login = LoginSetup(directory: directory.path, registration: {
+            if stopDuringRead.withLock({ $0 }) {
+                MainActor.assumeIsolated { stopped.stop(SIGTERM) }
+            }
+            return registration.withLock { $0 }
+        }, register: { _ in
+            registration.withLock { $0 = .enabled }
+        }, unregister: {
+            registration.withLock { $0 = .disabled }
+        })
+        #expect(try login.configure(["enable", fixture.root.path, fixture.reference.history.uuidString]) == .enabled)
+        stopDuringRead.withLock { $0 = true }
+        var starts = 0
+        let stoppedStatus = try await stopped.supervise(launch, login: login) { _ in
+            starts += 1
+            return .exit(0)
+        } delay: {
+            Issue.record("Login validation does not wait for retry")
+        }
+        #expect(stoppedStatus == 0 && starts == 0)
         for (end, expected) in [(ServiceSupervisor.End.exit(1), Int32(1)),
                                 (.signal(SIGTERM), 0), (.signal(SIGINT), 0), (.exit(0), 0)] {
             let status = try await ServiceSupervisor().supervise(launch, login: nil) { _ in end } delay: {

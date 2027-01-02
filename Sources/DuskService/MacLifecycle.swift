@@ -167,7 +167,8 @@ struct LoginSetup: Sendable {
 }
 
 /// The foreground process only supervises its own child. Its exit status,
-/// never the age of a heartbeat or a socket failure, permits a restart.
+/// never the age of a heartbeat or a socket failure, permits a restart. A stop
+/// received during login validation prevents the pending launch from starting.
 @MainActor
 final class ServiceSupervisor {
     struct Launch: Equatable, Sendable {
@@ -210,7 +211,7 @@ final class ServiceSupervisor {
 
     func supervise(
         _ initialLaunch: Launch?, login: LoginSetup?,
-        start: (Launch) async throws -> End,
+        start: @MainActor (Launch) async throws -> End,
         delay: @escaping @Sendable () async throws -> Void
     ) async throws -> Int32 {
         var launch = initialLaunch
@@ -234,6 +235,7 @@ final class ServiceSupervisor {
                     continue
                 }
             }
+            guard !stopping else { return 0 }
             switch try await start(launch) {
             case let .exit(status): return status
             case .signal(SIGTERM), .signal(SIGINT): return 0
@@ -260,6 +262,7 @@ final class ServiceSupervisor {
     }
 
     private func startChild(_ launch: Launch) async throws -> End {
+        guard !stopping else { return .exit(0) }
         guard let executable = Bundle.main.executableURL else { throw DuskError.unavailable }
         let current = Process()
         current.executableURL = executable

@@ -10,15 +10,15 @@
   ],
   "$defs": {
     "uuid": {"type":"string","pattern":"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$"},
-    "reference": {
+    "meaningfulText": {
       "type":"string",
       "minLength":1,
-      "maxLength":256,
       "pattern":"^[^\\u0000]*$",
       "not":{"pattern":"^[\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200B\\u2028-\\u2029\\u202F\\u205F\\u3000]*$"}
     },
+    "reference": {"$ref":"#/$defs/meaningfulText","maxLength":256},
     "text": {"type":"string","minLength":1},
-    "strings": {"type":"array","items":{"type":"string","minLength":1}},
+    "strings": {"type":"array","items":{"$ref":"#/$defs/meaningfulText"}},
     "revision": {"type":"integer","minimum":1},
     "count": {"type":"integer","minimum":0},
     "hash": {"type":"string","pattern":"^([a-f0-9]{40}|[a-f0-9]{64})$"},
@@ -26,7 +26,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["orchestrator","roleReference"],
-      "properties": {"orchestrator":{"$ref":"#/$defs/text"},"roleReference":{"$ref":"#/$defs/text"}}
+      "properties": {"orchestrator":{"$ref":"#/$defs/meaningfulText"},"roleReference":{"$ref":"#/$defs/meaningfulText"}}
     },
     "responsibility": {"enum":["readOnlyReview","controlledAppend"]},
     "key": {
@@ -212,10 +212,10 @@
       "additionalProperties": false,
       "required": ["objective","exclusions","criteria","evidence","decisions","unresolvedDecisions","responsible"],
       "properties": {
-        "objective": {"$ref":"#/$defs/text"},
-        "exclusions": {"$ref":"#/$defs/strings"},
-        "criteria": {"$ref":"#/$defs/strings"},
-        "evidence": {"$ref":"#/$defs/strings"},
+        "objective": {"$ref":"#/$defs/meaningfulText"},
+        "exclusions": {"$ref":"#/$defs/strings","minItems":1},
+        "criteria": {"$ref":"#/$defs/strings","minItems":1},
+        "evidence": {"$ref":"#/$defs/strings","minItems":1},
         "decisions": {"$ref":"#/$defs/strings"},
         "unresolvedDecisions": {"type":"array","maxItems":0},
         "responsible": {"$ref":"#/$defs/role"}
