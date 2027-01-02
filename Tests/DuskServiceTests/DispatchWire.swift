@@ -108,9 +108,23 @@ import Testing
         func containsRule(_ expected: [String: Any], in rules: [[String: Any]]) -> Bool {
             rules.contains { NSDictionary(dictionary: $0).isEqual(NSDictionary(dictionary: expected)) }
         }
+        func property(_ message: String, _ field: String) throws -> [String: Any] {
+            let properties = try #require(definitions[message]?["properties"] as? [String: [String: Any]])
+            return try #require(properties[field])
+        }
+        func rules(_ message: String, _ field: String) throws -> [String: Any] {
+            let property = try property(message, field)
+            guard let reference = property["$ref"] as? String else { return property }
+            #expect(reference == "#/$defs/reference")
+            return try #require(definitions["reference"])
+        }
         func limit(_ message: String, _ field: String) throws -> Int {
-            let properties = definitions[message]?["properties"] as? [String: [String: Any]]
-            return try #require(properties?[field]?["maxLength"] as? Int)
+            try #require(rules(message, field)["maxLength"] as? Int)
+        }
+        func matches(_ pattern: String, _ value: String) throws -> Bool {
+            let expression = try NSRegularExpression(pattern: pattern)
+            let range = NSRange(value.startIndex..<value.endIndex, in: value)
+            return expression.firstMatch(in: value, range: range)?.range == range
         }
         let report = try #require(definitions["report"])
         let reportRules = try #require(report["allOf"] as? [[String: Any]])
@@ -144,7 +158,34 @@ import Testing
         let annotation = try limit("capabilities", "annotation")
         let reference = try limit("event", "reference")
         try #require(annotation == 128 && reference == 256)
+        #expect(try property("event", "reference")["$ref"] as? String == "#/$defs/reference")
+        #expect(try property("proof", "reference")["$ref"] as? String == "#/$defs/reference")
         #expect(try limit("proof", "reference") == reference)
+        let referenceRules = try #require(definitions["reference"])
+        let noNUL = try #require(referenceRules["pattern"] as? String)
+        let whitespaceOnly = try #require((referenceRules["not"] as? [String: Any])?["pattern"] as? String)
+        #expect(noNUL == "^[^\\u0000]*$")
+        #expect(whitespaceOnly == "^[\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200B\\u2028-\\u2029\\u202F\\u205F\\u3000]*$")
+        #expect(try matches(noNUL, "ordinary reference"))
+        #expect(!(try matches(noNUL, "embedded\u{0000}NUL")))
+        #expect(try matches(whitespaceOnly, " \u{0085}\u{200B}"))
+        #expect(!(try matches(whitespaceOnly, "\u{FEFF}")))
+        let referenceKey = try claim.order.identity
+        for text in [" ", "\u{0085}", "\u{200B}", "\u{3000}", "\u{0000}", "a\u{0000}b"] {
+            let sampleEvent = MaterialEvent(id: UUID(), sequence: 1, kind: .progress, reference: text)
+            let sampleReport = try claim.report(sequence: 1, events: [sampleEvent])
+            let sampleProof = EffectObservation(key: referenceKey, effect: .absent, writers: .clear,
+                                                reference: text, targetMatches: true)
+            #expect(throws: DuskError.identity) { try sampleReport.validate(for: claim.order) }
+            #expect(throws: DuskError.identity) { try sampleProof.validate(for: claim.order) }
+        }
+        let preservedReference = "\u{FEFF}"
+        let preservedEvent = MaterialEvent(id: UUID(), sequence: 1, kind: .progress, reference: preservedReference)
+        let preservedReport = try claim.report(sequence: 1, events: [preservedEvent])
+        let preservedProof = EffectObservation(key: referenceKey, effect: .absent, writers: .clear,
+                                               reference: preservedReference, targetMatches: true)
+        #expect(throws: Never.self) { try preservedReport.validate(for: claim.order) }
+        #expect(throws: Never.self) { try preservedProof.validate(for: claim.order) }
         for unit in ["a", "é", "e\u{301}", "🌙"] {
             for extra in ["", "x"] {
                 let note = String(repeating: unit, count: annotation / unit.unicodeScalars.count) + extra

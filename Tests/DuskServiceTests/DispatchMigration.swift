@@ -405,6 +405,37 @@ extension DispatchMigration {
             try expectUnchangedRejection(reference, field)
         }
 
+        let intactPredecessor = try predecessor().0
+        #expect(try Portfolio(intactPredecessor).load().appliedSettings == AdmissionFixture.settings)
+
+        for field in ["history", "revision"] {
+            let (reference, _, _) = try predecessor()
+            let db = try DatabaseQueue(path: reference.directory + "/portfolio.sqlite")
+            let stored = try db.read { db in
+                try Data.fetchOne(db, sql: "SELECT normalized FROM receipts WHERE revision=2")
+            }
+            let normalized = try #require(stored)
+            let registration: Registration
+            guard case .register(let recorded) = try Wire.decode(Change.self, from: normalized) else {
+                Issue.record("The first settings receipt is not a registration")
+                continue
+            }
+            registration = recorded
+            #expect(registration.revision == 0)
+            let altered = Registration(
+                history: field == "history" ? UUID() : registration.history,
+                revision: field == "revision" ? registration.revision + 1 : registration.revision,
+                path: registration.path,
+                settings: registration.settings)
+            try db.write { db in
+                try db.execute(sql: "UPDATE receipts SET normalized=? WHERE revision=2",
+                               arguments: [try Wire.encode(Change.register(altered))])
+                try #require(db.changesCount == 1)
+            }
+            try db.close()
+            try expectUnchangedRejection(reference, "registration \(field)")
+        }
+
         let intactReference = try {
             let fixture = try AdmissionFixture()
             try fixture.register()

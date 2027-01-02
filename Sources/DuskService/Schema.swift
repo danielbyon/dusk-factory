@@ -2506,6 +2506,9 @@ enum Receipts {
             guard try history.admit(admission, receipt: receipt, evidence: evidence, revision: revision,
                                     records: records) else { return }
         case .register(let registration):
+            guard registration.history == records.history,
+                  registration.revision == history.settings
+            else { throw DuskError.incompatible }
             try history.register(registration.settings, in: db)
             return
         case .recordAssessment(let relay):
